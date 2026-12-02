@@ -1,0 +1,618 @@
+import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
+import { serviceEnvironmentPrefix } from "../contracts/index.ts";
+import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
+import { git, STAGE_ALL } from "../common/fsutil.ts";
+import { existsSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type {
+  ExecutionAttempt, ExecutionPlan, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
+  RuntimeAdapter, CodingHarnessAdapter, EnvironmentLease, PortableCheckpoint, ChangeSet, ExecutionEvidence, ExecutionRequest, RuntimeKind, AgentEvent,
+  AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile,
+} from "../contracts/index.ts";
+import { newId, nowIso, digestOf } from "../common/canonical.ts";
+import type { OperationalStore } from "../persistence/store.ts";
+import type { EventLedger } from "../evidence-ledger/ledger.ts";
+import type { ArtifactStore } from "../artifact-store/cas.ts";
+import type { EnvironmentFactory, EnvironmentRequest } from "../environment-factory/index.ts";
+import { runReadinessProbes } from "../environment-factory/readiness-engine.ts";
+import { expandEnvironment } from "../environment-factory/expansion-controller.ts";
+import type { LeaseManager } from "../execution-runtime/lease-manager.ts";
+import type { WorkspaceManager } from "../workspace-manager/workspace.ts";
+import { scanRepository } from "../repository-intelligence/scanner.ts";
+import { compileContext } from "../context-compiler/compile.ts";
+import { renderTaskBrief } from "../../adapters/harness-common/base.ts";
+import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
+import { capturePreview } from "../verification-engine/preview.ts";
+import type { VerifyContext } from "../verification-engine/workflows.ts";
+import type { VerifyTree } from "../verification-engine/runtime.ts";
+import { isContractGate, requiredContracts } from "../dependency-scheduler/contracts.ts";
+import { evaluateReadiness } from "../dependency-scheduler/scheduler.ts";
+import { approvedPlanDigest, type PiSupervisor } from "../planning-engine/supervisor.ts";
+import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
+
+interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
+
+export interface EngineDeps {
+  store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
+  harnesses: Record<HarnessId, CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }>; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
+  verifyTree: VerifyTree;
+  supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
+}
+
+/**
+ * Persistent lightweight workflow executor (ORC-06) — the local stand-in for Temporal.
+ * Every state change is flushed to the operational store before side effects proceed; every external
+ * operation carries an idempotency key; a retry never creates a duplicate attempt, environment or commit.
+ */
+export class WorkflowEngine {
+  private live = new Map<string, Live>();
+  constructor(private d: EngineDeps) {}
+
+  // ───────── state helpers ─────────
+  private envTo(env: EnvironmentRecord, to: EnvironmentState, note?: string) {
+    assertEnv(env.state, to);
+    this.d.store.mutate(() => { env.history.push({ at: nowIso(), from: env.state, to, note }); env.state = to; });
+  }
+  wpTo(planId: string, wpId: string, to: WorkPackageState, note?: string) {
+    const s = this.d.store.state;
+    const cur = s.packageStates[packageKey(planId, wpId)]?.state ?? "Planned";
+    if (!wpTransitionAllowed(cur, to)) throw new TransitionError(`illegal work package transition ${cur} → ${to}`);
+    this.d.store.mutate((st) => {
+      const ps = st.packageStates[packageKey(planId, wpId)] ?? (st.packageStates[packageKey(planId, wpId)] = { state: "Planned", planId, history: [] });
+      ps.state = to; ps.planId = planId; ps.history.push({ at: nowIso(), to, note });
+    });
+  }
+  private wpForce(planId: string, wpId: string, to: WorkPackageState, note?: string) { try { this.wpTo(planId, wpId, to, note); } catch { /* best effort for exception paths */ } }
+  private exTo(ex: ExecutionAttempt, state: ExecutionAttempt["state"], patch: Partial<ExecutionAttempt> = {}) { this.d.store.mutate(() => { Object.assign(ex, patch, { state }); if (EXEC_TERMINAL.includes(state)) ex.endedAt = nowIso(); }); }
+  private emit(type: string, ex: ExecutionAttempt, payload: unknown = {}, extra: { environmentId?: string; artifactRefs?: string[]; actor?: any } = {}) {
+    return this.d.ledger.emitEvent({ eventType: type, initiativeId: ex.initiativeId, workPackageId: ex.workPackageId, executionId: ex.executionId, environmentId: extra.environmentId ?? ex.environmentId, runnerId: this.d.store.state.environments[ex.environmentId ?? ""]?.compiled?.physicalPlan?.runnerId ?? this.d.localRunnerId(), causationId: undefined, artifactRefs: extra.artifactRefs, actor: extra.actor, payload });
+  }
+
+  readiness(planId: string) {
+    const plan = this.d.store.state.plans[planId];
+    if (!plan) throw new Error("unknown plan");
+    const states = Object.fromEntries(plan.packages.map((p) => [p.metadata.id, this.d.store.state.packageStates[packageKey(planId, p.metadata.id)]?.state ?? "Planned"]));
+    return evaluateReadiness(plan, states);
+  }
+
+  // ───────── dispatch ─────────
+  async dispatch(planId: string, wpId: string, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string; force?: boolean } = {}): Promise<ExecutionAttempt> {
+    const plan = this.d.store.state.plans[planId];
+    if (!plan) throw new Error(`unknown plan ${planId}`);
+    const wp = plan.packages.find((p) => p.metadata.id === wpId);
+    if (!wp) throw new Error(`unknown work package ${wpId}`);
+    if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
+    const r = this.readiness(planId).find((x) => x.packageId === wpId)!;
+    if (!plan.approved || r.blockedBy.length || !r.ready && !opts.force) throw new Error(`work package not dispatchable: ${r.reasons.join("; ")}`);
+    const repo = this.d.store.state.repositories[wp.spec.repositories[0].id];
+    if (repo.readOnly && wp.spec.output !== "report") throw new Error("repository policy requires report-only execution");
+    const prior = Object.values(this.d.store.state.executions).filter((e) => e.workPackageId === wpId && e.planId === planId);
+    if (prior.some((e) => !EXEC_TERMINAL.includes(e.state))) throw new Error(`an attempt for ${wpId} is already active`);
+    const attempt = prior.length + 1;
+    if (attempt > wp.spec.execution.maxAttempts && !opts.force) throw new Error(`maxAttempts (${wp.spec.execution.maxAttempts}) exhausted`);
+    const idem = `${planId}:${wpId}:attempt-${attempt}`;
+    const harness = opts.harness ?? wp.spec.execution.preferredHarness;
+    if (!this.d.harnesses[harness]) throw new Error("unknown harness");
+    const cur = this.d.store.state.packageStates[packageKey(planId, wpId)]?.state ?? "Planned";
+    if (cur !== "Planned" && !wpTransitionAllowed(cur, "Provisioning")) throw new Error(`cannot dispatch from ${cur}`);
+    const executionId = this.d.store.state.idempotency[idem] ?? newId("EXEC");
+    const ex: ExecutionAttempt = { executionId, attempt, workPackageId: wpId, planId, initiativeId: plan.initiativeId, harness, state: "Requested", idempotencyKey: idem, startedAt: nowIso(), steering: [], checkpointRef: opts.checkpointId, queuedSteering: prior.at(-1)?.queuedSteering?.slice(),
+      dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network } };
+    this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
+    if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
+    this.wpTo(planId, wpId, "Provisioning", `attempt ${attempt} (${harness})`);
+    this.live.set(executionId, { harness: this.d.harnesses[harness], timers: [] });
+    void this.runAttempt(ex, wp, plan, opts).catch((e) => this.fail(ex, plan, `${e?.message ?? e}`));
+    return ex;
+  }
+
+  private async fail(ex: ExecutionAttempt, plan: ExecutionPlan, error: string, wpState: WorkPackageState = "Failed") {
+    const live = this.live.get(ex.executionId);
+    const env = ex.environmentId ? this.d.store.state.environments[ex.environmentId] : undefined;
+    if (live?.cancelled) wpState = "Cancelled";
+    if (env && !["Released", "Failed", "Releasing", "Blocked"].includes(env.state)) { try { this.envTo(env, "Failed", error); } catch { /* */ } }
+    if (env?.state === "Failed") { this.envTo(env, "Releasing"); if (live?.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined); this.envTo(env, "Released"); this.emit("environment.released", ex); }
+    if (live?.lease) this.d.leases.release(live.lease.leaseId);
+    live?.timers.forEach(clearTimeout);
+    if (!EXEC_TERMINAL.includes(ex.state)) this.exTo(ex, live?.cancelled ? "Cancelled" : "Failed", { error });
+    this.wpForce(plan.id, ex.workPackageId, wpState, error);
+    this.emit("agent.execution.completed", ex, { outcome: "failed", error });
+    this.live.delete(ex.executionId);
+  }
+
+  private async executionSource(wp: WorkPackage, plan: ExecutionPlan, checkpointId?: string) {
+    const s = this.d.store.state;
+    const target = wp.spec.repositories[0];
+    const original = target.snapshotId ? s.snapshots[target.snapshotId] : Object.values(s.snapshots).find(x => x.repositoryId === target.id && x.commitSha === target.baseline);
+    if (!original || original.repositoryId !== target.id || original.commitSha !== target.baseline) throw new Error("baseline snapshot not found");
+    const checkpoint = checkpointId ? s.checkpoints[checkpointId] : undefined;
+    const origin = checkpoint && s.executions[checkpoint.executionId];
+    if (checkpointId && (!origin || origin.planId !== plan.id || origin.workPackageId !== wp.metadata.id)) {
+      throw new Error("checkpoint belongs to a different plan or package");
+    }
+    let snapshot: RepositorySnapshot = original;
+    const dependencyInputs: NonNullable<ExecutionAttempt["dependencyInputs"]> = [];
+    const accepted = Object.values(s.deliveries).flatMap(delivery => {
+      const batch = s.batches[delivery.batchId ?? ""];
+      if (delivery.outcome !== "created" || batch?.initiativeId !== plan.initiativeId || batch.state !== "published") return [];
+      if (batch.acceptedHead && batch.candidatePath) return [batch];
+      const execution = s.executions[s.changeSets[batch.changeSetIds[0]]?.executionId];
+      const repositoryId = s.plans[execution?.planId]?.packages.find(w => w.metadata.id === execution.workPackageId)?.spec.repositories[0].id;
+      const acceptedHead = delivery.ref?.split("@")[1];
+      return repositoryId && acceptedHead ? [{ ...batch, repositoryId, acceptedHead, candidatePath: s.repositories[repositoryId].path }] : [];
+    });
+    const requestedBase = checkpoint?.sourceBaseline;
+    if (requestedBase && requestedBase !== original.commitSha) {
+      const batch = accepted.find(b => b.repositoryId === target.id && b.acceptedHead === requestedBase);
+      if (!batch) throw new Error("checkpoint source is no longer available");
+      snapshot = { ...original, commitSha: batch.acceptedHead!, sourcePath: batch.candidatePath };
+    }
+    if (origin?.dependencyInputs) return { snapshot, dependencyInputs: origin.dependencyInputs, checkpoint };
+    for (const edge of wp.spec.dependencies) {
+      if (isContractGate(edge)) {
+        for (const contract of requiredContracts(plan, edge)) {
+          const approval = plan.contractApprovals?.[contract];
+          if (!approval) throw new Error(`contract approval required: ${contract}`);
+          dependencyInputs.push({ package: edge.package, condition: edge.condition, contract, digest: approval.digest, evidenceRef: approval.artifactRef });
+        }
+        continue;
+      }
+      const predecessor = plan.packages.find(w => w.metadata.id === edge.package);
+      const results = Object.values(s.executions).filter(e => e.planId === plan.id && e.workPackageId === edge.package && e.state === "Succeeded" && e.evidenceRef);
+      const integrated = edge.condition === "integrated" || edge.condition === "delivered";
+      const batch = integrated && accepted.filter(b => b.changeSetIds.some(id => results.some(e => e.changeSetId === id))).at(-1);
+      const execution = (batch ? results.find(e => batch.changeSetIds.includes(e.changeSetId!)) : results.at(-1));
+      if (!execution || integrated && !batch && !execution.reportRef) throw new Error(`accepted dependency missing: ${edge.package}`);
+      const commit = batch ? batch.acceptedHead : s.changeSets[execution.changeSetId ?? ""]?.commit ?? execution.sourceBaseline;
+      const verifierEvidence = edge.kind === "artifact" && execution.evidenceRef
+        ? this.d.artifacts.getJson<ExecutionEvidence>(execution.evidenceRef)?.workflowEvidence?.uri : undefined;
+      dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef });
+      if (batch && predecessor?.spec.repositories[0].id === target.id && batch.acceptedHead !== snapshot.commitSha) {
+        const containsPrior = await git(batch.candidatePath!, "merge-base", "--is-ancestor", snapshot.commitSha, batch.acceptedHead!);
+        if (containsPrior.code === 0) {
+          snapshot = { ...original, commitSha: batch.acceptedHead!, sourcePath: batch.candidatePath };
+        } else {
+          const containsDependency = await git(snapshot.sourcePath ?? s.repositories[target.id].path, "merge-base", "--is-ancestor", batch.acceptedHead!, snapshot.commitSha);
+          if (containsDependency.code !== 0) throw new Error("dependency commits diverge from the approved baseline");
+        }
+      }
+    }
+    return { snapshot, dependencyInputs, checkpoint };
+  }
+
+  private envRequestFor(wp: WorkPackage, harness: HarnessId, opts: { approvals?: string[]; network?: string; runnerId?: string }, commit: string): EnvironmentRequest {
+    const repoId = wp.spec.repositories[0].id;
+    const selected = this.d.runnerInventory().find(r => r.runnerId === (opts.runnerId ?? this.d.localRunnerId()));
+    return {
+      platform: opts.runnerId || harness === "fixture" ? selected?.platform : undefined,
+      runnerId: opts.runnerId,
+      preferRuntime: harness === "fixture" ? "native" : opts.runnerId ? selected?.runtimes[0] : undefined,
+      repositoryId: repoId, commit, workPackage: wp, harness,
+      approvals: opts.approvals, network: opts.network ?? wp.spec.execution.network, requireLive: true,
+    };
+  }
+
+  private async runAttempt(ex: ExecutionAttempt, wp: WorkPackage, plan: ExecutionPlan, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string }) {
+    const live = this.live.get(ex.executionId)!;
+    const s = this.d.store.state;
+    const repo = s.repositories[wp.spec.repositories[0].id];
+    for (const { digest, ...skill } of wp.spec.skillLock ?? []) {
+      if (digestOf(skill) !== digest) throw new Error(`approved skill digest mismatch: ${skill.id}`);
+    }
+    const { snapshot, dependencyInputs, checkpoint } = await this.executionSource(wp, plan, opts.checkpointId);
+    this.d.store.mutate(() => { ex.sourceBaseline = snapshot.commitSha; ex.dependencyInputs = dependencyInputs; });
+
+    // 1 ── compile environment
+    this.exTo(ex, "Provisioning");
+    const environmentId = newId("ENV");
+    const env: EnvironmentRecord = { environmentId, revision: 1, state: "Requested", workPackageId: wp.metadata.id, executionId: ex.executionId, compiled: null as any, readiness: [], history: [{ at: nowIso(), from: null, to: "Requested" }], revisions: [] };
+    this.d.store.mutate((st) => { st.environments[environmentId] = env; ex.environmentId = environmentId; });
+    this.envTo(env, "Resolving");
+    const profile: RepositoryProfile | undefined = snapshot.commitSha !== wp.spec.repositories[0].baseline && snapshot.sourcePath
+      ? await scanRepository(repo.id, snapshot.sourcePath)
+      : snapshot.profile ?? s.profiles[repo.id];
+    live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), environmentId, profile };
+    if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
+    let compiled = this.d.factory.compile(live.envRequest);
+    if (compiled.status === "blocked" && !opts.runnerId && !live.envRequest.platform && compiled.graph.platform.os === "linux") {
+      for (const runner of this.d.runnerInventory().filter(r => this.d.isLocalRunner(r.runnerId))) {
+        const localRequest = { ...live.envRequest, platform: runner.platform, preferRuntime: runner.runtimes[0] };
+        const localCompiled = this.d.factory.compile(localRequest);
+        if (localCompiled.status === "compiled") { live.envRequest = localRequest; compiled = localCompiled; break; }
+      }
+    }
+    this.d.store.mutate(() => { env.compiled = compiled; });
+    this.emit("environment.requirements.extracted", ex, { count: compiled.requirements.length, sources: [...new Set(compiled.requirements.map((r) => r.source?.kind))] });
+    if (compiled.status === "blocked") {
+      this.envTo(env, "Blocked", compiled.blockedReasons.join("; "));
+      this.exTo(ex, "Failed", { error: `environment blocked: ${compiled.blockedReasons.join("; ")}` });
+      this.wpForce(plan.id, wp.metadata.id, compiled.policy.decisions.some((d) => d.effect === "require-approval" && d.rule !== "inferred.requires-approval") ? "ApprovalRequired" : "Blocked", compiled.blockedReasons.join("; "));
+      this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: compiled.blockedReasons });
+      this.live.delete(ex.executionId);
+      return;
+    }
+    this.d.store.mutate(() => { env.revisions.push({ revision: 1, digest: compiled.lock!.environmentDigest, reason: "initial compilation", at: nowIso() }); });
+    this.envTo(env, "Compiled", compiled.lock!.environmentDigest);
+    this.emit("environment.compiled", ex, { digest: compiled.lock!.environmentDigest, components: compiled.lock!.components.length });
+    const pp = compiled.physicalPlan!;
+    this.emit("environment.resolved", ex, { runtime: pp.runtime, runner: pp.runnerId, imageKey: pp.imageKey, reuse: pp.reuseStrategy });
+    if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
+    // executions bound to another runner never run in-process: they go through the remote dispatch adapter
+    const offHost = !this.d.isLocalRunner(pp.runnerId) && (pp.runtime === "native" || pp.runtime === "docker");
+    const runtimeAdapter = offHost ? this.d.runtimes.remote : this.d.runtimes[pp.runtime];
+    if (!runtimeAdapter) throw new Error(`no runtime adapter for ${pp.runtime}`);
+    live.runtimeAdapter = runtimeAdapter;
+    const remote = runtimeAdapter instanceof PullRuntimeAdapter ? runtimeAdapter : undefined;
+
+    // 2 ── provision + hydrate
+    this.envTo(env, "Provisioning");
+    const ws = await this.d.workspaces.create(repo, snapshot, ex.executionId, "clone");
+    this.d.store.mutate(() => { ex.workspaceId = ws.workspaceId; });
+    if (ex.harness === "fixture" && pp.runtime !== "native") throw new Error("fixture requires the native host runner");
+    if (checkpoint?.currentDiff && wp.spec.output !== "report") {
+      const r = await this.d.workspaces.applyPatch(ws, checkpoint.currentDiff);
+      this.emit("agent.checkpoint.created", ex, { restored: opts.checkpointId, ...r });
+      if (!r.ok) throw new Error(`checkpoint restore failed: ${r.detail}`);
+    }
+    const runtime = await runtimeAdapter.provision(pp, ws.path, { readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length });
+    live.runtime = runtime;
+    this.d.store.mutate(() => {
+      env.runtimeId = runtime.runtimeId;
+      env.runtimeImageId = runtime.imageId;
+      env.runtimeServiceImages = runtime.serviceImageIds;
+    });
+    this.emit("environment.provisioned", ex, { runtimeId: runtime.runtimeId, imageId: runtime.imageId, workspace: ws.workspaceId, strategy: ws.strategy });
+    this.envTo(env, "Hydrating");
+    const policyRef = compiled.policy.id;
+    const { bundle, ref: contextRef } = compileContext({ wp, plan, profile, snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
+    // enforce the security boundary BEFORE any repository-controlled code or harness runs (§19)
+    const enforcement = await runtimeAdapter.enforce(runtime, { network: compiled.logicalPlan!.security.network, allowPaths: [ws.path], denyPaths: [repo.path], privileged: false, cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB });
+    const enfRef = this.d.artifacts.putJson(enforcement);
+    const serviceNotes = (runtime.bindings ?? []).map(b => {
+      const prefix = serviceEnvironmentPrefix(b.name);
+      return `- ${b.name} at ${b.endpoint}. Connection settings are exported with prefix ${prefix}_`;
+    });
+    const instructionFiles: Record<string, string> = { "TASK.md": renderTaskBrief(bundle) +
+      (serviceNotes.length ? "\n\n## Isolated services\n" + serviceNotes.join("\n") : "") };
+    if (bundle.repositoryKnowledge) {
+      const summary = this.d.artifacts.get(bundle.repositoryKnowledge.summaryRef);
+      if (!summary) throw new Error("approved repository knowledge summary is unavailable");
+      instructionFiles["repository-knowledge.json"] = summary.toString("utf8");
+    }
+    for (const ref of bundle.dependencyArtifactRefs) {
+      const input = this.d.artifacts.get(ref);
+      if (!input) throw new Error(`approved dependency artifact is unavailable: ${ref}`);
+      instructionFiles[`dependency-${ref.split("/").at(-1)}.json`] = input.toString("utf8");
+    }
+    await runtimeAdapter.hydrate(runtime, { contextBundle: bundle, instructionFiles });
+    this.emit("environment.hydrated", ex, { contextRef, enforcement: enforcement.boundary, unsupported: enforcement.unsupported }, { artifactRefs: [contextRef, enfRef.uri] });
+
+    // 3 ── readiness
+    this.envTo(env, "Verifying");
+    const harness = live.harness;
+    const runnerPreflight = await remote?.preflight(runtime, ex.harness);
+    const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);
+    const readiness = await runReadinessProbes({ graph: compiled.graph, registry: this.d.factory.registry, runtime, originalRepoPath: repo.path, harnessAuthenticated: auth });
+    const lease0 = { leaseId: "-", executionId: ex.executionId } as EnvironmentLease;
+    const pre = runnerPreflight?.preflight ?? await harness.preflight(lease0, runtime);
+    const allChecks = [...readiness, ...pre.checks];
+    const readinessRef = this.d.artifacts.putJson(allChecks);
+    this.d.store.mutate(() => { env.readiness = allChecks; });
+    const failed = allChecks.filter((c) => !c.ok);
+    if (failed.length) throw new Error(`readiness probes failed: ${failed.map((f) => `${f.probe} (${f.detail})`).join("; ")}`);
+    this.envTo(env, "Ready");
+    this.emit("environment.verified", ex, { probes: allChecks.length, unsupported: allChecks.filter((c) => c.unsupported).length }, { artifactRefs: [readinessRef.uri] });
+
+    // 4 ── lease
+    const lease = this.d.leases.acquire({ executionId: ex.executionId, resourceKey: packageKey(plan.id, wp.metadata.id), environmentDigest: compiled.lock!.environmentDigest, environmentRevision: env.revision, runnerId: pp.runnerId, runtimeId: runtime.runtimeId, workspaceId: ws.workspaceId, readinessEvidenceRef: readinessRef.uri, resourceBindings: runtime.bindings,
+      credentialBindings: auth.ok && ex.harness !== "fixture" ? [{ name: `${ex.harness}-model-credential`, broker: "harness-authentication-manager", scope: `execution:${ex.executionId}`, expiresAt: new Date(Date.now() + 3600_000).toISOString(), redacted: true }] : [] });
+    live.lease = lease;
+    this.d.store.mutate(() => { ex.leaseId = lease.leaseId; });
+    this.envTo(env, "Leased");
+    this.emit("environment.lease.acquired", ex, { leaseId: lease.leaseId, fencingToken: lease.fencingToken, expiresAt: lease.expiresAt });
+    live.timers.push(setInterval(() => { try { this.d.leases.renew(lease.leaseId, ex.executionId); } catch { /* surfaced at write time */ } }, 60_000));
+
+    // 5 ── launch harness
+    const request: ExecutionRequest = {
+      executionId: ex.executionId, initiativeId: plan.initiativeId, workPackageRef: { id: wp.metadata.id, revision: wp.metadata.revision },
+      agent: { role: "engineer", harness: ex.harness, skills: (wp.spec.skillLock ?? wp.spec.skills.flatMap(id => {
+        const skill = this.d.factory.registry.skill(id);
+        return skill ? [{ ...skill, digest: digestOf(skill) }] : [];
+      })).map(({ id, version, digest }) => ({ id, version, digest })) },
+      source: { repositoryId: repo.id, baselineCommit: snapshot.commitSha, snapshotRef: snapshot.id },
+      environment: { logicalPlanRef: compiled.logicalPlan!.metadata.digest, environmentLockRef: compiled.lock!.environmentDigest, physicalPlanRef: pp.id },
+      contextBundleRef: contextRef, policyRef, budget: { timeoutMinutes: wp.spec.execution.timeoutMinutes, maxAttempts: wp.spec.execution.maxAttempts }, checkpointRef: opts.checkpointId,
+    };
+    const launch = remote ? { command: "", args: [], env: {}, cwd: ws.path, keepStdinOpen: runnerPreflight?.interactive,
+      remoteHarness: { harness: ex.harness, context: bundle } } :
+      await harness.prepare(bundle, runtime);
+    if (live.cancelled) throw new Error("execution cancelled before launch");
+    this.envTo(env, "Running");
+    const t0 = Date.now();
+    const session = await harness.start({ execution: request, context: bundle, launch, runtime }, runtimeAdapter);
+    live.session = session;
+    if (bundle.steering?.length) this.d.store.mutate(() => { ex.queuedSteering = ex.queuedSteering?.slice(bundle.steering!.length); });
+    this.exTo(ex, "Running", { sessionId: session.sessionId, interactive: session.interactive, pid: session.pid });
+    this.wpTo(plan.id, wp.metadata.id, "Running", `${ex.harness} session ${session.sessionId}`);
+    this.emit("agent.execution.started", ex, { harness: ex.harness, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
+    const agentTimer = setTimeout(() => {
+      this.emit("agent.execution.interrupted", ex, { reason: "timeout budget exceeded" });
+      live.cancelled = true;
+      void harness.cancel(session);
+    }, wp.spec.execution.timeoutMinutes * 60_000);
+    live.timers.push(agentTimer);
+
+    let lastError: string | undefined; let exitText = "";
+    for await (const e of harness.events(session)) {
+      const actor = { type: "agent" as const, identity: ex.executionId, harness: ex.harness };
+      if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text }, { actor });
+      else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text }, { actor });
+      else if (e.type === "approval.requested") this.emit("agent.approval.requested", ex, e, { actor });
+      else if (e.type === "interaction.requested") {
+        const request = e.data as AgentInteraction;
+        this.emit(request.kind === "question" ? "agent.user_input.requested" : "agent.approval.requested", ex, e.data, { actor });
+      }
+      else if (e.type === "interaction.resolved") this.emit("agent.interaction.resolved", ex, e.data, { actor });
+      else if (e.type === "environment.expansion.requested") void this.handleAgentExpansion(ex, e, ws.path);
+      else if (e.type === "error") { lastError = e.text; this.emit("agent.message", ex, { level: "error", text: e.text }, { actor }); }
+      else if (e.type === "completed") exitText = e.text ?? "";
+      else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type }, { actor });
+    }
+    clearTimeout(agentTimer);
+    const status = await harness.inspect(session);
+    if (live.cancelled) {
+      if (remote) await remote.sync(runtime, ws.baseline).catch(() => {});
+      await this.checkpointAndRelease(ex, wp, plan, env, ws, live, "cancelled");
+      this.exTo(ex, ex.state === "Interrupted" ? "Interrupted" : "Cancelled");
+      this.wpForce(plan.id, wp.metadata.id, ex.state === "Interrupted" ? "Interrupted" : "Cancelled", "cancelled by request");
+      this.emit("agent.execution.completed", ex, { outcome: ex.state.toLowerCase() });
+      this.live.delete(ex.executionId);
+      return;
+    }
+
+    // 6 ── collect, checkpoint, verify
+    this.envTo(env, "Checkpointing");
+    this.exTo(ex, "Checkpointing");
+    this.d.leases.assertValid(lease.leaseId, lease.fencingToken); // fenced write
+    const reportOutput = wp.spec.output === "report" ? status.reportOutput : undefined;
+    if (remote) await remote.sync(runtime, ws.baseline, wp.spec.output === "report" && reportOutput === undefined);
+    const commitMessage = wp.spec.output === "report" ? undefined : `${wp.metadata.id}: ${wp.spec.title}\n\nExecution: ${ex.executionId}\nHarness: ${ex.harness}`;
+    const changes = await this.d.workspaces.captureChanges(ws, ws.baseline, commitMessage);
+    const diffRef = this.d.artifacts.put(changes.diff, "text/x-diff");
+    const cs: ChangeSet = { id: newId("CS"), executionId: ex.executionId, workPackageId: wp.metadata.id, baseline: ws.baseline, commit: changes.commit, changedFiles: changes.files, diffRef: diffRef.uri, createdAt: nowIso() };
+    const ckpt = this.makeCheckpoint(ex, wp, ws.baseline, changes.diff, compiled.lock!.environmentDigest, lastError);
+    this.d.store.mutate((st) => {
+      if (wp.spec.output !== "report") { st.changeSets[cs.id] = cs; ex.changeSetId = cs.id; }
+      st.checkpoints[ckpt.checkpointId] = ckpt;
+      ex.checkpointRef = ckpt.checkpointId;
+    });
+    this.emit("agent.checkpoint.created", ex, { checkpointId: ckpt.checkpointId, changedFiles: changes.files.length }, { artifactRefs: [diffRef.uri] });
+
+    this.exTo(ex, "Verifying");
+    this.wpTo(plan.id, wp.metadata.id, "Verifying");
+    const scope = validateScope(wp, changes.files);
+    if (!scope.passed && changes.files.length) this.emit("change.scope.violation", ex, { violations: scope.checks.filter((c) => !c.passed) });
+    if (remote || runtime.runtime === "docker") {
+      await runtimeAdapter.release(runtime);
+      live.runtime = undefined;
+    }
+    const verifiedEnvironment = env.compiled;
+    const verification: VerifyContext = {
+      source: ws.path, baseline: ws.baseline, candidate: changes.commit, artifacts: this.d.artifacts,
+      run: (commit, command, overlay) => this.d.verifyTree(ws.path, commit, env, command, overlay),
+    };
+    const acc = await verifyAcceptance(wp, { ...verification, diff: changes.diff, scope, reportOutput });
+    const preview = scope.passed && acc.result.passed && status.state === "completed" && !live.cancelled && wp.spec.checks?.preview
+      ? await capturePreview(verification, wp.spec.checks.preview) : undefined;
+    const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
+    const version = runnerPreflight?.version ?? (await harness.discover()).version;
+    const evidence: ExecutionEvidence = {
+      executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
+      contextDigest: digestOf(bundle), environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
+      imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
+      policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
+      testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
+      buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_new_critical_findings"))],
+      scopeValidation: scope, acceptanceValidation: acc.result,
+      resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
+      eventLedgerRef: `ledger://${ex.executionId}`,
+    };
+    const evRef = this.d.artifacts.putJson(evidence);
+    this.d.store.mutate(() => { ex.evidenceRef = evRef.uri; });
+    this.emit("verification.completed", ex, { passed: acc.result.passed, checks: acc.result.checks, exit: exitText }, {
+      artifactRefs: [evRef.uri, ...(preview?.artifact ? [preview.artifact.uri] : [])],
+      actor: { type: "system", identity: "verification-engine" },
+    });
+
+    await this.release(ex, env, live);
+    if (live.cancelled) {
+      this.exTo(ex, "Cancelled");
+      this.wpForce(plan.id, wp.metadata.id, "Cancelled", "cancelled before delivery");
+      this.emit("agent.execution.completed", ex, { outcome: "cancelled" });
+      this.live.delete(ex.executionId);
+      return;
+    }
+    if (scope.passed && acc.result.passed && status.state === "completed") {
+      if (acc.report) {
+        const deliveryId = newId("DEL");
+        this.d.store.mutate(s => {
+          ex.reportRef = acc.report!.uri;
+          ex.state = "Succeeded";
+          ex.endedAt = nowIso();
+          const ps = s.packageStates[packageKey(plan.id, wp.metadata.id)];
+          ps.state = "Delivered";
+          ps.history.push({ at: nowIso(), to: "Delivered", note: "verified findings report" });
+          s.deliveries[deliveryId] = { id: deliveryId, executionId: ex.executionId, strategy: "findings-report", outcome: "created",
+            detail: "findings checked against approved source", artifact: acc.report, idempotencyKey: `report:${ex.executionId}`, createdAt: nowIso() };
+          refreshInitiativeDelivery(s, plan.id);
+        });
+        this.emit("delivery.findings.created", ex, { deliveryId }, { artifactRefs: [acc.report.uri, evRef.uri] });
+      } else {
+        this.exTo(ex, "Succeeded");
+        this.wpTo(plan.id, wp.metadata.id, "IntegrationQueued", "evidence passed");
+      }
+      this.emit("agent.execution.completed", ex, { outcome: "succeeded", evidence: evRef.uri });
+      this.live.delete(ex.executionId);
+      return;
+    }
+    // 7 ── failure classification + adaptive retry (Pi invoked only for substantive decisions)
+    const cls = this.d.supervisor.classifyFailure({ error: lastError, verificationFailed: !acc.result.passed, scopeViolation: !scope.passed && changes.files.length > 0, exitCode: status.state === "completed" ? 0 : 1 });
+    this.exTo(ex, "Failed", { error: `${cls.kind}: ${cls.rationale}` });
+    this.emit("agent.execution.completed", ex, { outcome: "failed", classification: cls }, { actor: { type: "agent", identity: "pi-supervisor" } });
+    this.live.delete(ex.executionId);
+    if (cls.retry && ex.attempt < wp.spec.execution.maxAttempts) {
+      const chain = [wp.spec.execution.preferredHarness, ...wp.spec.execution.fallbackHarnesses];
+      const next = cls.switchHarness ? chain[(chain.indexOf(ex.harness) + 1) % chain.length] ?? ex.harness : ex.harness;
+      this.wpForce(plan.id, wp.metadata.id, "RepairRequired", `retrying on ${next} from ${ckpt.checkpointId}`);
+      await this.dispatch(plan.id, wp.metadata.id, { harness: next, checkpointId: ckpt.checkpointId, approvals: opts.approvals, network: opts.network, runnerId: opts.runnerId, force: true });
+    } else this.wpForce(plan.id, wp.metadata.id, acc.result.passed ? "Failed" : "RepairRequired", cls.rationale);
+  }
+
+  private makeCheckpoint(ex: ExecutionAttempt, wp: WorkPackage, baseline: string, diff: string, lockRef: string, err?: string): PortableCheckpoint {
+    const files = [...diff.matchAll(/^\+\+\+ b\/(.+)$/gm)].map((m) => m[1]);
+    return {
+      checkpointId: newId("CKPT"), executionId: ex.executionId, workPackage: wp, sourceBaseline: baseline, currentDiff: diff, environmentLockRef: lockRef,
+      completedRequirements: files.map((f) => `modified ${f}`), remainingAcceptance: wp.spec.acceptance, testResults: [], unresolvedErrors: err ? [err] : [],
+      decisions: this.d.store.state.plans[ex.planId]?.solutionDesign.decisions ?? [], createdAt: nowIso(),
+    };
+  }
+
+  private async checkpointAndRelease(ex: ExecutionAttempt, wp: WorkPackage, _plan: ExecutionPlan, env: EnvironmentRecord, ws: { path: string; baseline: string }, live: Live, reason: string) {
+    try {
+      if (env.state === "Running") this.envTo(env, "Checkpointing", reason);
+      const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio")).stdout }; })();
+      const ck = this.makeCheckpoint(ex, wp, ws.baseline, diff, env.compiled.lock?.environmentDigest ?? "", reason);
+      this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });
+      this.emit("agent.checkpoint.created", ex, { checkpointId: ck.checkpointId, reason });
+    } catch { /* checkpoint is best effort on cancellation */ }
+    await this.release(ex, env, live);
+  }
+
+  private async release(ex: ExecutionAttempt, env: EnvironmentRecord, live: Live) {
+    live.timers.forEach(clearTimeout);
+    if (["Running", "Checkpointing", "Failed", "Leased", "Ready"].includes(env.state)) this.envTo(env, "Releasing");
+    if (live.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
+    if (live.lease) this.d.leases.release(live.lease.leaseId);
+    if (env.state === "Releasing") this.envTo(env, "Released");
+    this.emit("environment.released", ex, { workspaceRetained: ex.workspaceId });
+  }
+
+  // ───────── steering / cancel / resume / expansion ─────────
+  async steer(executionId: string, instruction: string, by = "studio-user") {
+    const ex = this.d.store.state.executions[executionId];
+    const live = this.live.get(executionId);
+    if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
+    if (typeof instruction !== "string" || !instruction.trim() || instruction.length > 8_000) throw new Error("enter an instruction of 1 to 8000 characters");
+    const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (await live.harness.discover()).supports.steer);
+    if (canSteer) {
+      if (!live.session!.interactive && live.runtimeAdapter instanceof PullRuntimeAdapter) await live.runtimeAdapter.steer(live.runtime!, instruction);
+      else await live.harness.steer(live.session!, instruction);
+    }
+    const delivery = canSteer ? "live" : "next-attempt";
+    this.d.store.mutate(() => {
+      ex.steering.push(instruction);
+      if (!canSteer) (ex.queuedSteering ??= []).push(instruction);
+    });
+    this.emit("agent.steering.submitted", ex, { instruction, delivery }, { actor: { type: "human", identity: by } });
+    return { ok: true, delivery };
+  }
+  pendingInteractions(executionId: string): AgentInteraction[] {
+    const live = this.live.get(executionId);
+    return live?.session && !live.cancelled ? live.harness.pendingInteractions?.(live.session) ?? [] : [];
+  }
+
+  async respondToInteraction(executionId: string, requestId: string, response: AgentInteractionResponse, by = "studio-user") {
+    const ex = this.d.store.state.executions[executionId];
+    const live = this.live.get(executionId);
+    if (ex?.state !== "Running" || !live?.session || live.cancelled || !live.harness.respond) {
+      throw new Error("execution has no active interaction");
+    }
+    await live.harness.respond(live.session, requestId, response);
+    this.emit("agent.interaction.responded", ex, {
+      id: requestId, kind: response.kind, ...(response.kind === "approval" ? { decision: response.decision } : {}),
+    }, { actor: { type: "human", identity: by } });
+    return { ok: true };
+  }
+  async cancel(executionId: string) {
+    const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
+    if (!ex) throw new Error("unknown execution");
+    if (live) live.cancelled = true;
+    if (!live?.session) { if (!EXEC_TERMINAL.includes(ex.state)) { this.exTo(ex, "Cancelled"); this.wpForce(ex.planId, ex.workPackageId, "Cancelled"); } return ex; }
+    this.emit("agent.execution.interrupted", ex, { reason: "cancel requested" }, { actor: { type: "human", identity: "studio-user" } });
+    await live.harness.cancel(live.session);
+    return ex;
+  }
+  async resume(executionId: string, harness?: HarnessId) {
+    const ex = this.d.store.state.executions[executionId];
+    if (!ex) throw new Error("unknown execution");
+    if (!EXEC_TERMINAL.includes(ex.state)) throw new Error("execution still active");
+    return this.dispatch(ex.planId, ex.workPackageId, { ...ex.dispatchOptions, harness: harness ?? ex.harness, checkpointId: ex.checkpointRef, force: true });
+  }
+
+  private async handleAgentExpansion(ex: ExecutionAttempt, e: AgentEvent, wsPath: string) {
+    const data = (e.data ?? {}) as { capability: string; reason?: string };
+    try {
+      const out = await this.expand(ex.executionId, { executionId: ex.executionId, environmentRevision: this.d.store.state.environments[ex.environmentId!].revision, operation: "environment.expand", requirement: { capability: data.capability, reason: data.reason ?? e.text ?? "agent request" } });
+      if (out.decision === "applied") writeFileSync(join(wsPath, ".devstudio", "expansion-granted"), JSON.stringify(out));
+    } catch (err: any) { this.emit("environment.expansion.failed", ex, { error: err.message }); }
+  }
+
+  async expand(executionId: string, req: import("../contracts/index.ts").EnvironmentExpansionRequest) {
+    const ex = this.d.store.state.executions[executionId];
+    const env = this.d.store.state.environments[ex?.environmentId ?? ""];
+    const live = this.live.get(executionId);
+    if (!ex || !env || !live?.envRequest) throw new Error("execution has no active environment");
+    if (live.runtimeAdapter instanceof PullRuntimeAdapter) throw new Error("remote live expansion requires a revised plan");
+    if (live.envRequest.workPackage?.spec.output === "report") throw new Error("reports cannot expand execution permissions");
+    this.emit("environment.expansion.requested", ex, req, { actor: { type: "agent", identity: executionId, harness: ex.harness } });
+    const out = await expandEnvironment(this.d.factory, env, req, live.envRequest);
+    if (out.decision === "recompiled") return { ...out, decision: "denied", steps: [...out.steps,
+      { step: "apply", ok: false, detail: "live runtime replacement is unavailable; include the capability in the next plan" }] };
+    if (out.decision === "applied" && out.compiled) {
+      live.envRequest = { ...live.envRequest, extra: out.compiled.requirements.filter((r) => r.source?.kind === "expansion") };
+      this.d.store.mutate(() => { env.revision = out.newRevision!; env.compiled = out.compiled!; env.revisions.push({ revision: out.newRevision!, digest: out.compiled!.lock!.environmentDigest, reason: `expansion: ${req.requirement.capability} — ${req.requirement.reason}`, at: nowIso() }); });
+      this.emit("environment.revised", ex, { revision: out.newRevision, decision: out.decision, steps: out.steps });
+    } else this.emit("environment.expansion.denied", ex, { decision: out.decision, steps: out.steps });
+    return out;
+  }
+
+  // ───────── restart reconciliation (§48) ─────────
+  async reconcile(): Promise<string[]> {
+    const notes: string[] = [];
+    this.d.store.mutate((s) => { s.meta.restarts += 1; s.meta.lastStart = nowIso(); });
+    for (const ex of Object.values(this.d.store.state.executions)) {
+      if (EXEC_TERMINAL.includes(ex.state)) continue;
+      let alive = false;
+      if (ex.pid && ex.pid > 0) { try { process.kill(ex.pid, 0); alive = true; } catch { /* dead */ } }
+      if (alive) { try { process.kill(-ex.pid!, "SIGTERM"); } catch { /* */ } }
+      // fence out any zombie: supersede its lease
+      if (ex.leaseId) this.d.store.mutate((s) => { const l = s.leases[ex.leaseId!]; if (l && l.status === "active") l.status = "superseded"; s.fencing[packageKey(ex.planId, ex.workPackageId)] = (s.fencing[packageKey(ex.planId, ex.workPackageId)] ?? 0) + 1; });
+      // capture whatever the agent left on disk into a portable checkpoint
+      const wsPath = ex.workspaceId ? resolve(dirname(this.d.store.path), "workspaces", ex.workspaceId) : undefined;
+      const plan = this.d.store.state.plans[ex.planId]; const wp = plan?.packages.find((p) => p.metadata.id === ex.workPackageId);
+      if (wsPath && existsSync(wsPath) && wp) {
+        const g = await import("../common/fsutil.ts");
+        const wpBase = ex.sourceBaseline ?? wp.spec.repositories[0].baseline;
+        const hasBase = (await g.git(wsPath, "cat-file", "-e", `${wpBase}^{commit}`)).code === 0;
+        const base = hasBase ? wpBase : (await g.git(wsPath, "rev-list", "--max-parents=0", "HEAD")).stdout.trim().split("\n")[0];
+        await g.git(wsPath, ...STAGE_ALL);
+        const diff = (await g.git(wsPath, "diff", "--cached", "--binary", base, "--", ".", ":(exclude).devstudio")).stdout;
+        const ck = this.makeCheckpoint(ex, wp, base, diff, this.d.store.state.environments[ex.environmentId ?? ""]?.compiled?.lock?.environmentDigest ?? "", "controller restart");
+        this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });
+      }
+      const env = this.d.store.state.environments[ex.environmentId ?? ""];
+      if (env?.runtimeId && env.compiled?.physicalPlan?.runtime === "docker" && this.d.isLocalRunner(env.compiled.physicalPlan.runnerId)) {
+        await this.d.runtimes.docker?.release({ runtimeId: env.runtimeId, runtime: "docker", workspacePath: wsPath ?? "", env: {} });
+      }
+      if (env && !["Released", "Blocked"].includes(env.state)) this.d.store.mutate(() => { env.history.push({ at: nowIso(), from: env.state, to: "Released", note: "reconciled after controller restart" }); env.state = "Released"; });
+      this.exTo(ex, "Interrupted", { error: `controller restart (process ${alive ? "terminated" : "not found"})` });
+      this.wpForce(ex.planId, ex.workPackageId, "Interrupted", "controller restart");
+      this.emit("agent.execution.interrupted", ex, { reason: "controller restart reconciliation", checkpoint: ex.checkpointRef });
+      notes.push(`${ex.executionId} (${ex.workPackageId}) → Interrupted; resumable from ${ex.checkpointRef ?? "baseline"}`);
+    }
+    for (const l of this.d.leases.sweep()) notes.push(`lease ${l.leaseId} expired`);
+    return notes;
+  }
+
+  activeCount() { return this.live.size; }
+}

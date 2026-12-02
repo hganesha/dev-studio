@@ -1,0 +1,77 @@
+import { resolve } from "node:path";
+import { DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
+import type {
+  Repository, RepositoryProfile, RepositorySnapshot, RepositoryKnowledge, Initiative, ExecutionPlan, ExecutionAttempt, EnvironmentRecord,
+  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, WorkPackageState, PortableCheckpoint,
+} from "../contracts/index.ts";
+
+/**
+ * Operational persistence (§38) — local edition.
+ * A durable, atomically-written document store with the same collection boundaries as the
+ * enterprise PostgreSQL schema. Every mutation is flushed before the call returns, which is what
+ * allows controller-restart recovery (§48).
+ */
+export interface OperationalState {
+  repositories: Record<string, Repository>;
+  profiles: Record<string, RepositoryProfile>;
+  snapshots: Record<string, RepositorySnapshot>;
+  repositoryKnowledge: Record<string, RepositoryKnowledge>;
+  initiatives: Record<string, Initiative>;
+  plans: Record<string, ExecutionPlan>;
+  packageStates: Record<string, { state: WorkPackageState; planId: string; history: { at: string; to: WorkPackageState; note?: string }[] }>;
+  executions: Record<string, ExecutionAttempt>;
+  environments: Record<string, EnvironmentRecord>;
+  leases: Record<string, EnvironmentLease>;
+  fencing: Record<string, number>;
+  runners: Record<string, RunnerRegistration>;
+  changeSets: Record<string, ChangeSet>;
+  checkpoints: Record<string, PortableCheckpoint>;
+  batches: Record<string, IntegrationBatch>;
+  deliveries: Record<string, DeliveryRecord>;
+  idempotency: Record<string, string>;
+  meta: { createdAt: string; restarts: number; lastStart?: string };
+}
+
+const empty = (): OperationalState => ({
+  repositories: {}, profiles: {}, snapshots: {}, repositoryKnowledge: {}, initiatives: {}, plans: {}, packageStates: {}, executions: {}, environments: {},
+  leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, idempotency: {},
+  meta: { createdAt: new Date().toISOString(), restarts: 0 },
+});
+
+export function packageKey(planId: string, packageId: string) {
+  return JSON.stringify([planId, packageId]);
+}
+
+export function refreshInitiativeDelivery(state: OperationalState, planId: string) {
+  const plan = state.plans[planId];
+  const initiative = state.initiatives[plan.initiativeId];
+  if (initiative?.planId === planId && plan.packages.every(w => state.packageStates[packageKey(planId, w.metadata.id)]?.state === "Delivered")) {
+    initiative.status = "delivered";
+  }
+}
+
+export class OperationalStore {
+  readonly path: string;
+  state: OperationalState;
+  constructor(dir = DATA_DIR) {
+    this.path = resolve(dir, "operational.json");
+    this.state = { ...empty(), ...readJson<Partial<OperationalState>>(this.path, {}) } as OperationalState;
+    for (const [key, value] of Object.entries(this.state.packageStates)) {
+      if (!key.startsWith("[")) {
+        this.state.packageStates[packageKey(value.planId, key)] ??= value;
+        delete this.state.packageStates[key];
+      }
+    }
+  }
+  flush() { writeJsonAtomic(this.path, this.state); }
+  mutate<T>(fn: (s: OperationalState) => T): T { const r = fn(this.state); this.flush(); return r; }
+
+  /** Idempotency guard (§30.3): returns the existing result id if the key was already processed. */
+  once(key: string, create: () => string): { id: string; created: boolean } {
+    const existing = this.state.idempotency[key];
+    if (existing) return { id: existing, created: false };
+    const id = create();
+    this.mutate((s) => { s.idempotency[key] = id; });
+    return { id, created: true };
+  }
+}

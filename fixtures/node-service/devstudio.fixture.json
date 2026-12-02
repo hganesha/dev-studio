@@ -1,0 +1,159 @@
+{
+  "solutionDesign": {
+    "summary": "Extend the greeting service with farewell and emphasis helpers, then document the API.",
+    "components": [
+      "src (greeting library)",
+      "test (node:test)",
+      "docs"
+    ],
+    "decisions": [
+      "Each helper is an independent ES module with its own test file",
+      "Documentation is written only after both helpers are integrated"
+    ],
+    "contracts": []
+  },
+  "packages": [
+    {
+      "id": "WP-01",
+      "title": "Farewell helper",
+      "role": "backend-engineer",
+      "objective": "Add a farewell(name) helper with tests.",
+      "scope": {
+        "writable": [
+          "src/farewell.js",
+          "test/farewell.test.js"
+        ],
+        "protected": [
+          "src/greeting.js",
+          "package.json"
+        ]
+      },
+      "skills": [],
+      "capabilities": [
+        "git.local",
+        "studio.capabilities"
+      ],
+      "verifyCommand": "npm test --silent",
+      "execution": {
+        "network": "approved-registry",
+        "fixture": {
+          "edits": [
+            {
+              "path": "src/farewell.js",
+              "content": "export function farewell(name) {\n  return `Goodbye, ${name}.`;\n}\n"
+            },
+            {
+              "path": "test/farewell.test.js",
+              "content": "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { farewell } from \"../src/farewell.js\";\ntest(\"farewell\", () => assert.equal(farewell(\"Ada\"), \"Goodbye, Ada.\"));\n"
+            }
+          ]
+        },
+        "resources": {
+          "cpu": 1,
+          "memoryGB": 1,
+          "diskGB": 5
+        },
+        "workloadProfile": "repository-analysis"
+      }
+    },
+    {
+      "id": "WP-02",
+      "title": "Emphasis helper (with recovery)",
+      "role": "frontend-engineer",
+      "objective": "Add a shout(text) helper with tests. The first attempt crashes mid-way to exercise portable-checkpoint recovery on a fallback harness.",
+      "scope": {
+        "writable": [
+          "src/shout.js",
+          "test/shout.test.js"
+        ],
+        "protected": [
+          "src/greeting.js",
+          "package.json"
+        ]
+      },
+      "skills": [],
+      "capabilities": [
+        "git.local",
+        "studio.capabilities"
+      ],
+      "verifyCommand": "npm test --silent",
+      "execution": {
+        "network": "approved-registry",
+        "fixture": {
+          "crashAfterFirstEdit": true,
+          "requestExpansion": "runtime.python",
+          "expansionReason": "fixture generator script requires Python",
+          "edits": [
+            {
+              "path": "src/shout.js",
+              "content": "export function shout(text) {\n  return `${String(text).toUpperCase()}!`;\n}\n"
+            },
+            {
+              "path": "test/shout.test.js",
+              "content": "import { test } from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { shout } from \"../src/shout.js\";\ntest(\"shout\", () => assert.equal(shout(\"hi\"), \"HI!\"));\n"
+            }
+          ]
+        },
+        "resources": {
+          "cpu": 1,
+          "memoryGB": 1,
+          "diskGB": 5
+        },
+        "workloadProfile": "repository-analysis"
+      }
+    },
+    {
+      "id": "WP-03",
+      "title": "API documentation",
+      "role": "analyst",
+      "type": "implementation",
+      "objective": "Document greet, farewell and shout.",
+      "dependencies": [
+        {
+          "package": "WP-01",
+          "condition": "integrated"
+        },
+        {
+          "package": "WP-02",
+          "condition": "integrated"
+        }
+      ],
+      "scope": {
+        "writable": [
+          "docs/**"
+        ],
+        "protected": [
+          "src/**",
+          "test/**"
+        ]
+      },
+      "skills": [],
+      "capabilities": [
+        "git.local"
+      ],
+      "verifyCommand": "npm test --silent",
+      "acceptance": [
+        "new_tests_pass",
+        "no_scope_violations",
+        "no_new_critical_findings"
+      ],
+      "execution": {
+        "network": "approved-registry",
+        "fixture": {
+          "edits": [
+            {
+              "path": "docs/API.md",
+              "content": "# Greeting API\n\n- `greet(name)` \u2192 `Hello, name!`\n- `farewell(name)` \u2192 `Goodbye, name.`\n- `shout(text)` \u2192 `TEXT!`\n"
+            }
+          ]
+        },
+        "resources": {
+          "cpu": 1,
+          "memoryGB": 1,
+          "diskGB": 5
+        },
+        "workloadProfile": "repository-analysis"
+      }
+    }
+  ]
+}

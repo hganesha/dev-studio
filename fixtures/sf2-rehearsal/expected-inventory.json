@@ -1,0 +1,46 @@
+{
+  "name": "sf2.0 private asset-bucket rehearsal fixture",
+  "records": [
+    {
+      "id": "asset-a",
+      "kind": "asset",
+      "key": "workspace-a/project-one/sha256/e8b8098d35811f7df53fc9d87019ad4d925516b00a454c25a6304f3b674c3923",
+      "sha256": "e8b8098d35811f7df53fc9d87019ad4d925516b00a454c25a6304f3b674c3923",
+      "bytes": 69,
+      "mime": "image/png",
+      "authorizedRead": "ok",
+      "crossProjectRead": "denied"
+    },
+    {
+      "id": "asset-b",
+      "kind": "asset",
+      "key": "workspace-b/project-one/sha256/125f39eda3fea4265c129447c18ea5a89ed7302255c7a33ef104393c1f716873",
+      "sha256": "125f39eda3fea4265c129447c18ea5a89ed7302255c7a33ef104393c1f716873",
+      "bytes": 52,
+      "mime": "audio/wav",
+      "authorizedRead": "ok",
+      "crossProjectRead": "denied"
+    },
+    {
+      "id": "job-package",
+      "kind": "job",
+      "type": "package.output",
+      "retryCheckpoint": "resumable",
+      "input": "asset-b"
+    },
+    {
+      "id": "job-render",
+      "kind": "job",
+      "type": "render.layout",
+      "queueLease": "no-stranded-leases",
+      "input": "asset-a"
+    },
+    {
+      "id": "release-one",
+      "kind": "hosted-release",
+      "asset": "asset-b",
+      "authorizedToken": "ok",
+      "revokedToken": "denied"
+    }
+  ]
+}

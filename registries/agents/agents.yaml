@@ -1,0 +1,21 @@
+# Agent specifications (§4.1 AgentSpec)
+- role: backend-engineer
+  harness: codex
+  skills: [java.service.implementation, api.contract.validation, testing.integration]
+  capabilities: [git.local, studio.capabilities]
+- role: frontend-engineer
+  harness: claude
+  skills: [frontend.react.implementation]
+  capabilities: [git.local, studio.capabilities]
+- role: data-engineer
+  harness: opencode
+  skills: [database.migration]
+  capabilities: [git.local, studio.capabilities]
+- role: e2e-engineer
+  harness: pi
+  skills: [testing.browser, testing.integration]
+  capabilities: [git.local, studio.capabilities]
+- role: analyst
+  harness: pi
+  skills: [repository.analysis]
+  capabilities: [git.local]

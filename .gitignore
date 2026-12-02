@@ -1,0 +1,8 @@
+.devstudio-data/
+node_modules/
+apps/studio-web/dist/
+.shots/
+.DS_Store
+.env
+.env.*
+!.env.example

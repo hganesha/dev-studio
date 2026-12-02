@@ -1,0 +1,55 @@
+# Coding harness components (§8 layer 05). Registry versions are certification pins (seed values).
+- id: harness.codex
+  category: harness
+  description: OpenAI Codex CLI / App Server
+  provides: [harness.codex, agent.coding]
+  versions: ["0.173.0"]
+  requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }, { capability: utility.ripgrep, optional: true }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: harness, run: ["npm install -g @openai/codex@{{version}}"] }
+  native: { probe: "codex --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: harness.version, command: "codex --version" }, { probe: harness.authentication }]
+  network: approved-model-endpoints
+- id: harness.claude
+  category: harness
+  description: Claude Code (Agent SDK / streaming CLI)
+  provides: [harness.claude, agent.coding]
+  versions: ["2.0.50"]
+  requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }, { capability: utility.ripgrep, optional: true }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: harness, run: ["npm install -g @anthropic-ai/claude-code@{{version}}"] }
+  native: { probe: "claude --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: harness.version, command: "claude --version" }, { probe: harness.authentication }]
+  network: approved-model-endpoints
+- id: harness.opencode
+  category: harness
+  description: OpenCode server / SDK
+  provides: [harness.opencode, agent.coding]
+  versions: ["1.0.100"]
+  requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: harness, run: ["npm install -g opencode-ai@{{version}}"] }
+  native: { probe: "opencode --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: harness.version, command: "opencode --version" }, { probe: harness.authentication }]
+  network: approved-model-endpoints
+- id: harness.pi
+  category: harness
+  description: Native Pi coding agent (SDK / RPC)
+  provides: [harness.pi, agent.coding]
+  versions: ["0.10.0"]
+  requires: [{ capability: runtime.node, version: ">=20" }, { capability: git.local }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: harness, run: ["npm install -g @mariozechner/pi-coding-agent@{{version}}"] }
+  native: { probe: "pi --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: harness.version, command: "pi --version" }, { probe: harness.authentication }]
+  network: approved-model-endpoints
+- id: harness.fixture
+  category: harness
+  description: Deterministic conformance harness (scripted; used by the conformance suite and demos — makes no model calls)
+  provides: [harness.fixture, agent.coding]
+  versions: ["1.0.0"]
+  requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: harness, run: ["mkdir -p /opt/devstudio && echo fixture-harness > /opt/devstudio/harness"] }
+  native: { probe: "node --version" }
+  verification: [{ probe: harness.version, command: "node --version" }]

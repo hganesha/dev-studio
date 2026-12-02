@@ -1,0 +1,66 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { checkedGit, run, type ExecResult } from "../common/fsutil.ts";
+import type { ComponentRegistry } from "../environment-factory/component-registry.ts";
+import type { EnvironmentRecord, RuntimeAdapter, RuntimeHandle, RuntimeKind } from "../contracts/index.ts";
+
+export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutMs = 600_000): Promise<ExecResult> {
+  if (runtime.runCommand) return runtime.runCommand(command, timeoutMs);
+  if (runtime.runtime === "docker") {
+    return run("docker", ["exec", "-w", "/workspace", runtime.runtimeId, "sh", "-c", command], { timeoutMs });
+  }
+  if (runtime.runtime !== "native") throw new Error(`verification unavailable on ${runtime.runtime}`);
+  return run("bash", ["--noprofile", "--norc", "-c", command], { cwd: runtime.workspacePath, env: runtime.env, timeoutMs });
+}
+
+export type VerifyTree = (source: string, commit: string, environment: EnvironmentRecord, command: string, overlay?: { commit: string; paths: string[] }) => Promise<ExecResult>;
+
+export function createTreeVerifier(adapters: Partial<Record<RuntimeKind, RuntimeAdapter>>, isLocalRunner = (_: string) => true, registry?: ComponentRegistry): VerifyTree {
+  return async (source, commit, environment, command, overlay) => {
+    const plan = environment.compiled.physicalPlan;
+    if (!plan) throw new Error("verification requires a physical runtime plan");
+    const remote = !isLocalRunner(plan.runnerId);
+    const adapter = remote && (plan.runtime === "native" || plan.runtime === "docker") ? adapters.remote : adapters[plan.runtime];
+    if (!adapter) throw new Error(`verifier runtime unavailable: ${plan.runtime}`);
+    if (!environment.compiled.lock || plan.environmentDigest !== environment.compiled.lock.environmentDigest) {
+      throw new Error("verification environment does not match the locked plan");
+    }
+    const dir = mkdtempSync(join(tmpdir(), "devstudio-verify-"));
+    let runtime: RuntimeHandle | undefined;
+    try {
+      await checkedGit(dir, "init", "-q");
+      await checkedGit(dir, "fetch", "-q", source, commit);
+      await checkedGit(dir, "checkout", "-q", "--detach", commit);
+      if (overlay?.paths.length) {
+        for (const path of overlay.paths) {
+          if (path.split("/").some(part => !part || [".", "..", ".git", ".devstudio"].includes(part))) throw new Error("invalid regression overlay path");
+        }
+        await checkedGit(dir, "fetch", "-q", source, overlay.commit);
+        for (const path of overlay.paths) {
+          const entry = await checkedGit(dir, "--literal-pathspecs", "ls-tree", "-z", overlay.commit, "--", path);
+          if (!/^100(?:644|755) blob [a-f0-9]+\t/.test(entry)) throw new Error(`regression input must be a regular file: ${path}`);
+        }
+        await checkedGit(dir, "--literal-pathspecs", "checkout", overlay.commit, "--", ...overlay.paths);
+      }
+      runtime = await adapter.provision(plan, dir, { imageId: environment.runtimeImageId, serviceImageIds: environment.runtimeServiceImages });
+      await adapter.enforce(runtime, { network: environment.compiled.logicalPlan!.security.network, allowPaths: [dir],
+        denyPaths: [source], privileged: false, cpu: plan.resources.cpu, memoryGB: plan.resources.memoryGB });
+      if ((runtime.executionRuntime ?? runtime.runtime) === "native" && registry) {
+        const checks = environment.compiled.graph.nodes.filter(n => !n.optional).flatMap(n => {
+          const native = registry.get(n.componentId)?.spec.bindings.native;
+          return native?.versionRegex ? [{ node: n, probe: native.probe, regex: native.versionRegex }] : [];
+        });
+        await Promise.all(checks.map(async ({ node, probe, regex }) => {
+          const result = await runtimeCommand(runtime!, probe, 15_000);
+          const observed = (result.stdout + "\n" + result.stderr).match(new RegExp(regex))?.[1];
+          if (result.code || observed !== node.resolvedVersion) throw new Error(`verifier toolchain drift: ${node.componentId} pinned ${node.resolvedVersion}, observed ${observed ?? "unavailable"}`);
+        }));
+      }
+      return await runtimeCommand(runtime, command);
+    } finally {
+      try { if (runtime) await adapter.release(runtime); }
+      finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  };
+}

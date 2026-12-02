@@ -1,0 +1,125 @@
+# Developer utilities, capability servers, testing, security, hardware (§10.1)
+- id: utility.git
+  category: utility
+  provides: [git.local, utility.git]
+  versions: ["2.47.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: utility, run: ["apt-get update && apt-get install -y --no-install-recommends git openssh-client && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "git --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: git.version, command: "git --version" }]
+- id: utility.git-lfs
+  category: utility
+  provides: [git.lfs]
+  versions: ["3.5.1"]
+  requires: [{ capability: git.local }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: utility, run: ["apt-get update && apt-get install -y --no-install-recommends git-lfs && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "git lfs version" }
+  verification: [{ probe: lfs.version, command: "git lfs version" }]
+- id: utility.ripgrep
+  category: utility
+  provides: [utility.ripgrep, search.code]
+  versions: ["14.1.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: utility, run: ["apt-get update && apt-get install -y --no-install-recommends ripgrep jq && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "rg --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: rg.version, command: "rg --version" }]
+- id: capability.studio-client
+  category: capability
+  description: Studio capability client (MCP gateway bridge — repository, contract, artifact, environment tools)
+  provides: [studio.capabilities, mcp.client, contract.validation]
+  versions: ["1.0.0"]
+  requires: [{ capability: runtime.node, version: ">=18" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: utility, run: ["mkdir -p /opt/devstudio/bin && echo 'studio capability client' > /opt/devstudio/bin/README"] }
+  native: { probe: "node --version" }
+  verification: [{ probe: capability.gateway, command: "node --version" }]
+- id: browser.chromium
+  category: testing
+  provides: [browser.chromium]
+  versions: ["131.0.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: testing, run: ["npx -y playwright@1.49.1 install --with-deps chromium"] }
+  verification: [{ probe: browser.launch }]
+- id: testing.playwright
+  category: testing
+  provides: [testing.playwright, browser.automation, testing.e2e, screenshot.capture]
+  versions: ["1.49.1"]
+  requires: [{ capability: runtime.node, version: ">=20" }, { capability: browser.chromium }, { capability: filesystem.temporary }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: testing, run: ["npm install -g playwright@{{version}}"] }
+  verification: [{ probe: playwright.version, command: "npx playwright --version" }, { probe: browser.launch }, { probe: screenshot.capture }]
+- id: testing.junit
+  category: testing
+  description: JUnit (resolved by Maven/Gradle — no image layer)
+  provides: [testing.junit]
+  versions: ["5.11.0"]
+  requires: [{ capability: runtime.java, version: ">=8" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  delegated: true
+  verification: [{ probe: junit.delegated }]
+- id: testing.pytest
+  category: testing
+  description: pytest (resolved by the Python package manager — no image layer)
+  provides: [testing.pytest]
+  versions: ["8.3.0"]
+  requires: [{ capability: runtime.python, version: ">=3.8" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  delegated: true
+  verification: [{ probe: pytest.delegated }]
+- id: container.runtime
+  category: security
+  description: Nested container runtime (Docker-in-Docker) — privileged
+  provides: [container.runtime]
+  versions: ["27.3.0"]
+  requires: [{ capability: os.linux }]
+  platforms: [linux-amd64, linux-arm64]
+  privileged: true
+  docker: { layer: system, run: ["curl -fsSL https://get.docker.com | sh"] }
+  verification: [{ probe: docker.info, command: "docker info" }]
+- id: security.egress-proxy
+  category: security
+  description: Restricted-network egress proxy client configuration
+  provides: [network.egress-proxy]
+  versions: ["1.0.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: system, env: { HTTPS_PROXY: "http://egress-proxy.devstudio.internal:3128", NO_PROXY: "localhost,127.0.0.1,.svc" } }
+  verification: [{ probe: proxy.reachable }]
+- id: hardware.gpu
+  category: hardware
+  description: NVIDIA GPU binding (specialized compute)
+  provides: [hardware.gpu]
+  versions: ["12.4.0"]
+  requires: [{ capability: os.linux }]
+  platforms: [linux-amd64]
+  hardware: gpu
+  verification: [{ probe: gpu.present, command: "nvidia-smi" }]
+- id: tool.terraform
+  category: utility
+  provides: [tool.terraform]
+  versions: ["1.9.8"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: utility, run: ["curl -fsSL https://releases.hashicorp.com/terraform/{{version}}/terraform_{{version}}_linux_amd64.zip -o /tmp/tf.zip && unzip /tmp/tf.zip -d /usr/local/bin && rm /tmp/tf.zip"] }
+  native: { probe: "terraform version", versionRegex: "v(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: terraform.version, command: "terraform version" }]
+- id: tool.helm
+  category: utility
+  provides: [tool.helm]
+  versions: ["3.16.3"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: utility, run: ["curl -fsSL https://get.helm.sh/helm-v{{version}}-linux-amd64.tar.gz | tar -xz -C /tmp && mv /tmp/linux-amd64/helm /usr/local/bin/"] }
+  verification: [{ probe: helm.version, command: "helm version" }]
+- id: environment.devcontainer
+  category: external
+  description: Repository-owned Dev Container definition (validated before reuse)
+  provides: [environment.devcontainer]
+  versions: ["1.0.0"]
+  platforms: [linux-amd64, linux-arm64]
+  lifecycle: validated
+  verification: [{ probe: devcontainer.validated }]

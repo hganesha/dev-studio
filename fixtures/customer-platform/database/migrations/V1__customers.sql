@@ -1,0 +1,1 @@
+CREATE TABLE customers (id BIGSERIAL PRIMARY KEY, profile JSONB NOT NULL, created_at TIMESTAMPTZ DEFAULT now());

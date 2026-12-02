@@ -1,0 +1,5 @@
+openapi: 3.1.0
+info: { title: Customer onboarding, version: 1.0.0 }
+paths:
+  /customers/onboarding:
+    post: { summary: Start onboarding, responses: { "202": { description: Accepted } } }

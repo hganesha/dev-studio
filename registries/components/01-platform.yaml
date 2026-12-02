@@ -1,0 +1,82 @@
+# Environment Component Registry — base platform & system (§10.1)
+# Seed catalog: versions/recipes are illustrative and must pass certification before production use.
+- id: os.ubuntu
+  category: os
+  description: Ubuntu LTS base image
+  provides: [platform.base, os.linux, os.ubuntu]
+  versions: ["22.04", "24.04"]
+  preference: 10
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: base, image: "ubuntu:{{version}}" }
+  verification: [{ probe: os.release, command: "cat /etc/os-release" }]
+- id: os.debian
+  category: os
+  description: Debian stable base image
+  provides: [platform.base, os.linux, os.debian]
+  versions: ["12"]
+  preference: 5
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: base, image: "debian:{{version}}-slim" }
+  verification: [{ probe: os.release, command: "cat /etc/os-release" }]
+- id: os.windows
+  category: os
+  description: Windows Server Core base image
+  provides: [platform.base, os.windows]
+  versions: ["ltsc2022"]
+  platforms: [windows-amd64]
+  docker: { layer: base, image: "mcr.microsoft.com/windows/servercore:{{version}}" }
+  verification: [{ probe: os.version, command: "cmd /c ver" }]
+- id: os.macos
+  category: os
+  description: macOS host (native Mac runners only)
+  provides: [platform.base, os.darwin]
+  versions: ["14.0", "15.0"]
+  platforms: [darwin-arm64]
+  native: { probe: "sw_vers -productVersion" }
+  verification: [{ probe: os.version, command: "sw_vers -productVersion" }]
+- id: system.core
+  category: library
+  description: Core system libraries, CA certificates and archive tools
+  provides: [system.libraries, filesystem.temporary, system.ca-certificates]
+  versions: ["1.0.0"]
+  requires: [{ capability: platform.base }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: system, run: ["apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg xz-utils unzip tar && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "curl --version" }
+  verification: [{ probe: curl.version, command: "curl --version" }]
+- id: toolchain.gcc
+  category: build
+  description: GNU C/C++ toolchain and make
+  provides: [toolchain.cxx, build.make]
+  versions: ["12.0.0", "13.0.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: toolchain, run: ["apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "gcc --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: gcc.version, command: "gcc --version" }]
+- id: library.libpq
+  category: library
+  provides: [library.libpq]
+  versions: ["16.0.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: system, run: ["apt-get update && apt-get install -y --no-install-recommends libpq-dev && rm -rf /var/lib/apt/lists/*"] }
+  verification: [{ probe: libpq.present, command: "pg_config --version" }]
+- id: media.ffmpeg
+  category: library
+  description: FFmpeg media toolkit
+  provides: [media.transcode, library.ffmpeg]
+  versions: ["6.1.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: system, run: ["apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "ffmpeg -version", versionRegex: "version (\\d+\\.\\d+)" }
+  verification: [{ probe: ffmpeg.version, command: "ffmpeg -version" }]
+- id: library.libvips
+  category: library
+  provides: [library.libvips]
+  versions: ["8.15.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: system, run: ["apt-get update && apt-get install -y --no-install-recommends libvips && rm -rf /var/lib/apt/lists/*"] }
+  verification: [{ probe: vips.version, command: "vips --version" }]

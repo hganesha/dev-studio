@@ -1,0 +1,185 @@
+# Language runtimes, build tools and package managers (§10.1)
+- id: runtime.node
+  category: runtime
+  description: Node.js runtime (includes npm)
+  provides: [runtime.node, package.npm]
+  versions: ["18.20.5", "20.18.1", "22.12.0", "24.1.0"]
+  defaultVersion: "22.12.0"
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker:
+    layer: toolchain
+    run:
+      - >-
+        case "$(dpkg --print-architecture)" in
+        amd64) node_arch=x64 ;; arm64) node_arch=arm64 ;; *) exit 1 ;; esac;
+        curl -fsSL "https://nodejs.org/dist/v{{version}}/node-v{{version}}-linux-${node_arch}.tar.xz"
+        | tar -xJ -C /usr/local --strip-components=1
+  native: { probe: "node --version", versionRegex: "v?(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: node.version, command: "node --version" }]
+- id: runtime.java
+  category: runtime
+  description: Eclipse Temurin JDK
+  provides: [runtime.java]
+  versions: ["11.0.25", "17.0.13", "21.0.5", "23.0.1"]
+  defaultVersion: "21.0.5"
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { JAVA_HOME: /opt/java, PATH: "/opt/java/bin:$PATH" }, run: ["mkdir -p /opt/java && curl -fsSL https://api.adoptium.net/v3/binary/version/jdk-{{version}}/linux/x64/jdk/hotspot/normal/eclipse | tar -xz -C /opt/java --strip-components=1"] }
+  native: { probe: "java -version", versionRegex: "version \"?(\\d+(?:\\.\\d+){0,2})" }
+  verification: [{ probe: java.version, command: "java -version" }]
+- id: runtime.python
+  category: runtime
+  description: CPython (installed via uv)
+  provides: [runtime.python, package.pip]
+  versions: ["3.10.15", "3.11.10", "3.12.8", "3.13.1"]
+  defaultVersion: "3.12.8"
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { UV_PYTHON_INSTALL_DIR: /opt/python }, run: ["curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh && uv python install {{version}} --default --preview"] }
+  native: { probe: "python3 --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: python.version, command: "python3 --version" }]
+- id: runtime.dotnet
+  category: runtime
+  description: .NET SDK
+  provides: [runtime.dotnet, build.msbuild, package.nuget]
+  versions: ["6.0.428", "8.0.404", "9.0.101"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, windows-amd64, darwin-arm64]
+  docker: { layer: toolchain, env: { DOTNET_ROOT: /usr/share/dotnet, PATH: "/usr/share/dotnet:$PATH" }, run: ["curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --version {{version}} --install-dir /usr/share/dotnet"] }
+  native: { probe: "dotnet --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: dotnet.version, command: "dotnet --version" }]
+- id: runtime.dotnet-framework
+  category: runtime
+  description: .NET Framework 4.8 developer pack (Windows only)
+  provides: [runtime.dotnet-framework, build.msbuild]
+  versions: ["4.8.0"]
+  requires: [{ capability: os.windows }]
+  platforms: [windows-amd64]
+  docker: { layer: toolchain, image: "mcr.microsoft.com/dotnet/framework/sdk:4.8" }
+  verification: [{ probe: msbuild.version, command: "msbuild -version" }]
+- id: runtime.go
+  category: runtime
+  provides: [runtime.go]
+  versions: ["1.21.13", "1.22.10", "1.23.4"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { PATH: "/usr/local/go/bin:$PATH" }, run: ["curl -fsSL https://go.dev/dl/go{{version}}.linux-amd64.tar.gz | tar -xz -C /usr/local"] }
+  native: { probe: "go version", versionRegex: "go(\\d+\\.\\d+(?:\\.\\d+)?)" }
+  verification: [{ probe: go.version, command: "go version" }]
+- id: runtime.rust
+  category: runtime
+  provides: [runtime.rust, build.cargo]
+  versions: ["1.75.0", "1.80.1", "1.83.0"]
+  requires: [{ capability: system.libraries }, { capability: toolchain.cxx }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { PATH: "/root/.cargo/bin:$PATH" }, run: ["curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain {{version}} --profile minimal"] }
+  native: { probe: "rustc --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: rustc.version, command: "rustc --version" }]
+- id: runtime.swift
+  category: runtime
+  description: Swift toolchain via Xcode (native Mac runner)
+  provides: [runtime.swift]
+  versions: ["5.9.0", "5.10.0", "6.0.0"]
+  requires: [{ capability: os.darwin }, { capability: build.xcode }]
+  platforms: [darwin-arm64]
+  native: { probe: "swift --version", versionRegex: "Swift version (\\d+\\.\\d+(?:\\.\\d+)?)" }
+  verification: [{ probe: swift.version, command: "swift --version" }]
+- id: build.xcode
+  category: build
+  provides: [build.xcode, testing.xctest, simulator.ios]
+  versions: ["15.4.0", "16.1.0"]
+  requires: [{ capability: os.darwin }]
+  platforms: [darwin-arm64]
+  native: { probe: "xcodebuild -version", versionRegex: "Xcode (\\d+\\.\\d+)" }
+  verification: [{ probe: xcode.version, command: "xcodebuild -version" }]
+- id: runtime.ruby
+  category: runtime
+  provides: [runtime.ruby, package.bundler]
+  versions: ["3.2.6", "3.3.6"]
+  requires: [{ capability: system.libraries }, { capability: toolchain.cxx }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: toolchain, run: ["apt-get update && apt-get install -y --no-install-recommends ruby-full && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "ruby --version", versionRegex: "ruby (\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: ruby.version, command: "ruby --version" }]
+- id: runtime.php
+  category: runtime
+  provides: [runtime.php]
+  versions: ["8.2.0", "8.3.0"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64]
+  docker: { layer: toolchain, run: ["apt-get update && apt-get install -y --no-install-recommends php-cli composer && rm -rf /var/lib/apt/lists/*"] }
+  native: { probe: "php --version", versionRegex: "PHP (\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: php.version, command: "php --version" }]
+- id: runtime.bun
+  category: runtime
+  provides: [runtime.bun]
+  versions: ["1.1.38"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64]
+  docker: { layer: toolchain, run: ["curl -fsSL https://bun.sh/install | bash -s bun-v{{version}}"] }
+  native: { probe: "bun --version" }
+  verification: [{ probe: bun.version, command: "bun --version" }]
+- id: build.maven
+  category: build
+  provides: [build.maven]
+  versions: ["3.9.9"]
+  requires: [{ capability: runtime.java, version: ">=8" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { PATH: "/opt/maven/bin:$PATH" }, run: ["mkdir -p /opt/maven && curl -fsSL https://archive.apache.org/dist/maven/maven-3/{{version}}/binaries/apache-maven-{{version}}-bin.tar.gz | tar -xz -C /opt/maven --strip-components=1"] }
+  native: { probe: "mvn -version", versionRegex: "Apache Maven (\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: maven.version, command: "mvn -version" }]
+- id: build.gradle
+  category: build
+  provides: [build.gradle]
+  versions: ["8.11.1"]
+  requires: [{ capability: runtime.java, version: ">=11" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, env: { PATH: "/opt/gradle/bin:$PATH" }, run: ["curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-{{version}}-bin.zip && unzip -q /tmp/gradle.zip -d /opt && mv /opt/gradle-{{version}} /opt/gradle && rm /tmp/gradle.zip"] }
+  native: { probe: "gradle --version", versionRegex: "Gradle (\\d+\\.\\d+(?:\\.\\d+)?)" }
+  verification: [{ probe: gradle.version, command: "gradle --version" }]
+- id: build.cmake
+  category: build
+  provides: [build.cmake]
+  versions: ["3.28.3", "3.31.2"]
+  requires: [{ capability: toolchain.cxx }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, run: ["curl -fsSL https://github.com/Kitware/CMake/releases/download/v{{version}}/cmake-{{version}}-linux-x86_64.tar.gz | tar -xz -C /usr/local --strip-components=1"] }
+  native: { probe: "cmake --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
+  verification: [{ probe: cmake.version, command: "cmake --version" }]
+- id: package.pnpm
+  category: build
+  provides: [package.pnpm]
+  versions: ["8.15.9", "9.15.0"]
+  requires: [{ capability: runtime.node, version: ">=18" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, run: ["corepack enable && corepack prepare pnpm@{{version}} --activate"] }
+  native: { probe: "pnpm --version" }
+  verification: [{ probe: pnpm.version, command: "pnpm --version" }]
+- id: package.yarn
+  category: build
+  provides: [package.yarn]
+  versions: ["1.22.22", "4.5.3"]
+  requires: [{ capability: runtime.node, version: ">=18" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, run: ["corepack enable && corepack prepare yarn@{{version}} --activate"] }
+  native: { probe: "yarn --version" }
+  verification: [{ probe: yarn.version, command: "yarn --version" }]
+- id: package.uv
+  category: build
+  provides: [package.uv]
+  versions: ["0.5.11"]
+  requires: [{ capability: system.libraries }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, run: ["curl -LsSf https://astral.sh/uv/{{version}}/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh"] }
+  native: { probe: "uv --version" }
+  verification: [{ probe: uv.version, command: "uv --version" }]
+- id: package.poetry
+  category: build
+  provides: [package.poetry]
+  versions: ["1.8.5"]
+  requires: [{ capability: runtime.python, version: ">=3.9" }]
+  platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
+  docker: { layer: toolchain, run: ["pip install --no-cache-dir poetry=={{version}}"] }
+  native: { probe: "poetry --version" }
+  verification: [{ probe: poetry.version, command: "poetry --version" }]

@@ -1,0 +1,24 @@
+# Capability aliases (§11.1) — normalized before resolution
+node: runtime.node
+nodejs: runtime.node
+java: runtime.java
+jdk: runtime.java
+python: runtime.python
+dotnet: runtime.dotnet
+go: runtime.go
+golang: runtime.go
+rust: runtime.rust
+git: git.local
+maven: build.maven
+gradle: build.gradle
+pnpm: package.pnpm
+npm: package.npm
+yarn: package.yarn
+postgres: database.postgresql
+postgresql: database.postgresql
+redis: cache.redis
+playwright: testing.playwright
+chromium: browser.chromium
+ffmpeg: media.transcode
+junit: testing.junit
+pytest: testing.pytest

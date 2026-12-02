@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Requirements overview</title>
+  <style>
+    body { margin: 0; background: #edf3f7; color: #142f43; font: 15px system-ui, sans-serif; }
+    main { max-width: 720px; margin: 0 auto; padding: clamp(20px, 6vw, 46px); }
+    header { border-bottom: 1px solid #c7d6e0; padding-bottom: 18px; }
+    h1 { font-size: clamp(24px, 5vw, 36px); margin: 0 0 6px; letter-spacing: -.04em; }
+    p { margin: 0; color: #425c70; }
+    ul { list-style: none; padding: 0; margin: 20px 0; display: grid; gap: 10px; }
+    li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 16px;
+      background: #fff; border: 1px solid #d2dfe8; border-radius: 8px; }
+    .status { color: #175c4b; background: #e5f3ec; font-size: 12px; font-weight: 650; padding: 4px 8px; border-radius: 5px; }
+    .status.pending { color: #75501a; background: #f9eed3; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>Requirements overview</h1><p>Order console · fixture data</p></header>
+    <ul aria-label="Requirements">
+      <li><strong>View the order list</strong><span class="status">Verified</span></li>
+      <li><strong>Inspect an order's detail</strong><span class="status">Verified</span></li>
+      <li><strong>Manage order status</strong><span class="status pending">In review</span></li>
+    </ul>
+  </main>
+</body>
+</html>

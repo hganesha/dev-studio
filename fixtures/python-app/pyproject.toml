@@ -1,0 +1,8 @@
+[project]
+name = "risk-scoring"
+version = "0.1.0"
+requires-python = ">=3.11,<3.13"
+dependencies = ["fastapi>=0.115", "psycopg[binary]>=3.2", "sqlalchemy>=2.0"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]

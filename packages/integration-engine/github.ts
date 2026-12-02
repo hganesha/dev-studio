@@ -1,0 +1,100 @@
+import { checkedGit, git, run } from "../common/fsutil.ts";
+
+export interface PullRequestTarget { owner: string; repository: string; base: string }
+export interface PublishedPullRequest { number: number; url: string }
+export interface PullRequestPublisher {
+  target(repositoryPath: string): Promise<PullRequestTarget>;
+  publish(request: { checkout: string; target: PullRequestTarget; branch: string; head: string; expected?: string; title: string }): Promise<PublishedPullRequest>;
+}
+
+function repositoryCoordinates(remote: string) {
+  const path = remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9-]+)\/([a-zA-Z0-9_.-]+)\/?$/i);
+  const repository = path?.[2].replace(/\.git$/i, "");
+  if (!path || !repository || [".", ".."].includes(repository)) throw new Error("pull-request delivery requires a github.com origin");
+  return { owner: path[1].toLowerCase(), repository: repository.toLowerCase() };
+}
+
+type GitRunner = typeof run;
+type Fetcher = typeof fetch;
+const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+export class GitHubPublisher implements PullRequestPublisher {
+  constructor(private token: () => string | undefined, private fetcher: Fetcher = fetch, private gitRunner: GitRunner = run) {}
+
+  private credential() {
+    const token = this.token();
+    if (!token || !/^[a-zA-Z0-9_-]{20,256}$/.test(token)) throw new Error("set DEVSTUDIO_GITHUB_TOKEN to configure pull-request delivery");
+    return token;
+  }
+
+  async target(repositoryPath: string): Promise<PullRequestTarget> {
+    const remote = await git(repositoryPath, "config", "--local", "--get", "remote.origin.url");
+    if (remote.code) throw new Error("pull-request delivery requires an origin remote");
+    const coordinates = repositoryCoordinates(remote.stdout.trim());
+    const response = await this.api(coordinates, "", this.credential());
+    if (!response.ok) throw new Error(`cannot read GitHub repository (HTTP ${response.status})`);
+    const data = await response.json() as { default_branch?: string };
+    if (typeof data.default_branch !== "string" || !data.default_branch ||
+        (await git(repositoryPath, "check-ref-format", `refs/heads/${data.default_branch}`)).code) {
+      throw new Error("GitHub repository returned an invalid default branch");
+    }
+    return { ...coordinates, base: data.default_branch };
+  }
+
+  private api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object) {
+    return this.fetcher(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repository)}${path}`, {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        accept: "application/vnd.github+json", authorization: `Bearer ${token}`,
+        "x-github-api-version": "2026-03-10", ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  }
+
+  async publish({ checkout, target, branch, head, expected, title }: Parameters<PullRequestPublisher["publish"]>[0]) {
+    if (target.base === branch || !/^devstudio\/delivery\/init-[a-z0-9]+$/.test(branch)) {
+      throw new Error("pull requests must use a Dev Studio delivery branch");
+    }
+    const token = this.credential();
+    const remote = `https://github.com/${target.owner}/${target.repository}.git`;
+    const ref = `refs/heads/${branch}`;
+    const env: NodeJS.ProcessEnv = Object.fromEntries(SAFE_GIT_ENV.flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
+    Object.assign(env, {
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https",
+      GIT_CONFIG_COUNT: "3",
+      GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+      GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+      GIT_CONFIG_KEY_1: "http.followRedirects", GIT_CONFIG_VALUE_1: "false",
+      GIT_CONFIG_KEY_2: "core.hooksPath", GIT_CONFIG_VALUE_2: "/dev/null",
+    });
+    const transport = (args: string[]) => this.gitRunner("git", args, { cwd: checkout, env, timeoutMs: 120_000 });
+    const remoteHead = await transport(["ls-remote", "--exit-code", remote, ref]);
+    if (remoteHead.code !== 0 && remoteHead.code !== 2) throw new Error("could not read GitHub delivery branch");
+    if (remoteHead.stdout.trim().split("\t")[0] !== head) {
+      if (expected) await checkedGit(checkout, "merge-base", "--is-ancestor", expected, head);
+      const push = await transport(["push", "--quiet", `--force-with-lease=${ref}:${expected ?? ""}`, remote, `${head}:${ref}`]);
+      if (push.code) throw new Error("GitHub branch publication failed or delivery head changed");
+    }
+    const query = new URLSearchParams({ state: "open", head: `${target.owner}:${branch}`, base: target.base });
+    const existing = async () => {
+      const response = await this.api(target, `/pulls?${query}`, token);
+      if (!response.ok) throw new Error(`could not list existing pull requests (HTTP ${response.status})`);
+      return (await response.json() as { number?: number }[])[0];
+    };
+    let pull = await existing();
+    if (!pull) {
+      const response = await this.api(target, "/pulls", token, {
+        title: title.slice(0, 200), head: branch, base: target.base, draft: true,
+        body: `Dev Studio validated commit \`${head}\`. Review the diff and run your repository checks before merging.`,
+      });
+      if (response.status === 422) pull = await existing(); // another request may have created it
+      else if (!response.ok) throw new Error(`could not create draft pull request (HTTP ${response.status})`);
+      else pull = await response.json() as { number?: number };
+    }
+    if (!pull?.number || !Number.isSafeInteger(pull.number) || pull.number < 1) throw new Error("GitHub returned no valid pull request");
+    return { number: pull.number, url: `https://github.com/${target.owner}/${target.repository}/pull/${pull.number}` };
+  }
+}

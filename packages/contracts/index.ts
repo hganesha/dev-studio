@@ -1,0 +1,873 @@
+/**
+ * Canonical domain contracts — SDLC Dev Studio v1.0
+ * Spec references are given as §<section>.
+ * All subsystems communicate exclusively through these contracts.
+ */
+
+export const API_VERSION = "devstudio/v1";
+export const COMPILER_VERSION = "env-compiler/1.0.0";
+
+// ───────────────────────── Common ─────────────────────────
+export interface VersionedRef { id: string; revision: number }
+export interface ArtifactRef { uri: string; digest: string; mediaType: string; size: number }
+export type Platform = { os: "linux" | "windows" | "darwin"; architecture: "amd64" | "arm64" };
+export const platformKey = (p: Platform) => `${p.os}-${p.architecture}`;
+
+// ───────────────────────── Repository intelligence (§5, §9) ─────────────────────────
+export type FactClassification = "declared" | "observed" | "inferred" | "approved";
+export type RequiredFor = "build" | "runtime" | "test" | "development" | "deployment";
+export interface PlatformConstraint { os?: string; architecture?: string }
+
+/** §9.2 */
+export interface DependencyFact {
+  id: string;
+  capability: string;
+  versionConstraint?: string;
+  source: { repositoryId: string; commitSha: string; path: string; lineRange?: [number, number] };
+  classification: FactClassification;
+  requiredFor: RequiredFor;
+  confidence?: number;
+  conditions?: PlatformConstraint[];
+  note?: string;
+}
+
+export interface Repository {
+  id: string;
+  name: string;
+  path: string;
+  kind: "git" | "directory";
+  registeredAt: string;
+  readOnly?: boolean;
+  restricted?: boolean;
+}
+
+export interface GitTopology {
+  isGit: boolean;
+  head?: string;
+  branch?: string;
+  branches: string[];
+  remotes: { name: string; url: string }[];
+  worktrees: string[];
+  dirty: boolean;
+  untracked: string[];
+  modified: string[];
+  submodules: string[];
+  shallow: boolean;
+  lfs: boolean;
+  empty: boolean;
+}
+
+export interface RepositorySnapshot {
+  sourcePath?: string;
+  profile?: RepositoryProfile;
+  id: string;
+  repositoryId: string;
+  commitSha: string;
+  /** content digest of the captured tree (covers non-git directories and preserved user changes) */
+  treeDigest: string;
+  includesUncommitted: boolean;
+  createdAt: string;
+  strategy: RepositoryStrategy;
+  branch?: string;
+}
+
+export interface TaskSource { branch?: string; folder?: string }
+export interface TaskTarget { repositoryId?: string; branch?: string }
+export interface PinnedTaskTarget {
+  repositoryId: string;
+  branch?: string;
+  expectedHead?: string;
+  baseHead?: string;
+}
+
+export type RepositoryScenario =
+  | "empty" | "non-git" | "clean" | "dirty" | "monorepo" | "polyrepo" | "submodules" | "lfs"
+  | "shallow" | "read-only" | "restricted" | "legacy" | "hardware-dependent" | "local-only";
+
+export interface RepositoryStrategy {
+  scenarios: RepositoryScenario[];
+  checkout: "worktree" | "clone" | "snapshot-copy" | "read-only";
+  delivery: "pull-request" | "local-commit" | "patch-bundle" | "proposal-only";
+  notes: string[];
+}
+
+/** RepositoryProfile — discovered architecture and dependency information */
+export interface RepositoryProfile {
+  repositoryId: string;
+  commitSha: string;
+  scannedAt: string;
+  languages: string[];
+  frameworks: string[];
+  buildSystems: string[];
+  packageManagers: string[];
+  modules: { path: string; kind: string; name: string }[];
+  services: { name: string; image?: string; source: string }[];
+  agentInstructions: string[];
+  ciSystems: string[];
+  facts: DependencyFact[];
+  conflicts: FactConflict[];
+  git: GitTopology;
+  strategy: RepositoryStrategy;
+  summary: string;
+}
+
+export interface FactConflict {
+  capability: string;
+  facts: { constraint?: string; path: string; classification: FactClassification }[];
+  resolutionOptions: string[];
+}
+
+export const RKP_DECISION_MODELS = ["jev", "microsoft-decision", "cohere-rerank", "azure-openai"] as const;
+export const RKP_LLM_TASKS = ["behavior", "business-rules", "both"] as const;
+export interface RkpOptions {
+  decisionModel?: typeof RKP_DECISION_MODELS[number];
+  llm?: typeof RKP_LLM_TASKS[number];
+}
+export interface RkpModelOptions {
+  available: boolean;
+  decisionModels: { id: NonNullable<RkpOptions["decisionModel"]>; model: string }[];
+  llmModel: string | null;
+}
+export interface RkpScannerCatalog {
+  available: boolean;
+  scanners: { id: string; version: string; family: string; platformPack?: string }[];
+}
+export interface RkpScannerRun {
+  id: string;
+  version: string;
+  files: number;
+  observations: number;
+  supersededFiles: number;
+  supersededObservations: number;
+  diagnostics: number;
+  kinds: Record<string, number>;
+}
+export interface RkpScannerFinding {
+  kind: string;
+  label?: string;
+  path: string;
+  line: number;
+  endLine: number;
+  evidenceId: string;
+  excerpt: string;
+  masked: boolean;
+  truncated: boolean;
+}
+export interface RkpScannerRunIndex {
+  scanner: RkpScannerRun;
+  evidenceRef: string;
+}
+export interface RkpSummary {
+  models: { decision?: string; llm?: string };
+  topology?: string;
+  kinds: Record<string, number>;
+  coverage: Record<string, { numerator: number; denominator: number }>;
+  decisions: Record<string, number>;
+  abstentions: Record<string, number>;
+  components: { name: string; root: string; kind: string; status: string; language?: string; decisionId?: string; evidenceIds: string[];
+    citations?: { path: string; line: number }[] }[];
+  groups?: Record<string, { total: number; items: { id: string; name: string; kind: string; citations: { path: string; line: number }[] }[] }>;
+}
+export interface RepositoryKnowledgeRef {
+  id: string;
+  repositoryId: string;
+  commitSha: string;
+  rkpHash: string;
+  summaryRef: string;
+}
+export interface RepositoryKnowledge extends RepositoryKnowledgeRef {
+  snapshotId: string;
+  manifestRef: string;
+  scannersRef?: string;
+  engineVersion: string;
+  status: "complete" | "partial";
+  counts: Record<string, number>;
+  options: RkpOptions;
+  createdAt: string;
+}
+
+// ───────────────────────── Planning (§6) ─────────────────────────
+export type DependencyKind = "contract" | "artifact" | "implementation" | "resource" | "verification" | "approval" | "release";
+
+export interface WorkPackage {
+  apiVersion: typeof API_VERSION;
+  kind: "WorkPackage";
+  metadata: { id: string; initiativeId: string; revision: number };
+  spec: {
+    title: string;
+    type: "implementation" | "analysis" | "testing" | "e2e" | "data" | "bootstrap" | "repair";
+    repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string }[];
+    target?: PinnedTaskTarget;
+    objective: string;
+    dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
+    scope: { writable: string[]; protected: string[] };
+    workflow?: Workflow;
+    skillLock?: (SkillSpec & { digest: string })[];
+    checks?: WorkflowChecks;
+    repositoryKnowledge?: RepositoryKnowledgeRef;
+    output?: "change" | "report";
+    skills: string[];
+    capabilities: string[];
+    acceptance: string[];
+    execution: {
+      preferredHarness: HarnessId;
+      fallbackHarnesses: HarnessId[];
+      maxAttempts: number;
+      timeoutMinutes: number;
+      workloadProfile?: WorkloadProfileId;
+      isolation?: "standard" | "dedicated";
+      network?: "restricted" | "approved-registry" | "approved-model-endpoints" | "open";
+      /** explicit reservation override (calibrated sizing, §21.1) */
+      resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
+      /** conformance-fixture script (only honoured by the fixture harness) */
+      fixture?: { edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown };
+    };
+    delivery: { strategy: "integration-queue" | "independent-pr" | "local-commit" | "patch"; approvalRequired: boolean };
+    /** optional: a command that validates the package (e.g. "npm test") */
+    verifyCommand?: string;
+  };
+}
+
+export type WorkPackageState =
+  | "Planned" | "Ready" | "Provisioning" | "Running" | "Verifying" | "IntegrationQueued" | "Integrated" | "Delivered"
+  | "Blocked" | "ApprovalRequired" | "Interrupted" | "RepairRequired" | "Cancelled" | "Failed";
+
+export const WORKFLOWS = ["feature", "bootstrap", "fix", "modernization", "performance", "migration", "conversion", "review", "audit", "demo"] as const;
+export type Workflow = typeof WORKFLOWS[number];
+export interface WorkflowChecks {
+  test?: string;
+  preview?: { path: string; build?: string };
+  probe?: string;
+  targetProbe?: string;
+  sourceProbe?: string;
+  prepare?: string;
+  recover?: string;
+  compatibility?: { name: string; command: string }[];
+  tolerance?: number;
+  inputFiles?: string[];
+  /** Content-addressed expected records checked independently of rehearsal probes. */
+  expectedInventory?: string;
+  samples?: number;
+  metricUnit?: string;
+  expectedFailure?: string;
+  testFiles?: string[];
+  minimumImprovementPct?: number;
+  direction?: "lower" | "higher";
+  controls?: string[];
+  services?: string[];
+  migrationOrder?: string[];
+  byRepository?: Record<string, Omit<WorkflowChecks, "byRepository" | "migrationOrder">>;
+}
+export interface Initiative {
+  workflow?: Workflow;
+  checks?: WorkflowChecks;
+  rkp?: RkpOptions;
+  sources?: Record<string, TaskSource>;
+  target?: TaskTarget;
+  id: string;
+  title: string;
+  objective: string;
+  repositoryIds: string[];
+  createdAt: string;
+  status: "draft" | "planned" | "approved" | "executing" | "delivered" | "cancelled";
+  planId?: string;
+}
+
+export interface PlanEvidenceSource {
+  scannerId: string;
+  evidenceId: string;
+  path: string;
+  line: number;
+  label: string;
+}
+export interface PlanEvidenceStep {
+  title: string;
+  action: string;
+  acceptance: string;
+  evidence: PlanEvidenceSource[];
+}
+export interface PlanEvidenceRevision {
+  basePlanId: string;
+  knowledgeId: string;
+  summary: string;
+  steps: PlanEvidenceStep[];
+  rehearsalInventory?: RehearsalInventory;
+}
+
+export type RehearsalInventoryRecord = Record<string, unknown> & { id: string };
+export interface RehearsalInventory {
+  name: string;
+  records: RehearsalInventoryRecord[];
+}
+
+export interface ExecutionPlan {
+  id: string;
+  initiativeId: string;
+  revision: number;
+  approved: boolean;
+  approvedBy?: string;
+  approvedDigest?: string;
+  createdAt: string;
+  solutionDesign: { summary: string; components: string[]; decisions: string[]; contracts: string[];
+    scannerEvidence?: { knowledge: RepositoryKnowledgeRef; steps: PlanEvidenceStep[] } };
+  packages: WorkPackage[];
+  planner: string;
+  conflicts: ScopeConflict[];
+  contractApprovals?: Record<string, { digest: string; by: string; at: string; artifactRef: string }>;
+}
+
+export interface ScopeConflict { a: string; b: string; kind: "path" | "protected" | "resource" | "manifest"; detail: string }
+
+// ───────────────────────── Agent / skill / capability (§4.1) ─────────────────────────
+export type HarnessId = "codex" | "claude" | "opencode" | "pi" | "fixture";
+export interface AgentSpec { role: string; harness: HarnessId; model?: string; skills: string[]; capabilities: string[] }
+export interface SkillSpec {
+  id: string;
+  version: string;
+  description: string;
+  requires: Requirement[];
+  procedure: string[];
+  verifier?: string;
+  workflow?: Workflow;
+  inputs?: (keyof Omit<WorkflowChecks, "byRepository" | "migrationOrder">)[];
+  output?: "change" | "report";
+}
+
+// ───────────────────────── Environment Factory (§7–§16) ─────────────────────────
+export type RequirementSourceKind = "repository" | "work-package" | "harness" | "skill" | "capability" | "policy" | "component" | "expansion";
+
+/** EnvironmentRequirement — required environmental property */
+export interface Requirement {
+  capability: string;
+  versionConstraint?: string;
+  optional?: boolean;
+  requiredFor?: RequiredFor;
+  classification?: FactClassification;
+  source?: { kind: RequirementSourceKind; ref: string; path?: string; lineRange?: [number, number] };
+  conditions?: PlatformConstraint[];
+}
+
+export type ComponentCategory =
+  | "os" | "runtime" | "build" | "library" | "harness" | "utility" | "testing" | "service" | "capability" | "hardware" | "security" | "external";
+export type ComponentLifecycle = "proposed" | "validated" | "certified" | "active" | "deprecated" | "retired";
+
+/** §10.2 */
+export interface EnvironmentComponent {
+  apiVersion: typeof API_VERSION;
+  kind: "EnvironmentComponent";
+  metadata: { id: string; version: string; category: ComponentCategory; lifecycle: ComponentLifecycle; provenance: string; description?: string };
+  spec: {
+    provides: string[];
+    /** concrete versions this component can materialize, newest last not required */
+    versions: string[];
+    defaultVersion?: string;
+    requires: Requirement[];
+    conflicts?: string[];
+    platforms: string[];
+    /** preference weight when several components provide the same capability (higher wins) */
+    preference?: number;
+    bindings: {
+      docker?: { layer: "base" | "system" | "toolchain" | "harness" | "utility" | "testing"; image?: string; run?: string[]; env?: Record<string, string> };
+      native?: { probe: string; versionRegex?: string; installerRef?: string };
+      vm?: { provisionerRef: string };
+      service?: ServiceRecipe;
+    };
+    verification: { probe: string; command?: string }[];
+    security: { privileged: boolean; networkProfile: string; classification?: "standard" | "elevated" | "restricted" };
+    lifecycle: { cacheable: boolean; immutable: boolean };
+  };
+}
+
+export interface ResolvedNode {
+  componentId: string;
+  category: ComponentCategory;
+  resolvedVersion: string;
+  provides: string[];
+  dependsOn: string[];
+  /** why this component is present — provenance chain */
+  reasons: { capability: string; constraint?: string; source: Requirement["source"]; classification?: FactClassification }[];
+  optional: boolean;
+  lifecycle: ComponentLifecycle;
+}
+
+export interface ResolutionConflict {
+  capability: string;
+  kind: "version" | "incompatible" | "platform" | "cycle" | "unprovided" | "unapproved-inferred";
+  detail: string;
+  constraints: { constraint?: string; source: Requirement["source"] }[];
+  resolutionOptions: string[];
+}
+
+export interface DependencyGraph {
+  platform: Platform;
+  nodes: ResolvedNode[];
+  edges: { from: string; to: string; capability: string }[];
+  conflicts: ResolutionConflict[];
+  pendingApprovals: Requirement[];
+  warnings: string[];
+}
+
+export interface PolicyDecision {
+  id: string;
+  allowed: boolean;
+  policyId: string;
+  policyRevision: string;
+  decisions: { rule: string; effect: "allow" | "deny" | "require-approval"; subject: string; reason: string }[];
+  digest: string;
+}
+
+/** §13 */
+export interface EnvironmentLock {
+  schemaVersion: string;
+  environmentDigest: string;
+  compilerVersion: string;
+  registryRevision: string;
+  platform: { os: string; architecture: string };
+  baseImageDigest?: string;
+  components: { componentId: string; resolvedVersion: string; artifactDigest: string; recipeDigest: string; dependencies: string[] }[];
+  applicationLockfileDigests: string[];
+  verificationPlanRef: string;
+  policyDecisionRef: string;
+}
+
+export type WorkloadProfileId =
+  | "repository-analysis" | "standard-implementation" | "build-intensive" | "browser-testing" | "data-engineering" | "large-monorepo" | "gpu" | "apple-native";
+
+/** §12 Environment IR */
+export interface EnvironmentPlan {
+  apiVersion: typeof API_VERSION;
+  kind: "EnvironmentPlan";
+  metadata: { id: string; revision: number; digest: string };
+  source: { repository: string; commit: string; workPackage?: string };
+  platform: Platform;
+  base: { component: string; version: string };
+  toolchains: { component: string; version: string }[];
+  harness?: { component: string; version: string };
+  capabilities: string[];
+  utilities: { component: string; version: string }[];
+  services: { component: string; version: string; isolation: "per-workspace" | "shared" }[];
+  resources: { cpu: number; memoryGB: number; diskGB: number; gpu?: number; profile: WorkloadProfileId };
+  security: { profile: "standard" | "dedicated" | "restricted"; network: "restricted" | "approved-registry" | "approved-model-endpoints" | "open" | "offline"; secrets: "brokered"; privileged: boolean };
+  lifecycle: { mode: "ephemeral" | "persistent"; checkpoint: "enabled" | "disabled"; ttlMinutes: number };
+  verification: string[];
+}
+
+export type RuntimeKind = "native" | "docker" | "vmss-docker" | "dedicated-vm" | "kubernetes" | "remote";
+
+export interface ServiceRecipe {
+  image: string;
+  port: number;
+  env?: Record<string, string>;
+  healthcheck?: string;
+  command?: string[];
+  passwordEnv?: string;
+  userEnv?: string;
+  databaseEnv?: string;
+}
+
+export const SERVICE_RESERVATION = { cpu: 0.75, memoryGB: 0.75 } as const;
+
+export function serviceEnvironmentPrefix(componentId: string) {
+  return "DEVSTUDIO_" + componentId.split(".").at(-1)!.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+}
+
+export interface RuntimeService extends ServiceRecipe {
+  componentId: string;
+}
+
+export interface PhysicalRuntimePlan {
+  id: string;
+  environmentDigest: string;
+  runtime: RuntimeKind;
+  runnerId: string;
+  poolId: string;
+  imageKey: string;
+  dependencyCacheKey: string;
+  cacheStatus: "hit" | "miss" | "not-applicable";
+  reuseStrategy: "exact-image" | "repository-environment" | "component-composition" | "custom-discovery" | "native-toolchain";
+  resources: EnvironmentPlan["resources"];
+  candidates: { runnerId: string; runtime: RuntimeKind; eligible: boolean; score?: number; rejections: string[]; breakdown?: Record<string, number> }[];
+  artifacts: { kind: "dockerfile" | "native-setup" | "kubernetes-job" | "service-topology" | "vm-provisioning"; name: string; content: string }[];
+  serviceSpecs?: RuntimeService[];
+  modelHosts?: string[];
+  estimatedProvisioningSeconds: number;
+}
+
+export interface CompiledEnvironment {
+  requirements: Requirement[];
+  graph: DependencyGraph;
+  policy: PolicyDecision;
+  lock?: EnvironmentLock;
+  logicalPlan?: EnvironmentPlan;
+  physicalPlan?: PhysicalRuntimePlan;
+  status: "compiled" | "blocked";
+  blockedReasons: string[];
+  compiledAt: string;
+}
+
+/** §16.1 */
+export interface EnvironmentExpansionRequest {
+  executionId: string;
+  environmentRevision: number;
+  operation: "environment.expand";
+  requirement: { capability: string; preferredComponent?: string; versionConstraint?: string; reason: string; evidenceRef?: string };
+}
+
+// ───────────────────────── Runners & leases (§20–§22) ─────────────────────────
+export interface ComponentRef { componentId: string; version: string }
+
+/** §20.2 */
+export interface RunnerRegistration {
+  runnerId: string;
+  poolId: string;
+  platform: Platform;
+  runtimes: RuntimeKind[];
+  installedComponents: ComponentRef[];
+  cachedImages: string[];
+  capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number };
+  hardwareCapabilities: string[];
+  securityProfiles: string[];
+  networkProfiles: string[];
+  status: "ready" | "busy" | "draining" | "offline";
+  /** true when the runner is a declared pool member not backed by a live daemon (enterprise planning only) */
+  declaredOnly?: boolean;
+  executionUnavailable?: string;
+  jobTransport?: "pull-v1";
+  costPerHour?: number;
+  provisioningSeconds?: number;
+  lastHeartbeat?: string;
+  reserved?: { cpu: number; memoryGB: number };
+}
+
+export interface ResourceBinding { kind: "service" | "port" | "device" | "browser"; name: string; endpoint: string; isolation: string }
+export interface CredentialBinding { name: string; broker: string; scope: string; expiresAt: string; redacted: true }
+
+/** §22 */
+export interface EnvironmentLease {
+  leaseId: string;
+  executionId: string;
+  fencingToken: number;
+  environmentDigest: string;
+  environmentRevision: number;
+  runnerId: string;
+  runtimeId: string;
+  workspaceId: string;
+  resourceBindings: ResourceBinding[];
+  credentialBindings: CredentialBinding[];
+  issuedAt: string;
+  expiresAt: string;
+  readinessEvidenceRef: string;
+  status: "active" | "expired" | "released" | "superseded";
+}
+
+export interface ReadinessResult { probe: string; ok: boolean; detail: string; durationMs: number; unsupported?: boolean }
+
+// ───────────────────────── Runtime adapter (§19) ─────────────────────────
+export interface RuntimeCapabilities { runtime: RuntimeKind; available: boolean; reason?: string; isolation: string[]; platform: Platform }
+export interface RuntimeHandle {
+  runtimeId: string;
+  runtime: RuntimeKind;
+  runnerId?: string;
+  executionRuntime?: RuntimeKind;
+  workdir?: string;
+  runCommand?: (command: string, timeoutMs?: number) => Promise<{ code: number; stdout: string; stderr: string }>;
+  workspacePath: string;
+  readOnlySource?: boolean;
+  enforcedReadOnlySource?: boolean;
+  imageId?: string;
+  serviceImageIds?: Record<string, string>;
+  bindings?: ResourceBinding[];
+  env: Record<string, string>;
+}
+export interface ProvisionOptions { modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string> }
+export interface ExecutionPolicy { network: string; allowPaths: string[]; denyPaths: string[]; privileged: boolean; cpu: number; memoryGB: number }
+export interface EnforcementReport { enforced: string[]; unsupported: string[]; boundary: string }
+export interface HydrationBundle { contextBundle: AgentContextBundle; instructionFiles: Record<string, string> }
+export interface HydrationResult { files: string[] }
+export interface LaunchSpec { remoteHarness?: { harness: HarnessId; context: AgentContextBundle }; command: string; args: string[]; env: Record<string, string>; cwd: string; stdin?: string; keepStdinOpen?: boolean }
+export interface ProcessHandle { pid: number; runtimeId: string }
+export interface RuntimeStatus { alive: boolean; detail: string }
+export interface CheckpointRef { checkpointId: string; artifact: ArtifactRef }
+
+export interface RuntimeAdapter {
+  readonly kind: RuntimeKind;
+  discover(): Promise<RuntimeCapabilities>;
+  provision(plan: PhysicalRuntimePlan, workspacePath: string, options?: ProvisionOptions): Promise<RuntimeHandle>;
+  enforce(runtime: RuntimeHandle, policy: ExecutionPolicy): Promise<EnforcementReport>;
+  hydrate(runtime: RuntimeHandle, bundle: HydrationBundle): Promise<HydrationResult>;
+  launch(runtime: RuntimeHandle, process: LaunchSpec, onLine: (stream: "stdout" | "stderr", line: string) => void, onExit: (code: number | null) => void): Promise<ProcessHandle>;
+  writeInput?(runtime: RuntimeHandle, text: string | null): Promise<void>;
+  inspect(runtime: RuntimeHandle): Promise<RuntimeStatus>;
+  checkpoint(runtime: RuntimeHandle): Promise<CheckpointRef>;
+  terminate(runtime: RuntimeHandle): Promise<void>;
+  release(runtime: RuntimeHandle): Promise<void>;
+}
+
+// ───────────────────────── Harness adapter (§25) ─────────────────────────
+export interface HarnessCapabilities {
+  harness: HarnessId;
+  available: boolean;
+  version?: string;
+  integration: { preferred: string; active: string | null; fallback: string };
+  session: string;
+  eventTransport: string;
+  permissions: string;
+  context: string;
+  modelSelection: string;
+  customTools: string;
+  supports: Record<"steer" | "resume" | "approvals" | "cancel" | "structuredEvents" | "mcp", boolean>;
+  unsupportedReason?: string;
+  supportsUserReplies?: boolean;
+}
+
+export interface AgentContextBundle {
+  workPackage: WorkPackage;
+  repositorySnapshot: string;
+  architectureRefs: string[];
+  repositoryKnowledge?: RepositoryKnowledgeRef;
+  contractRefs: string[];
+  decisionRefs: string[];
+  dependencyArtifactRefs: string[];
+  dependencyInputs?: ExecutionAttempt["dependencyInputs"];
+  codingStandards: string[];
+  acceptanceCriteria: string[];
+  allowedCapabilities: string[];
+  executionPolicyRef: string;
+  priorCheckpointRef?: string;
+  steering?: string[];
+}
+
+export interface PreflightResult { ok: boolean; checks: ReadinessResult[] }
+export interface SessionHandle { sessionId: string; harness: HarnessId; pid?: number; providerSessionRef?: string; interactive?: boolean }
+export interface SessionStatus {
+  state: "running" | "completed" | "failed" | "cancelled" | "unknown";
+  detail?: string;
+  /** Present for reply-based reports, including an empty reply when the turn produced no report. */
+  reportOutput?: string;
+}
+export type ApprovalDecision = "approve" | "deny";
+export interface AgentQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: { label: string; description: string }[];
+  allowOther: boolean;
+}
+export type AgentInteraction =
+  | { id: string; kind: "question"; questions: AgentQuestion[] }
+  | { id: string; kind: "approval"; tool: "command" | "file-change"; reason?: string; command?: string; paths?: string[] };
+export type AgentInteractionResponse =
+  | { kind: "question"; answers: Record<string, string> }
+  | { kind: "approval"; decision: ApprovalDecision };
+export interface HarnessExecutionRequest { execution: ExecutionRequest; context: AgentContextBundle; launch: LaunchSpec; runtime: RuntimeHandle }
+export interface ResumeRequest { execution: ExecutionRequest; checkpoint: PortableCheckpoint; runtime: RuntimeHandle; context: AgentContextBundle }
+export interface ExecutionArtifacts { diff: string; changedFiles: string[]; log: string[] }
+
+export interface AgentEvent {
+  type: "session.started" | "message" | "tool.started" | "tool.completed" | "approval.requested" | "interaction.requested" | "interaction.resolved" | "environment.expansion.requested" | "error" | "completed" | "raw";
+  at: string;
+  text?: string;
+  tool?: string;
+  data?: unknown;
+}
+
+export interface CodingHarnessAdapter {
+  readonly id: HarnessId;
+  discover(): Promise<HarnessCapabilities>;
+  preflight(environment: EnvironmentLease, runtime: RuntimeHandle): Promise<PreflightResult>;
+  prepare(context: AgentContextBundle, runtime: RuntimeHandle): Promise<LaunchSpec>;
+  start(request: HarnessExecutionRequest, adapter: RuntimeAdapter): Promise<SessionHandle>;
+  events(session: SessionHandle, cursor?: number): AsyncIterable<AgentEvent>;
+  inspect(session: SessionHandle): Promise<SessionStatus>;
+  respondToApproval(requestId: string, decision: ApprovalDecision): Promise<void>;
+  steer(session: SessionHandle, instruction: string): Promise<void>;
+  pendingInteractions?(session: SessionHandle): AgentInteraction[];
+  respond?(session: SessionHandle, requestId: string, response: AgentInteractionResponse): Promise<void>;
+  cancel(session: SessionHandle): Promise<void>;
+  resume(request: ResumeRequest, adapter: RuntimeAdapter): Promise<SessionHandle>;
+  collect(session: SessionHandle, runtime: RuntimeHandle): Promise<ExecutionArtifacts>;
+}
+
+// ───────────────────────── Execution (§26, §29) ─────────────────────────
+export interface ExecutionRequest {
+  executionId: string;
+  initiativeId: string;
+  workPackageRef: VersionedRef;
+  agent: { role: string; harness: HarnessId; model?: string; skills: { id: string; version: string; digest: string }[] };
+  source: { repositoryId: string; baselineCommit: string; snapshotRef: string };
+  environment: { logicalPlanRef: string; environmentLockRef: string; physicalPlanRef: string };
+  contextBundleRef: string;
+  policyRef: string;
+  budget: { timeoutMinutes: number; maxAttempts: number; maxModelCost?: number };
+  checkpointRef?: string;
+}
+
+export type ExecutionState =
+  | "Requested" | "Provisioning" | "Running" | "Checkpointing" | "Verifying" | "Succeeded" | "Failed" | "Interrupted" | "Cancelled";
+
+export interface ExecutionAttempt {
+  executionId: string;
+  attempt: number;
+  workPackageId: string;
+  planId: string;
+  initiativeId: string;
+  harness: HarnessId;
+  state: ExecutionState;
+  idempotencyKey: string;
+  environmentId?: string;
+  leaseId?: string;
+  workspaceId?: string;
+  sessionId?: string;
+  interactive?: boolean;
+  pid?: number;
+  startedAt: string;
+  endedAt?: string;
+  error?: string;
+  evidenceRef?: string;
+  checkpointRef?: string;
+  changeSetId?: string;
+  reportRef?: string;
+  sourceBaseline?: string;
+  dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string }[];
+  steering: string[];
+  queuedSteering?: string[];
+  dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string };
+}
+
+/** §29 portable checkpoint */
+export interface PortableCheckpoint {
+  checkpointId: string;
+  executionId: string;
+  workPackage: WorkPackage;
+  sourceBaseline: string;
+  currentDiff: string;
+  environmentLockRef: string;
+  completedRequirements: string[];
+  remainingAcceptance: string[];
+  testResults: string[];
+  unresolvedErrors: string[];
+  decisions: string[];
+  createdAt: string;
+}
+
+export interface EnvironmentRecord {
+  environmentId: string;
+  revision: number;
+  state: EnvironmentState;
+  workPackageId?: string;
+  executionId?: string;
+  runtimeImageId?: string;
+  runtimeId?: string;
+  runtimeServiceImages?: Record<string, string>;
+  compiled: CompiledEnvironment;
+  readiness: ReadinessResult[];
+  history: { at: string; from: EnvironmentState | null; to: EnvironmentState; note?: string }[];
+  revisions: { revision: number; digest: string; reason: string; at: string }[];
+}
+
+export type EnvironmentState =
+  | "Requested" | "Resolving" | "Compiled" | "Blocked" | "Provisioning" | "Hydrating" | "Verifying" | "Ready" | "Leased" | "Running"
+  | "Checkpointing" | "Releasing" | "Released" | "Failed";
+
+export interface ChangeSet { id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string }
+
+export interface VerificationResult { passed: boolean; checks: { name: string; passed: boolean; detail: string }[] }
+export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: number }
+
+/** §39 */
+export interface ExecutionEvidence {
+  executionId: string;
+  sourceBaseline: string;
+  resultCommit?: string;
+  workPackageRevision: number;
+  contextDigest: string;
+  environmentDigest: string;
+  environmentLockRef: string;
+  imageDigest?: string;
+  serviceImageDigests?: Record<string, string>;
+  harnessVersion: string;
+  modelIdentifier?: string;
+  policyDecisionRef: string;
+  readinessEvidenceRef: string;
+  changedFiles: string[];
+  testResults: ArtifactRef[];
+  workflowEvidence?: ArtifactRef;
+  preview?: { path: string; artifact?: ArtifactRef; error?: string };
+  buildResults: ArtifactRef[];
+  securityResults: ArtifactRef[];
+  scopeValidation: VerificationResult;
+  acceptanceValidation: VerificationResult;
+  resourceUsage: ResourceUsage;
+  eventLedgerRef: string;
+}
+
+export interface IntegrationBatch {
+  id: string;
+  initiativeId: string;
+  changeSetIds: string[];
+  state: "queued" | "integrating" | "validated" | "conflict" | "failed" | "published";
+  steps: { step: "collect" | "verify" | "reconcile" | "integrate" | "validate" | "review" | "publish" | "deliver"; ok: boolean; detail: string; at: string }[];
+  integrationBranch?: string;
+  acceptedHead?: string;
+  candidatePath?: string;
+  pendingDelivery?: DeliveryRecord;
+  deliveryStrategy?: Exclude<DeliveryRecord["strategy"], "findings-report">;
+  validatedHead?: string;
+  repositoryId?: string;
+  destinationRepositoryId?: string;
+  destinationBranch?: string;
+  /** integration-branch HEAD before this batch was applied (review range start; stable across retries) */
+  baseHead?: string;
+  createdAt: string;
+}
+
+export interface DeliveryRecord {
+  id: string;
+  batchId?: string;
+  executionId?: string;
+  strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
+  pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string };
+  outcome: "created" | "failed" | "not-configured";
+  ref?: string;
+  artifact?: ArtifactRef;
+  detail: string;
+  destinationPath?: string;
+  idempotencyKey: string;
+  createdAt: string;
+}
+
+// ───────────────────────── Events (§37) ─────────────────────────
+export interface EngineeringEvent {
+  eventId: string;
+  eventType: string;
+  timestamp: string;
+  initiativeId: string;
+  workPackageId?: string;
+  executionId?: string;
+  environmentId?: string;
+  runnerId?: string;
+  correlationId: string;
+  causationId?: string;
+  sequence?: number;
+  actor: { type: "human" | "agent" | "system"; identity: string; harness?: string };
+  artifactRefs: string[];
+  payload: unknown;
+}
+
+export const EVENT_CATALOG = [
+  "repository.registered", "repository.snapshot.created", "repository.dependencies.discovered",
+  "repository.knowledge.compiled",
+  "plan.created", "plan.revised", "plan.approved", "contract.approved",
+  "environment.requirements.extracted", "environment.compiled", "environment.resolved", "environment.image.cache_hit",
+  "environment.image.built", "environment.provisioned", "environment.hydrated", "environment.verified",
+  "environment.lease.acquired", "environment.expansion.requested", "environment.revised", "environment.released",
+  "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
+  "agent.execution.started", "agent.tool.started", "agent.tool.completed", "agent.approval.requested", "agent.user_input.requested", "agent.interaction.resolved", "agent.interaction.responded",
+  "agent.execution.interrupted", "agent.checkpoint.created", "agent.execution.completed",
+  "verification.completed", "change.scope.violation", "integration.conflict.detected", "integration.completed",
+  "delivery.pr.created", "delivery.ci.completed", "delivery.merged",
+  // implementation extensions (documented in README §Event catalog)
+  "agent.message", "agent.steering.submitted", "environment.expansion.denied", "environment.expansion.failed",
+  "control-plane.operation",
+  "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
+] as const;

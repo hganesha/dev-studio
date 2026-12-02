@@ -1,0 +1,106 @@
+# Skill registry — reusable engineering procedures and their environment requirements (§8.1)
+- id: java.service.implementation
+  version: 1.0.0
+  description: Implement Java service endpoints following repository conventions
+  requires: [{ capability: runtime.java, version: ">=17" }]
+- id: api.contract.validation
+  version: 1.0.0
+  description: Validate implementation against approved API contracts
+  requires: [{ capability: contract.validation }]
+- id: testing.integration
+  version: 1.0.0
+  description: Author and run integration tests against isolated services
+  requires: [{ capability: studio.capabilities }]
+- id: frontend.react.implementation
+  version: 1.0.0
+  description: Implement React UI following repository conventions
+  requires: [{ capability: runtime.node, version: ">=20" }]
+- id: testing.browser
+  version: 1.0.0
+  description: Browser end-to-end tests
+  requires: [{ capability: testing.playwright }]
+- id: database.migration
+  version: 1.0.0
+  description: Author and verify schema migrations
+  requires: [{ capability: database.postgresql }]
+- id: python.service.implementation
+  version: 1.0.0
+  description: Implement Python services
+  requires: [{ capability: runtime.python, version: ">=3.10" }]
+- id: media.processing
+  version: 1.0.0
+  description: Audio/video processing tasks
+  requires: [{ capability: media.transcode }]
+- id: repository.analysis
+  version: 1.0.0
+  description: Read-only repository analysis
+  requires: [{ capability: search.code }]
+- id: workflow.feature
+  version: 1.0.0
+  workflow: feature
+  output: change
+  description: Deliver a behavior change against repository conventions.
+  procedure: [Trace the affected call paths and existing contracts., Implement the smallest complete change and its acceptance tests., Run the approved clean-checkout verification command.]
+  verifier: new_tests_pass
+- id: workflow.bootstrap
+  version: 1.0.0
+  workflow: bootstrap
+  output: change
+  description: Establish a runnable project from an empty baseline.
+  procedure: [Choose the stack from the objective and record setup instructions., Implement one complete user-visible slice with its dependencies and tests., Exercise installation and the acceptance scenario from a clean checkout.]
+  verifier: new_tests_pass
+- id: workflow.fix
+  version: 1.0.0
+  workflow: fix
+  output: change
+  inputs: [probe, expectedFailure]
+  description: Reproduce and repair an existing defect.
+  procedure: [Identify the failing behavior and its expected failure signature., Add the approved regression case and confirm the baseline failure., Fix the cause and run the same case on the candidate.]
+  verifier: regression@1
+- id: workflow.modernization
+  version: 1.0.0
+  workflow: modernization
+  output: change
+  inputs: [probe, compatibility]
+  description: Upgrade an implementation while preserving its public behavior.
+  procedure: [Inventory dependencies and supported contracts., Characterize the current behavior on the approved corpus., Upgrade in bounded increments and compare observable outputs.]
+  verifier: parity@1
+- id: workflow.performance
+  version: 1.0.0
+  workflow: performance
+  output: change
+  inputs: [probe, test, direction, minimumImprovementPct, metricUnit]
+  description: Improve a measured workload under a correctness constraint.
+  procedure: [Use the approved workload and metric., Profile the bottleneck and make a targeted change., Compare repeated measurements with identical inputs and run correctness checks.]
+  verifier: benchmark@1
+- id: workflow.migration
+  version: 1.0.0
+  workflow: migration
+  output: change
+  inputs: [prepare, sourceProbe, probe, targetProbe, recover]
+  description: Rehearse a migration and recovery on disposable data.
+  procedure: [Document the source-to-target mapping and invariants., Implement the migration and recovery path., Run the approved rehearsal and reconcile the resulting records.]
+  verifier: rehearsal@1
+- id: workflow.conversion
+  version: 1.0.0
+  workflow: conversion
+  output: change
+  inputs: [probe, targetProbe]
+  description: Port an implementation across languages or formats.
+  procedure: [Identify the source contract and representative corpus., Implement the target and preserve observable behavior., Compare both implementations on the approved corpus.]
+  verifier: parity@1
+- id: workflow.review
+  version: 1.0.0
+  workflow: review
+  output: report
+  description: Review source and produce traceable findings.
+  procedure: [Trace the affected callers and tests., Record reviewed file paths and line-specific findings., Submit the findings report even when no issues are found.]
+  verifier: findings@1
+- id: workflow.audit
+  version: 1.0.0
+  workflow: audit
+  output: report
+  inputs: [controls]
+  description: Assess an approved control set and record evidence and coverage.
+  procedure: [Identify the scope and approved controls., Inspect source and configuration for each control., Record the status and supporting evidence for every control.]
+  verifier: control-evidence@1

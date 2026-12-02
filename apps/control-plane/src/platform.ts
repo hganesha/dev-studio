@@ -1,0 +1,408 @@
+import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
+import { validateChecks } from "../../../packages/verification-engine/workflows.ts";
+import { validateRehearsalInventory } from "../../../packages/verification-engine/rehearsal-inventory.ts";
+import { packageKey } from "../../../packages/persistence/store.ts";
+import { cpSync, existsSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, readFileSync, statSync } from "node:fs";
+import { resolve, basename } from "node:path";
+import type { HarnessId, Initiative, PlanEvidenceRevision, PlanEvidenceSource, Repository, RepositoryKnowledge, RepositorySnapshot, RkpOptions, RkpScannerFinding,
+  RkpScannerRunIndex, RunnerRegistration, RuntimeKind, RuntimeAdapter, HarnessCapabilities } from "../../../packages/contracts/index.ts";
+import { DATA_DIR, ROOT, ensureDir, checkedGit, git, run } from "../../../packages/common/fsutil.ts";
+import { digestOf, newId, nowIso } from "../../../packages/common/canonical.ts";
+import { OperationalStore } from "../../../packages/persistence/store.ts";
+import { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
+import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
+import { ComponentRegistry } from "../../../packages/environment-factory/component-registry.ts";
+import { EnvironmentFactory } from "../../../packages/environment-factory/index.ts";
+import { discoverLocalRunner, declaredRunners } from "../../../packages/environment-factory/runner-registry.ts";
+import { loadPolicy } from "../../../packages/policy-engine/policy.ts";
+import { LeaseManager } from "../../../packages/execution-runtime/lease-manager.ts";
+import { WorkspaceManager } from "../../../packages/workspace-manager/workspace.ts";
+import { WorkflowEngine } from "../../../packages/workflow-runtime/engine.ts";
+import { createTreeVerifier } from "../../../packages/verification-engine/runtime.ts";
+import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
+import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
+import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
+import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
+import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
+import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
+import { branchName, browseLocalFolders, sourceOptions, taskSelections } from "../../../packages/repository-intelligence/selection.ts";
+import { createHarnessRegistry } from "../../../adapters/harness-common/registry.ts";
+import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
+import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
+import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
+import { PullRuntimeAdapter } from "../../../adapters/runtime-remote/transport.ts";
+import { RemoteRuntimeAdapter } from "../../../adapters/runtime-remote/index.ts";
+
+export type Platform = Awaited<ReturnType<typeof createPlatform>>;
+
+/** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
+export async function createPlatform(opts: { dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv } = {}) {
+  const dataDir = opts.dataDir ?? DATA_DIR;
+  ensureDir(dataDir);
+  const store = new OperationalStore(dataDir);
+  const ledger = new EventLedger(dataDir);
+  const artifacts = new ArtifactStore(dataDir);
+  const rkpCompiler = new RkpCompiler(dataDir, artifacts, opts.rkpEnvironment);
+  const registry = new ComponentRegistry();
+  const policy = loadPolicy("default");
+  const harnesses = createHarnessRegistry();
+  const docker = new DockerRuntimeAdapter(artifacts);
+  const dockerCaps = await docker.discover();
+  const remoteJobs = new RunnerJobs();
+  const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
+  if (dockerCaps.available) runtimes.docker = docker;
+
+  // runner daemon registration (in-process for the local edition) + declared enterprise pools
+  const local = await discoverLocalRunner(registry, { dockerAvailable: false });
+  const dockerInfo = dockerCaps.available ? await run("docker", ["info", "--format", "{{.NCPU}} {{.MemTotal}}"]) : undefined;
+  const [dockerCpu, dockerMemory] = (dockerInfo?.stdout ?? "").trim().split(" ").map(Number);
+  const localDocker: RunnerRegistration | undefined = dockerCaps.available ? {
+    ...local, runnerId: local.runnerId + "-docker", platform: dockerCaps.platform, runtimes: ["docker"], installedComponents: [],
+    capacity: { cpu: dockerCpu || local.capacity.cpu, memoryGB: Math.floor(dockerMemory / 1024 ** 3) || local.capacity.memoryGB, diskGB: local.capacity.diskGB },
+    networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"],
+  } : undefined;
+  const localIds = new Set([local.runnerId, localDocker?.runnerId]);
+  store.mutate((s) => {
+    for (const id of Object.keys(s.runners)) if (s.runners[id].declaredOnly || s.runners[id].poolId === "local") delete s.runners[id];
+    s.runners[local.runnerId] = local;
+    if (localDocker) s.runners[localDocker.runnerId] = localDocker;
+    for (const r of declaredRunners()) s.runners[r.runnerId] = r;
+  });
+  ledger.emitEvent({ eventType: "runner.registered", initiativeId: "-", runnerId: local.runnerId, payload: { platform: local.platform, runtimes: local.runtimes, components: local.installedComponents.length } });
+  const runnerInventory = (): RunnerRegistration[] => {
+    // explicit reservations from active leases (§21), not OS utilization
+    const active = Object.values(store.state.leases).filter((l) => l.status === "active");
+    return Object.values(store.state.runners).map((r) => {
+      const mine = active.filter(l => l.runnerId === r.runnerId).flatMap(l => {
+        const plan = store.state.environments[store.state.executions[l.executionId]?.environmentId ?? ""]?.compiled?.physicalPlan;
+        if (!plan) return [];
+        const sidecars = plan.runtime === "docker" ? plan.serviceSpecs?.length ?? 0 : 0;
+        const proxy = plan.runtime === "docker" && !!plan.modelHosts?.length;
+        return [{
+          cpu: plan.resources.cpu + sidecars * SERVICE_RESERVATION.cpu + (proxy ? 0.25 : 0),
+          memoryGB: plan.resources.memoryGB + sidecars * SERVICE_RESERVATION.memoryGB + (proxy ? 96 / 1024 : 0),
+        }];
+      });
+      // daemon-backed runners that stop heartbeating are treated as offline (never scheduled)
+      const stale = !r.declaredOnly && r.poolId !== "local" && r.lastHeartbeat && Date.now() - Date.parse(r.lastHeartbeat) > 45_000;
+      return { ...r, status: stale ? "offline" as const : r.status,
+        executionUnavailable: !r.declaredOnly && !localIds.has(r.runnerId) && (r.jobTransport !== "pull-v1" || !remoteJobs.available(r.runnerId)) ? "runner job channel is offline or disabled" : undefined,
+        reserved: { cpu: mine.reduce((a, b) => a + b.cpu, 0), memoryGB: mine.reduce((a, b) => a + b.memoryGB, 0) } };
+    });
+  };
+  const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
+
+  const factory = new EnvironmentFactory(registry, policy, runnerInventory);
+  const leases = new LeaseManager(store);
+  const workspaces = new WorkspaceManager(dataDir);
+  const supervisor = new HeuristicSupervisor(registry);
+  const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
+  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id) });
+  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
+  const reconciled = opts.reconcile === false ? [] : await engine.reconcile();
+
+  async function harnessAvailability(force = false): Promise<Record<HarnessId, HarnessCapabilities>> {
+    const out: any = {};
+    for (const [id, h] of Object.entries(harnesses)) out[id] = { ...(await (h as any).discover(force)), auth: (h as any).authStatus() };
+    return out;
+  }
+
+  // ───────── repository service ─────────
+  async function registerRepository(path: string, name?: string, flags: { readOnly?: boolean; restricted?: boolean } = {}): Promise<Repository> {
+    if (!existsSync(path)) throw new Error(`path not found: ${resolve(path)}`);
+    const abs = realpathSync(path);
+    if (!statSync(abs).isDirectory()) throw new Error("attach a repository or directory");
+    const existing = Object.values(store.state.repositories).find((r) => r.path === abs);
+    if (existing) return existing;
+    const top = await git(abs, "rev-parse", "--show-toplevel");
+    const isGit = top.code === 0 && realpathSync(top.stdout.trim()) === abs;
+    const repo: Repository = { id: newId("REPO"), name: name ?? basename(abs), path: abs, kind: isGit ? "git" : "directory", registeredAt: nowIso(), ...flags };
+    store.mutate((s) => { s.repositories[repo.id] = repo; });
+    ledger.emitEvent({ eventType: "repository.registered", initiativeId: "-", payload: { repositoryId: repo.id, path: abs, kind: repo.kind } });
+    return repo;
+  }
+  async function inspectRepository(id: string) {
+    const repo = store.state.repositories[id]; if (!repo) throw new Error("unknown repository");
+    const profile = await scanRepository(id, repo.path);
+    if (repo.readOnly) profile.strategy = { ...profile.strategy, scenarios: [...profile.strategy.scenarios, "read-only"], checkout: "read-only", delivery: "proposal-only" };
+    store.mutate((s) => { s.profiles[id] = profile; });
+    ledger.emitEvent({ eventType: "repository.dependencies.discovered", initiativeId: "-", payload: { repositoryId: id, facts: profile.facts.length, conflicts: profile.conflicts.length, summary: profile.summary }, artifactRefs: [artifacts.putJson(profile).uri] });
+    return profile;
+  }
+  async function snapshotRepository(id: string, includeUncommitted = false, requestedBranch?: unknown) {
+    const repo = store.state.repositories[id];
+    const profile = store.state.profiles[id] ?? (await inspectRepository(id));
+    const snap = await createSnapshot(id, repo.path, profile.strategy, includeUncommitted, dataDir, branchName(requestedBranch));
+    if (snap.sourcePath) {
+      const scanned = await scanRepository(id, snap.sourcePath);
+      snap.profile = { ...scanned, strategy: snap.strategy };
+    }
+    store.mutate(s => { s.snapshots[snap.id] = snap; });
+    const { profile: _profile, ...metadata } = snap;
+    ledger.emitEvent({ eventType: "repository.snapshot.created", initiativeId: "-", payload: metadata });
+    return snap;
+  }
+
+  async function analyzeRepository(id: string, requested: unknown = {}, snapshot?: RepositorySnapshot, by = "studio-user", branch?: unknown) {
+    const repo = store.state.repositories[id];
+    if (!repo) throw new Error("unknown repository");
+    const options = validateRkpOptions(requested) ?? {};
+    if (repo.restricted && usesRkpModels(options)) throw new Error("restricted repositories support rules-only RKP analysis");
+    const pinned = snapshot ?? await snapshotRepository(id, false, branch);
+    if (pinned.repositoryId !== id || !pinned.sourcePath || !await checkedGit(pinned.sourcePath, "ls-tree", "--name-only", pinned.commitSha)) {
+      throw new Error("RKP analysis requires existing brownfield source");
+    }
+    const report = await rkpCompiler.compile(pinned, options);
+    store.mutate(s => { s.repositoryKnowledge[report.id] = report; });
+    ledger.emitEvent({ eventType: "repository.knowledge.compiled", initiativeId: "-", actor: { type: "human", identity: by },
+      payload: { id: report.id, repositoryId: id, commitSha: report.commitSha, status: report.status, options },
+      artifactRefs: [report.summaryRef, report.manifestRef, ...(report.scannersRef ? [report.scannersRef] : [])] });
+    return report;
+  }
+
+  // ───────── planning ─────────
+  async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
+      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown) {
+    if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
+    if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
+    validateChecks(checks);
+    const rkp = validateRkpOptions(rkpOptions);
+    const { sources, target } = taskSelections(requestedSources, requestedTarget, repositoryIds);
+    if (rkp && (workflow === "bootstrap" || workflow === "demo")) throw new Error("RKP analysis requires a brownfield workflow");
+    if (workflow === "demo" && (Object.keys(sources ?? {}).length || target)) throw new Error("the conformance demo uses its fixture source and destination");
+    if (target?.repositoryId && !store.state.repositories[target.repositoryId]) throw new Error("target repository is not registered");
+    const requested = new Set(repositoryIds);
+    if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
+      throw new Error("verification inputs must reference repositories in this initiative");
+    }
+    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target,
+      repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const };
+    store.mutate((s) => { s.initiatives[ini.id] = ini; });
+    return ini;
+  }
+  async function planInitiative(initiativeId: string, by?: string) {
+    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    const repos = [];
+    for (const rid of ini.repositoryIds) {
+      const repo = store.state.repositories[rid];
+      const profile = store.state.profiles[rid] ?? (await inspectRepository(rid));
+      const selected = ini.sources?.[rid];
+      const snapshot = await snapshotRepository(rid, false, selected?.branch);
+      if (selected?.folder && (await checkedGit(snapshot.sourcePath!, "cat-file", "-t", snapshot.commitSha + ":" + selected.folder)) !== "tree") {
+        throw new Error(`${repo.name}: source folder is not a directory in the selected snapshot`);
+      }
+      repos.push({ repo, profile: snapshot.profile ?? profile, snapshot });
+    }
+    const proposed = await supervisor.plan({ initiative: ini, repos, availability: await harnessAvailability() });
+    for (const work of proposed.packages) {
+      const source = work.spec.repositories[0];
+      const selected = ini.sources?.[source.id];
+      if (selected) Object.assign(source, selected);
+      if (selected?.folder && work.spec.output !== "report") {
+        work.spec.scope.writable = [selected.folder + "/**"];
+      }
+      if (!ini.target || work.spec.output === "report") continue;
+      const destination = store.state.repositories[ini.target.repositoryId ?? source.id];
+      if (destination.readOnly) throw new Error(`${destination.name}: delivery destination is read-only`);
+      const branch = ini.target.branch;
+      if (branch && destination.kind !== "git") throw new Error("a plain local folder cannot receive a Git branch");
+      const head = branch ? await git(destination.path, "rev-parse", "--verify", "refs/heads/" + branch + "^{commit}") : undefined;
+      const expectedHead = head?.code === 0 ? head.stdout.trim() : undefined;
+      const fallback = destination.kind === "git" && destination.id !== source.id
+        ? await git(destination.path, "rev-parse", "--verify", "HEAD^{commit}") : undefined;
+      const baseHead = expectedHead ?? (fallback?.code === 0 ? fallback.stdout.trim() : undefined);
+      work.spec.target = { repositoryId: destination.id, branch, expectedHead, baseHead };
+    }
+    if (ini.rkp) {
+      const reports = new Map<string, RepositoryKnowledge>();
+      for (const { repo, snapshot } of repos) reports.set(snapshot.id, await analyzeRepository(repo.id, ini.rkp, snapshot, by));
+      for (const work of proposed.packages) {
+        const knowledge = reports.get(work.spec.repositories[0]?.snapshotId ?? "");
+        if (knowledge) {
+          const { id, repositoryId, commitSha, rkpHash, summaryRef } = knowledge;
+          work.spec.repositoryKnowledge = { id, repositoryId, commitSha, rkpHash, summaryRef };
+        }
+      }
+    }
+    return publishPlan(ini, proposed);
+  }
+
+  function publishPlan(ini: Initiative, proposed: Parameters<typeof finalizePlan>[0], by?: string) {
+    const prev = Object.values(store.state.plans).filter(p => p.initiativeId === ini.id);
+    const plan = finalizePlan(proposed, prev.length + 1);
+    store.mutate((s) => {
+      s.plans[plan.id] = plan; ini.planId = plan.id; ini.status = "planned";
+      for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)] = { state: "Planned", planId: plan.id, history: [{ at: nowIso(), to: "Planned" }] };
+    });
+    ledger.emitEvent({ eventType: prev.length ? "plan.revised" : "plan.created", initiativeId: ini.id,
+      ...(by ? { actor: { type: "human", identity: by } as const } : {}),
+      payload: { planId: plan.id, revision: plan.revision, packages: plan.packages.length, conflicts: plan.conflicts.length, planner: plan.planner } });
+    return plan;
+  }
+
+  function revisePlanWithEvidence(initiativeId: string, requested: unknown, by?: string) {
+    const nonempty = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+    const revision = requested as Partial<PlanEvidenceRevision> | null;
+    if (!revision || !nonempty(revision.basePlanId) || !nonempty(revision.knowledgeId) ||
+        !nonempty(revision.summary) || !Array.isArray(revision.steps) || !revision.steps.length) {
+      throw new Error("base plan, RKP run, summary and evidence-backed steps required");
+    }
+    const ini = store.state.initiatives[initiativeId];
+    const base = store.state.plans[revision.basePlanId];
+    if (!ini || !base || ini.planId !== base.id || base.initiativeId !== ini.id) throw new Error("base plan is no longer the current revision");
+    if (base.approved || Object.values(store.state.executions).some(run => run.planId === base.id)) {
+      throw new Error("evidence revisions require an unapproved draft with no executions");
+    }
+    const report = store.state.repositoryKnowledge[revision.knowledgeId];
+    if (!report?.scannersRef || !base.packages.some(work => work.spec.repositories[0]?.id === report.repositoryId &&
+        work.spec.repositories[0].baseline === report.commitSha)) throw new Error("RKP scanner run must match the draft repository and baseline");
+    const index = artifacts.getJson<RkpScannerRunIndex[]>(report.scannersRef);
+    if (!index) throw new Error("scanner evidence index not found");
+
+    const byScanner = new Map<string, RkpScannerFinding[]>();
+    const steps = revision.steps.map(step => {
+      if (!step || !nonempty(step.title) || !nonempty(step.action) || !nonempty(step.acceptance) ||
+          !Array.isArray(step.evidence) || !step.evidence.length) throw new Error("each step requires an action, acceptance and scanner evidence");
+      const evidence = step.evidence.map((source: PlanEvidenceSource) => {
+        if (!source || !nonempty(source.scannerId) || !nonempty(source.evidenceId) || !nonempty(source.path) ||
+            !nonempty(source.label) || !Number.isSafeInteger(source.line) || source.line < 1) {
+          throw new Error("invalid scanner evidence citation");
+        }
+        if (!byScanner.has(source.scannerId)) {
+          const entry = index.find(item => item.scanner.id === source.scannerId);
+          byScanner.set(source.scannerId, entry ? artifacts.getJson<RkpScannerFinding[]>(entry.evidenceRef) ?? [] : []);
+        }
+        if (!byScanner.get(source.scannerId)?.some(row => row.evidenceId === source.evidenceId &&
+            row.path === source.path && row.line === source.line)) throw new Error("scanner evidence citation not found in the pinned run");
+        const { scannerId, evidenceId, path, line, label } = source;
+        return { scannerId, evidenceId, path, line, label };
+      });
+      return { title: step.title, action: step.action, acceptance: step.acceptance, evidence };
+    });
+    const { id, repositoryId, commitSha, rkpHash, summaryRef } = report;
+    const knowledge = { id, repositoryId, commitSha, rkpHash, summaryRef };
+    const { summary } = revision;
+    const packages = structuredClone(base.packages);
+    let expectedInventory: string | undefined;
+    if (revision.rehearsalInventory !== undefined) {
+      if (!packages.some(work => work.spec.repositories[0]?.id === repositoryId && work.spec.repositories[0].baseline === commitSha &&
+          work.spec.workflow === "migration" && work.spec.acceptance.includes("rehearsal@1"))) {
+        throw new Error("expected inventory requires a migration rehearsal for the pinned repository");
+      }
+      expectedInventory = artifacts.putJson(validateRehearsalInventory(revision.rehearsalInventory)).uri;
+    }
+    for (const work of packages) {
+      if (work.spec.repositories[0]?.id !== repositoryId || work.spec.repositories[0].baseline !== commitSha) continue;
+      work.spec.repositoryKnowledge = knowledge;
+      work.spec.objective = [summary, ...steps.map(step => `${step.title}. ${step.action} Acceptance. ${step.acceptance}`)].join("\n\n");
+      if (expectedInventory && work.spec.workflow === "migration" && work.spec.acceptance.includes("rehearsal@1")) {
+        work.spec.checks = { ...work.spec.checks, expectedInventory };
+      }
+    }
+    return publishPlan(ini, { initiativeId, planner: base.planner, packages,
+      solutionDesign: { ...base.solutionDesign, summary, scannerEvidence: { knowledge, steps } } }, by);
+  }
+  function approvePlan(planId: string, by = "studio-user") {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const digest = approvedPlanDigest(plan);
+    if (plan.approvedDigest === digest && plan.approved) return plan;
+    if (plan.approvedDigest && plan.approvedDigest !== digest) throw new Error("plan changed after approval; create a new revision");
+    store.mutate(s => { plan.approved = true; plan.approvedBy = by; plan.approvedDigest = digest;
+      if (s.initiatives[plan.initiativeId].planId === planId) s.initiatives[plan.initiativeId].status = "approved"; });
+    ledger.emitEvent({ eventType: "plan.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, revision: plan.revision, digest } });
+    return plan;
+  }
+
+  // ───────── conformance fixtures ─────────
+  async function bootstrapFixtures(names = ["node-service", "customer-platform", "python-app", "conflicting-deps", "swift-app", "legacy-dotnet", "empty-repo"]) {
+    const root = ensureDir(resolve(dataDir, "repos"));
+    const out: Repository[] = [];
+    for (const name of names) {
+      const dest = resolve(root, name);
+      if (!existsSync(dest)) {
+        mkdirSync(dest, { recursive: true });
+        if (name !== "empty-repo") cpSync(resolve(ROOT, "fixtures", name), dest, { recursive: true });
+        if (name !== "legacy-dotnet") {
+          await git(dest, "init", "-q", "-b", "main");
+          if (name !== "empty-repo") {
+            await git(dest, "add", "-A");
+            await git(dest, "-c", "user.name=fixture", "-c", "user.email=fixture@devstudio.local", "commit", "-q", "-m", "initial fixture commit");
+          }
+        }
+        if (name === "node-service") { appendFileSync(resolve(dest, "README.md"), "\nUser's uncommitted note — must be preserved.\n"); writeFileSync(resolve(dest, "scratch.txt"), "untracked user file\n"); }
+      }
+      const repo = await registerRepository(dest, name, name === "legacy-dotnet" ? {} : {});
+      await inspectRepository(repo.id);
+      out.push(repo);
+    }
+    return out;
+  }
+
+  async function runPreviewFixture(by?: string) {
+    const [repo] = await bootstrapFixtures(["empty-repo"]);
+    const initiative = await createInitiative("UI preview fixture", "Build a static requirements overview from sample data.",
+      [repo.id], "bootstrap", { test: "grep -q 'Requirements overview' preview.html",
+        preview: { path: "dist/index.html", build: "mkdir -p dist && cp preview.html dist/index.html" } });
+    const plan = await planInitiative(initiative.id);
+    const [work] = plan.packages;
+    const html = readFileSync(resolve(ROOT, "fixtures/ui-preview/index.html"), "utf8");
+    work.spec.execution.fixture = { edits: [{ path: "preview.html", content: html }] };
+    approvePlan(plan.id, by);
+    return engine.dispatch(plan.id, work.metadata.id, { harness: "fixture", runnerId: local.runnerId });
+  }
+
+  async function approveContract(planId: string, contract: string, by = "studio-user") {
+    const plan = store.state.plans[planId];
+    if (!plan?.approved || plan.approvedDigest && plan.approvedDigest !== approvedPlanDigest(plan) || !plan.solutionDesign.contracts.includes(contract)) throw new Error("contract must be declared in an approved plan");
+    const path = contract.replace(/\/\*\*$/, "");
+    const matches = [];
+    for (const { id, baseline, snapshotId } of new Map(plan.packages.flatMap(w => w.spec.repositories).map(r => [r.id, r])).values()) {
+      const snapshot = snapshotId ? store.state.snapshots[snapshotId] : Object.values(store.state.snapshots).find(s => s.repositoryId === id && s.commitSha === baseline);
+      const repo = store.state.repositories[id];
+      const tree = await checkedGit(snapshot?.sourcePath ?? repo.path, "--literal-pathspecs", "ls-tree", "-rz", baseline, "--", path);
+      if (tree) {
+        const source = snapshot?.sourcePath ?? repo.path;
+        const files = [];
+        for (const entry of tree.split("\0").filter(Boolean)) {
+          const [header, file] = entry.split("\t");
+          const blob = /^100(?:644|755) blob ([a-f0-9]+)$/.exec(header)?.[1];
+          if (!file || !blob) throw new Error("contract must contain regular files");
+          const contents = await git(source, "cat-file", "blob", blob);
+          if (contents.code) throw new Error(`cannot read contract file ${file}`);
+          files.push({ path: file, blob, contents: contents.stdout });
+        }
+        matches.push({ repositoryId: id, baseline, tree, files });
+      }
+    }
+    if (matches.length !== 1) throw new Error("contract must resolve in exactly one approved source snapshot");
+    const artifact = artifacts.putJson({ planId, revision: plan.revision, contract, ...matches[0] });
+    const approval = { digest: digestOf({ planId, revision: plan.revision, contract, ...matches[0] }), by, at: nowIso(), artifactRef: artifact.uri };
+    store.mutate(() => { (plan.contractApprovals ??= {})[contract] = approval; });
+    ledger.emitEvent({ eventType: "contract.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, contract, ...approval }, artifactRefs: [artifact.uri] });
+    return approval;
+  }
+
+  async function gc() {
+    const removed: string[] = [];
+    for (const ex of Object.values(store.state.executions)) {
+      if (!ex.workspaceId || !["Cancelled", "Failed", "Interrupted"].includes(ex.state)) continue;
+      const delivered = store.state.packageStates[packageKey(ex.planId, ex.workPackageId)]?.state === "Delivered";
+      if (!delivered && ex.state !== "Cancelled" && ex.state !== "Failed") continue;
+      const wp = store.state.plans[ex.planId]?.packages.find(w => w.metadata.id === ex.workPackageId);
+      const repo = store.state.repositories[wp?.spec.repositories[0].id ?? ""];
+      if (await workspaces.cleanup(ex.workspaceId, repo?.path)) removed.push(ex.workspaceId);
+    }
+    return removed;
+  }
+
+  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled,
+    harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
+    rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
+    folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
+    repositorySourceOptions: (id: string, branch?: unknown) => {
+      const repo = store.state.repositories[id];
+      if (!repo) throw new Error("unknown repository");
+      return sourceOptions(repo, branch);
+    },
+    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
+}

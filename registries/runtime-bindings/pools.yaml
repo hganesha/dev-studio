@@ -1,0 +1,51 @@
+# Declared runner pools (enterprise topology, §17/§46). These are planning inventory only —
+# runners marked declaredOnly are never dispatched to unless a live runner daemon registers.
+- poolId: azure-vmss-linux
+  runtime: vmss-docker
+  count: 4
+  platform: { os: linux, architecture: amd64 }
+  capacity: { cpu: 16, memoryGB: 64, diskGB: 256 }
+  securityProfiles: [standard]
+  networkProfiles: [restricted, approved-registry, approved-model-endpoints]
+  costPerHour: 0.77
+  provisioningSeconds: 8
+  cachedImages: []
+- poolId: azure-dedicated-vm
+  runtime: dedicated-vm
+  count: 2
+  platform: { os: linux, architecture: amd64 }
+  capacity: { cpu: 8, memoryGB: 32, diskGB: 128 }
+  securityProfiles: [standard, dedicated, restricted]
+  networkProfiles: [restricted, approved-registry, approved-model-endpoints, offline]
+  costPerHour: 0.38
+  provisioningSeconds: 180
+- poolId: mac-runners
+  runtime: native
+  count: 1
+  platform: { os: darwin, architecture: arm64 }
+  capacity: { cpu: 10, memoryGB: 32, diskGB: 512 }
+  hardware: [simulator.ios]
+  installed: [os.macos@15.0, system.core@1.0.0, build.xcode@16.1.0, runtime.swift@6.0.0, utility.git@2.47.0, runtime.node@22.12.0]
+  securityProfiles: [standard, dedicated]
+  networkProfiles: [restricted, approved-registry, approved-model-endpoints]
+  costPerHour: 1.10
+  provisioningSeconds: 15
+- poolId: windows-runners
+  runtime: docker
+  count: 1
+  platform: { os: windows, architecture: amd64 }
+  capacity: { cpu: 8, memoryGB: 32, diskGB: 256 }
+  securityProfiles: [standard, dedicated]
+  networkProfiles: [restricted, approved-registry, approved-model-endpoints]
+  costPerHour: 0.92
+  provisioningSeconds: 120
+- poolId: gpu-runners
+  runtime: vmss-docker
+  count: 1
+  platform: { os: linux, architecture: amd64 }
+  capacity: { cpu: 24, memoryGB: 220, diskGB: 512, gpu: 1 }
+  hardware: [gpu]
+  securityProfiles: [standard, dedicated]
+  networkProfiles: [restricted, approved-registry, approved-model-endpoints]
+  costPerHour: 3.67
+  provisioningSeconds: 240

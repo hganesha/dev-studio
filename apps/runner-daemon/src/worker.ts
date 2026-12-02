@@ -1,0 +1,214 @@
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+import type { EnvironmentLease, RuntimeAdapter, RuntimeHandle } from "../../../packages/contracts/index.ts";
+import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
+import { checkedGit, git, STAGE_ALL } from "../../../packages/common/fsutil.ts";
+import { createHarnessRegistry } from "../../../adapters/harness-common/registry.ts";
+import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
+import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
+import { importWorkspace, checkPatch, readRemoteReport } from "../../../packages/runner-transport/workspace.ts";
+import type { JobResult, OutputLine, RunnerJob } from "../../../packages/runner-transport/jobs.ts";
+import { RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
+import { runtimeCommand } from "../../../packages/verification-engine/runtime.ts";
+
+interface Instance {
+  dir: string;
+  adapter: RuntimeAdapter;
+  handle: RuntimeHandle;
+  baseline: string;
+  lines: OutputLine[];
+  bytes: number;
+  exit?: number | null;
+  enforced: boolean;
+  interactive?: boolean;
+}
+
+export class RunnerWorker {
+  private root = mkdtempSync(join(tmpdir(), "devstudio-runner-"));
+  private artifacts = new ArtifactStore(this.root);
+  private instances = new Map<string, Instance>();
+  private generation = 0;
+  private closed = false;
+  private readonly adapter: RuntimeAdapter;
+
+  constructor(private runnerId: string, readonly runtime: "native" | "docker", private harnesses = createHarnessRegistry()) {
+    this.adapter = runtime === "docker" ? new DockerRuntimeAdapter(this.artifacts) : new NativeRuntimeAdapter(this.artifacts);
+  }
+
+  async execute(job: RunnerJob): Promise<unknown> {
+    if (this.closed || job.deadline < Date.now()) throw new Error("job expired or runner is draining");
+    if (!/^RJOB-[A-Z0-9]+$/.test(job.runtimeId)) throw new Error("invalid remote runtime identifier");
+    if (job.operation === "provision") {
+      if (this.instances.has(job.runtimeId)) throw new Error("runtime already exists");
+      const { plan, source, options } = job.input;
+      if (plan.runnerId !== this.runnerId || plan.runtime !== this.runtime) throw new Error("runtime plan is not assigned to this worker");
+      const dir = mkdtempSync(join(this.root, "workspace-"));
+      const generation = this.generation;
+      let handle: RuntimeHandle | undefined;
+      try {
+        await importWorkspace(dir, source);
+        writeFileSync(join(dir, ".devstudio", "runner-id"), this.runnerId + "\n");
+        handle = await this.adapter.provision(plan, dir, options);
+        if (generation !== this.generation || this.closed || Date.now() > job.deadline) throw new Error("provisioning no longer belongs to an active controller");
+        this.instances.set(job.runtimeId, { dir, adapter: this.adapter, handle, baseline: source.head, lines: [], bytes: 0, enforced: false });
+        return { workdir: handle.runtime === "docker" ? "/workspace" : dir, imageId: handle.imageId, serviceImageIds: handle.serviceImageIds, bindings: handle.bindings };
+      } catch (error) {
+        if (handle) await this.adapter.release(handle).catch(() => {});
+        rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
+    }
+    const inst = this.instances.get(job.runtimeId);
+    if (job.operation === "release") {
+      if (inst) await this.release(job.runtimeId, inst);
+      return null;
+    }
+    if (!inst) throw new Error("remote runtime has been released or is unknown");
+    const { adapter, handle, dir } = inst;
+    if (job.operation === "enforce") {
+      const report = await adapter.enforce(handle, { ...job.input.policy, allowPaths: [dir], denyPaths: [] });
+      inst.enforced = true;
+      return report;
+    }
+    if (!inst.enforced) throw new Error("runtime policy has not been enforced");
+
+    switch (job.operation) {
+      case "hydrate": {
+        if (Object.keys(job.input.instructionFiles).some(name => !/^[a-zA-Z0-9._-]+$/.test(name) || name === "." || name === "..")) {
+          throw new Error("invalid instruction filename");
+        }
+        return adapter.hydrate(handle, job.input);
+      }
+      case "preflight": {
+        const harness = this.harnesses[job.input.harness];
+        if (!harness) throw new Error("unknown runner harness");
+        const auth = harness.authStatus(handle);
+        const caps = await harness.discover();
+        const preflight = await harness.preflight({ leaseId: "-" } as EnvironmentLease, handle);
+        const interactive = harness.id === "codex" && (this.runtime === "docker" || caps.supportsUserReplies === true);
+        return { auth, version: caps.version, preflight, interactive };
+      }
+      case "launch": {
+        const harness = this.harnesses[job.input.harness];
+        if (!harness) throw new Error("unknown runner harness");
+        const spec = await harness.prepare(job.input.context, handle);
+        inst.interactive = spec.keepStdinOpen;
+        await adapter.launch(handle, spec, (stream, line) => {
+          if (inst.bytes < 4 * 1024 * 1024 && line.length <= 1024 * 1024) {
+            inst.bytes += Buffer.byteLength(line);
+            inst.lines.push({ stream, line: inst.interactive ? line : line.slice(0, 16_384) });
+          } else if (inst.interactive && inst.exit === undefined) {
+            inst.exit = null;
+            void adapter.terminate(handle);
+          }
+        }, code => { if (inst.exit === undefined) inst.exit = code; });
+        return null;
+      }
+      case "events": {
+        const { cursor } = job.input;
+        if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > inst.lines.length) throw new Error("invalid event cursor");
+        const lines = inst.lines.slice(cursor, cursor + 100);
+        return { lines, exit: cursor + lines.length === inst.lines.length ? inst.exit : undefined };
+      }
+      case "command": {
+        const { command, timeoutMs } = job.input;
+        const result = await runtimeCommand(handle, command, Math.min(timeoutMs, Math.max(1, job.deadline - Date.now())));
+        const max = 8 * 1024 * 1024;
+        if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > max) throw new Error("remote command output exceeds 8 MiB");
+        return result;
+      }
+      case "input": {
+        const { text } = job.input;
+        if (!inst.interactive || !adapter.writeInput || text !== null && (typeof text !== "string" || Buffer.byteLength(text) > 256_000)) {
+          throw new Error("interactive runtime input unavailable or too large");
+        }
+        await adapter.writeInput(handle, text);
+        return null;
+      }
+      case "inspect": return adapter.inspect(handle);
+      case "collect": {
+        await checkedGit(dir, ...STAGE_ALL);
+        const privateDiff = await git(dir, "diff", "--cached", "--quiet", inst.baseline, "--", ".devstudio");
+        if (privateDiff.code) return { patch: "", blockedPath: true };
+        const change = await git(dir, "diff", "--cached", "--binary", "--full-index", inst.baseline);
+        if (change.code) throw new Error(change.stderr);
+        checkPatch(change.stdout);
+        return { patch: change.stdout, report: handle.readOnlySource && !inst.interactive ? readRemoteReport(dir) : undefined };
+      }
+      case "steer": {
+        if (typeof job.input.instruction !== "string" || job.input.instruction.length > 8_000) throw new Error("invalid steering message");
+        appendFileSync(join(dir, ".devstudio", "steer.jsonl"), JSON.stringify({ instruction: job.input.instruction }) + "\n");
+        return null;
+      }
+      case "terminate":
+        await adapter.terminate(handle);
+        return null;
+    }
+  }
+
+  private async release(id: string, inst: Instance) {
+    this.instances.delete(id);
+    try { await inst.adapter.release(inst.handle); }
+    finally { rmSync(inst.dir, { recursive: true, force: true }); }
+  }
+
+  async reset() {
+    this.generation++;
+    await Promise.allSettled([...this.instances].map(([id, instance]) => this.release(id, instance)));
+  }
+
+  async close() {
+    this.closed = true;
+    await this.reset();
+    rmSync(this.root, { recursive: true, force: true });
+  }
+}
+
+export async function pollJobs(worker: RunnerWorker, runnerId: string, post: (path: string, body: unknown) => Promise<any>, signal: AbortSignal) {
+  let epoch: string | undefined;
+  let lastContact = Date.now();
+  let pending = 0;
+  const base = `/runners/${encodeURIComponent(runnerId)}/jobs`;
+  try {
+    while (!signal.aborted) {
+      try {
+        const response = await post(base + "/claim", { epoch });
+        lastContact = Date.now();
+        if (epoch !== response.epoch) {
+          await worker.reset();
+          epoch = response.epoch;
+        }
+        const job: RunnerJob | undefined = response.job;
+        if (job) {
+          pending++;
+          const owner = epoch;
+          void (async () => {
+            let result: JobResult;
+            try { result = { ok: true, value: await worker.execute(job) }; }
+            catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) }; }
+            while (!signal.aborted && epoch === owner && Date.now() < job.deadline) {
+              try {
+                await post(base + "/" + job.id + "/complete", { epoch: owner, result });
+                break;
+              } catch (error: any) {
+                if (error.status && error.status < 500) break;
+                await delay(250);
+              }
+            }
+            pending--;
+          })();
+        }
+      } catch (error) {
+        if (Date.now() - lastContact > RUNNER_LOSS_MS) {
+          await worker.reset();
+          epoch = undefined;
+          lastContact = Date.now();
+        }
+      }
+      if (pending < 1 || signal.aborted) await delay(150, undefined, { signal }).catch(() => {});
+      else await delay(80, undefined, { signal }).catch(() => {});
+    }
+  } finally { await worker.close(); }
+}

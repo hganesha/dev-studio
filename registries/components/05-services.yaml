@@ -1,0 +1,63 @@
+# Development services (§8 layer 03, §23) — provisioned separately from the harness container
+- id: database.postgresql
+  category: service
+  provides: [database.postgresql, database.sql]
+  versions: ["14.15.0", "15.10.0", "16.6.0", "17.2.0"]
+  defaultVersion: "16.6.0"
+  platforms: [linux-amd64, linux-arm64]
+  service:
+    image: "postgres:{{major}}.{{minor}}"
+    port: 5432
+    env: { POSTGRES_DB: devstudio, POSTGRES_USER: agent }
+    passwordEnv: POSTGRES_PASSWORD
+    userEnv: POSTGRES_USER
+    databaseEnv: POSTGRES_DB
+    healthcheck: 'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT 1" | grep -qx 1'
+  verification: [{ probe: database.connectivity }]
+- id: cache.redis
+  category: service
+  provides: [cache.redis]
+  versions: ["7.2.6", "7.4.1"]
+  platforms: [linux-amd64, linux-arm64]
+  service:
+    image: "redis:{{version}}"
+    port: 6379
+    passwordEnv: REDIS_PASSWORD
+    command: ["sh", "-c", 'exec redis-server --requirepass "$REDIS_PASSWORD"']
+    healthcheck: 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli ping | grep -qx PONG'
+  verification: [{ probe: cache.connectivity }]
+- id: database.mysql
+  category: service
+  provides: [database.mysql]
+  versions: ["8.0.40", "8.4.3"]
+  platforms: [linux-amd64, linux-arm64]
+  service: { image: "mysql:{{major}}.{{minor}}", port: 3306 }
+  verification: [{ probe: database.connectivity }]
+- id: database.mongodb
+  category: service
+  provides: [database.mongodb]
+  versions: ["7.0.15", "8.0.3"]
+  platforms: [linux-amd64, linux-arm64]
+  service: { image: "mongo:{{major}}", port: 27017 }
+  verification: [{ probe: database.connectivity }]
+- id: database.sqlserver
+  category: service
+  provides: [database.sqlserver]
+  versions: ["2022.0.0"]
+  platforms: [linux-amd64]
+  service: { image: "mcr.microsoft.com/mssql/server:2022-latest", port: 1433 }
+  verification: [{ probe: database.connectivity }]
+- id: broker.kafka
+  category: service
+  provides: [broker.kafka]
+  versions: ["3.8.0"]
+  platforms: [linux-amd64, linux-arm64]
+  service: { image: "apache/kafka:{{version}}", port: 9092 }
+  verification: [{ probe: broker.connectivity }]
+- id: broker.rabbitmq
+  category: service
+  provides: [broker.rabbitmq]
+  versions: ["3.13.7"]
+  platforms: [linux-amd64, linux-arm64]
+  service: { image: "rabbitmq:{{major}}.{{minor}}", port: 5672 }
+  verification: [{ probe: broker.connectivity }]

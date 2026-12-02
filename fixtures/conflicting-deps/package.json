@@ -1,0 +1,1 @@
+{ "name": "conflicting", "version": "1.0.0", "engines": { "node": ">=20" }, "dependencies": { "fluent-ffmpeg": "^2.1.3" } }

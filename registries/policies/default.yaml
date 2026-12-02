@@ -1,0 +1,19 @@
+# Default execution policy (§32) — evaluated independently of any coding harness
+id: default
+revision: "1"
+allowLifecycles: [certified, active, validated]
+denyPrivileged: true
+inferredRequiresApproval: true
+requireApprovalCategories: [hardware]
+deniedCapabilities: []
+allowedNetworkProfiles: [restricted, approved-registry, approved-model-endpoints]
+defaultNetwork: restricted
+trustedLocalNative: true
+isolation:
+  standard: [native, docker, vmss-docker, kubernetes, dedicated-vm, remote]
+  dedicated: [dedicated-vm]
+  restricted: [dedicated-vm, remote]
+access:
+  coding-agent: { readAssignedSource: allow, editAssignedWorkspace: allow, accessOriginalWorkspace: deny, readOtherWorkspaces: deny, executeBuild: allow, installDependencies: conditional, localCommit: scoped, remotePush: deny, mergeProtected: deny, createPR: deny, production: deny }
+  supervisor: { readAssignedSource: scoped, editAssignedWorkspace: deny, accessOriginalWorkspace: scoped, readOtherWorkspaces: deny, executeBuild: request, installDependencies: request, localCommit: deny, remotePush: request, mergeProtected: request, createPR: request, production: deny }
+  integration-service: { readAssignedSource: allow, editAssignedWorkspace: allow, accessOriginalWorkspace: scoped, readOtherWorkspaces: controlled, executeBuild: allow, installDependencies: conditional, localCommit: allow, remotePush: authorized, mergeProtected: authorized, createPR: authorized, production: separate-approval }
