@@ -53,6 +53,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
   secretsKeyFile?: string;
+  /** Desktop hosts may supply the profile key directly from their OS credential store. */
+  secretsKey?: Buffer;
   /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
   secretKinds?: Record<string, SecretKind> } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
@@ -65,7 +67,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
-  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds);
+  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);

@@ -1,6 +1,7 @@
 .devstudio-data/
 node_modules/
 apps/studio-web/dist/
+/dist/macos/
 .shots/
 .DS_Store
 .env
