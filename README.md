@@ -15,6 +15,8 @@ Requires Node ≥ 20 and git. Docker, the harness CLIs and cloud runners are opt
 
 Harness components in `registries/components/03-harnesses.yaml` select an integration per harness. The defaults are `integration: auto` and `protocol: cli`. Codex uses App Server when the executing runtime has Codex 0.171 or later and its App Server command is available. To force an integration for live checks, set `DEVSTUDIO_HARNESS_INTEGRATION=codex:exec,claude:cli`. To exercise ACP on the verified fixture, set `DEVSTUDIO_HARNESS_PROTOCOL=fixture:acp`. The standalone demo selects ACP automatically and prints the workspace containing its evidence. Set `B` to an existing Studio API URL to run the demo using that server's settings.
 
+The desktop harness guide covers selecting developer credentials and independently qualifying Codex, Claude Code, Pi and OpenCode on macOS and WSL2. [Desktop harness execution](docs/desktop-harness-execution.md)
+
 ## Try it in the Studio
 
 1. **Launchpad → Load conformance fixtures.** This registers 7 repositories from `fixtures/`, each copied into `.devstudio-data/repos` as a real git repo. `node-service` is deliberately left *dirty*: it has an uncommitted README note and an untracked `scratch.txt`.

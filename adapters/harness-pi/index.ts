@@ -19,7 +19,7 @@ export const piAdapter = () => new CliHarnessAdapter({
     limitations: [HEADLESS_NOTE],
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"], credentialFiles: [".pi/agent/auth.json"],
+  credentialEnv: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"], credentialFiles: [".pi/agent/auth.json"],
   buildArgs: (prompt, _cwd, _runtime, context) => ["--mode", "json", ...piTierArgs(context), "-p", prompt],
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();

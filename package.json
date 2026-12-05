@@ -14,6 +14,7 @@
     "cli": "tsx apps/control-plane/src/cli.ts",
     "runner": "tsx apps/runner-daemon/src/daemon.ts",
     "demo": "bash scripts/demo-node-service.sh",
+    "harness-check": "tsx scripts/harness-execution-check.ts",
     "live-check": "tsx scripts/live-check.ts",
     "github-rollback-check": "tsx scripts/github-rollback-check.ts",
     "conformance": "node --import tsx --test conformance/*.conformance.ts",

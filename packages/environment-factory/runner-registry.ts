@@ -1,6 +1,7 @@
 import os from "node:os";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { discoverHarnessCommand } from "../../adapters/harness-common/credentials.ts";
 import YAML from "yaml";
 import { ROOT, run } from "../common/fsutil.ts";
 import { probeInstalledIntegrations } from "../runner-transport/integration-probes.ts";
@@ -15,7 +16,8 @@ export async function discoverLocalRunner(registry: ComponentRegistry, opts: { d
   const probes = registry.list().filter((c) => c.spec.bindings.native && c.metadata.category !== "os" && c.metadata.id !== "harness.fixture");
   await Promise.all(probes.map(async (c) => {
     const nat = c.spec.bindings.native!;
-    const r = await run("bash", ["--noprofile", "--norc", "-c", `${nat.probe} 2>&1`], { timeoutMs: 8000 });
+    const args = ["--noprofile", "--norc", "-c", `${nat.probe} 2>&1`];
+    const r = c.metadata.category === "harness" ? await discoverHarnessCommand("bash", args) : await run("bash", args, { timeoutMs: 8000 });
     if (r.code !== 0 || /not found|No such file/i.test(r.stdout)) return;
     const m = nat.versionRegex ? r.stdout.match(new RegExp(nat.versionRegex)) : r.stdout.match(/(\d+\.\d+(?:\.\d+)?)/);
     installed.push({ componentId: c.metadata.id, version: m?.[1] ?? c.spec.versions.at(-1)! });
