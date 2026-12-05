@@ -1029,12 +1029,14 @@ export interface DeliveryGroup {
   updatedAt: string;
 }
 
+export interface PersonalGitHubBinding { host: "github.com"; account: string; accountId: number; repositoryId: number }
+
 export interface DeliveryRecord {
   id: string;
   batchId?: string;
   executionId?: string;
   strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
-  pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string };
+  pullRequest?: { personalGitHub?: PersonalGitHubBinding; owner: string; repository: string; base: string; number?: number; url?: string };
   outcome: "created" | "failed" | "not-configured" | "rolled-back";
   ref?: string;
   artifact?: ArtifactRef;

@@ -46,6 +46,9 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerEnvironmentRoutes(app, p);
 
+  app.get("/api/settings/personal-github", async () => p.githubSettings());
+  app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
+
   // ── overview ──
   app.get("/api/overview", wrap(async () => {
     const s = S();
