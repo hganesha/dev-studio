@@ -238,3 +238,23 @@ test("no key, webhook secret or installation token reaches an API response, an e
   }
   await app.close();
 });
+
+test("an import from a project adds the repository to that project, and a workspace or project Studio does not have is refused", { timeout: 60_000 }, async () => {
+  const { p, connection } = await connectedStudio(join(DATA, "import-project"));
+  const side = p.scope.createProject({ id: "side", name: "Side" }, "alice");
+  const [binding] = await p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [101], projectId: side.id }, ALICE);
+  assert.equal(binding.studioWorkspaceId, "default", "the project's workspace");
+  assert.ok(p.store.state.projects.side.repositoryIds.includes(binding.repositoryId), "the repository joins the project it was imported from");
+
+  // importing the same repository from another project adds it there too, with the same binding
+  p.scope.createProject({ id: "third", name: "Third" }, "alice");
+  const [again] = await p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [101], projectId: "third" }, ALICE);
+  assert.equal(again.id, binding.id);
+  assert.ok(p.store.state.projects.third.repositoryIds.includes(binding.repositoryId));
+
+  await assert.rejects(p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [102], projectId: "nope" }, ALICE), /unknown project/);
+  await assert.rejects(p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [102], studioWorkspaceId: "elsewhere" }, ALICE), /unknown Studio workspace/);
+  p.scope.createWorkspace({ id: "elsewhere", name: "Elsewhere" }, "alice");
+  await assert.rejects(p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [102], studioWorkspaceId: "elsewhere", projectId: "side" }, ALICE), /another Studio workspace/);
+  assert.equal(Object.values(p.store.state.repositoryBindings).filter(b => b.githubRepositoryId === 102).length, 0, "nothing was bound by a refused import");
+});
