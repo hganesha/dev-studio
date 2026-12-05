@@ -85,7 +85,7 @@ const operatorPosts = new Set([
   "/api/prompts/:id/trial",
 ]);
 const approverPosts = new Set([
-  "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
+  "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/packages/:pkg/skills/:skill/binding-policy", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
   "/api/integration/enqueue", "/api/delivery/:id/publish",
   "/api/executions/:id/interactions/:requestId/approval",
   "/api/prompts/:id/revisions", "/api/prompts/:id/activate", "/api/prompts/:id/export",

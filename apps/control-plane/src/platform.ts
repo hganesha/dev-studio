@@ -32,6 +32,7 @@ import { createSnapshot } from "../../../packages/repository-intelligence/snapsh
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
 import { branchName, browseLocalFolders, sourceOptions, taskSelections } from "../../../packages/repository-intelligence/selection.ts";
 import { createHarnessRegistry } from "../../../adapters/harness-common/registry.ts";
+import { keepLockedBundles } from "../../../packages/skills/lock.ts";
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
 import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
@@ -414,6 +415,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     const digest = approvedPlanDigest(plan);
     if (plan.approvedDigest === digest && plan.approved) return plan;
     if (plan.approvedDigest && plan.approvedDigest !== digest) throw new Error("plan changed after approval; create a new revision");
+    const missingBundles = keepLockedBundles(plan.packages, artifacts); // wave1-B3: approved bundles stay stageable by digest
+    if (missingBundles.length) throw new Error(`cannot approve: ${missingBundles.join("; ")}. Plan again to lock the current bundles.`);
     store.mutate(s => { plan.approved = true; plan.approvedBy = by; plan.approvedDigest = digest;
       if (s.initiatives[plan.initiativeId].planId === planId) s.initiatives[plan.initiativeId].status = "approved"; });
     ledger.emitEvent({ eventType: "plan.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, revision: plan.revision, digest } });

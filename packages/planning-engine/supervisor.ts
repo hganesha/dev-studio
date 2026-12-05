@@ -9,6 +9,7 @@ import type { ComponentRegistry } from "../environment-factory/component-registr
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
 import { canonicalCriterion } from "../verification-engine/verify.ts";
 import { DEFAULT_COMPLEXITY } from "./model-tiers.ts";
+import { lockEntry } from "../skills/lock.ts";
 
 /**
  * Pi supervisory intelligence boundary (§3.1): reasoning, planning and adaptation — never durable state.
@@ -143,7 +144,7 @@ export class HeuristicSupervisor implements PiSupervisor {
       });
       w.spec.workflow = workflow; w.spec.output = skill.output;
       w.spec.checks = checks;
-      w.spec.skillLock = [ { ...skill, digest: digestOf(skill) } ];
+      w.spec.skillLock = [lockEntry(skill)]; // wave1-B3: unchanged for skills without a bundle
       w.spec.repositories[0].snapshotId = snapshot.id;
       const selection = this.selectAgent(w, availability);
       w.spec.execution.preferredHarness = selection.harness;

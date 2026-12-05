@@ -208,7 +208,7 @@ export interface WorkPackage {
     dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
     scope: { writable: string[]; protected: string[] };
     workflow?: Workflow;
-    skillLock?: (SkillSpec & { digest: string })[];
+    skillLock?: SkillLockEntry[];
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
@@ -502,6 +502,91 @@ export interface SkillSpec {
   workflow?: Workflow;
   inputs?: (keyof Omit<WorkflowChecks, "byRepository" | "migrationOrder">)[];
   output?: "change" | "report";
+  /**
+   * The bundle that carries this skill natively: a directory under registries/skills/bundles whose name is the SKILL.md
+   * `name`. Absent for skills that exist only as brief text, which is every skill a plan locked before bundles existed.
+   */
+  bundle?: string;
+}
+
+// ───────── Skill bundles, bindings and evidence (wave 1 B3; docs/skill-acp-alignment-plan.md §2) ─────────
+/** Where a bundle's content came from. Published support and Studio certification are separate facts (catalog §1). */
+export type SkillBundleOrigin = "bundled" | "upstream-package" | "studio-authored";
+/** skill-file: the harness discovers a staged SKILL.md; native-workflow: a documented command or RPC; task-brief: the locked procedure as prompt text. */
+export type SkillBindingKind = "skill-file" | "native-workflow" | "task-brief";
+/** How an approved plan lets a skill run when no native binding is eligible: stop before launch, or run the procedure from the task brief and say so. */
+export type SkillBindingPolicy = "native-required" | "brief-fallback-allowed";
+
+/** One approved way a harness integration can use a bundle. */
+export interface SkillBinding {
+  harness: HarnessId;
+  integrationId: string; // TODO(wave1-merge): HarnessIntegrationId (chunk A), e.g. "claude.cli", "codex.app-server"
+  kind: SkillBindingKind;
+  /** the name the harness knows the skill by; the bundle directory name unless set */
+  nativeName?: string;
+  /** checkout-relative directory the bundle is staged into, from the discovery table (packages/skills/discovery.ts) */
+  stagedPath?: string;
+  /** discovery: the harness finds the staged SKILL.md itself; command / typed-input / rpc: an explicit native call; brief: prompt text */
+  invocation: "discovery" | "command" | "typed-input" | "rpc" | "brief";
+  /** tools the harness needs to load or follow the skill, e.g. Read */
+  requiredTools?: string[];
+}
+
+/** A file of a bundle as approved: its path inside the bundle and the SHA-256 of its bytes. */
+export interface SkillBundleFile { path: string; sha256: string; size: number; role: "skill" | "reference" | "script" }
+
+/** Frontmatter or body content that changes what a harness may do beyond reading instructions; must fit execution policy. */
+export interface SkillProposedBehaviour { field: "allowed-tools" | "hooks" | "model" | "fork" | "dynamic-command"; value: string }
+
+/** A reviewed SKILL.md bundle (registries/skills/bundles/<id>/), content-addressed by `bundleDigest`. */
+export interface SkillBundle {
+  /** directory name, equal to the SKILL.md `name` */
+  id: string;
+  /** canonical dotted skill ID in registries/skills/skills.yaml */
+  skillId: string;
+  description: string;
+  origin: SkillBundleOrigin;
+  /** upstream commit or release, or the Studio revision that authored it */
+  sourceRevision: string;
+  license: string;
+  /** digestOf(the canonical bundle snapshot): file bytes plus the manifest. The artifact store keeps the snapshot under this digest. */
+  bundleDigest: string;
+  files: SkillBundleFile[];
+  bindings: SkillBinding[];
+  /** default policy for a new lock entry; an approver may change it before approval */
+  bindingPolicy: SkillBindingPolicy;
+  proposedBehaviour: SkillProposedBehaviour[];
+}
+
+/** An approved skill in a work package. `bundleDigest` and `bindingPolicy` sit outside `digest`, so plans locked before bundles keep their digests. */
+export type SkillLockEntry = SkillSpec & { digest: string; bundleDigest?: string; bindingPolicy?: SkillBindingPolicy };
+
+/** One binding considered for an attempt, and why it was or was not used. */
+export interface SkillBindingCandidate { binding: SkillBinding; outcome: "chosen" | "unavailable" | "downgraded"; reason: string }
+
+/**
+ * What happened to one bundled skill in one attempt. Four separate facts: staged, advertised, invocation and verified.
+ * Each says what it is based on; nothing is inferred from another fact.
+ */
+export interface SkillEvidence {
+  skillId: string;
+  version: string;
+  digest: string;
+  bundleDigest: string;
+  bindingPolicy: SkillBindingPolicy;
+  integrationId: string; // TODO(wave1-merge): HarnessIntegrationId; read from ExecutionAttempt.integration once chunk A lands
+  resolution: {
+    route: "native" | "task-brief" | "blocked";
+    binding?: SkillBinding;
+    candidates: SkillBindingCandidate[];
+    /** set when the skill runs from the task brief although the policy allowed a native binding to be tried */
+    fallbackReason?: string;
+    blockedReason?: string;
+  };
+  staged: { state: "staged" | "not-staged"; path?: string; digest?: string; readOnly?: boolean; intactAfterRun?: boolean; detail: string };
+  advertised: { state: "advertised" | "not-advertised" | "not-observable"; detail: string };
+  invocation: { requested: boolean; requestedVia?: string; observed: "observed" | "not-observed" | "not-observable"; proof?: string; detail: string };
+  verified: { state: "passed" | "failed" | "not-run"; verifier?: string; detail: string };
 }
 
 // ───────────────────────── Environment Factory (§7–§16) ─────────────────────────
@@ -945,6 +1030,8 @@ export interface ExecutionAttempt {
   promptRefs?: PromptRef[];
   /** The rendered task brief (TASK.md), as an artifact. */
   briefRef?: string;
+  /** Bundled skills only: how each was resolved, staged, invoked and verified. Absent on attempts whose locks carry no bundle. */
+  skillEvidence?: SkillEvidence[];
 }
 
 /** §29 portable checkpoint */

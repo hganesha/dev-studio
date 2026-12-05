@@ -5,6 +5,7 @@ import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, plu
 import { provenanceRows } from "../provenance";
 import type { PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import type { ExecutionAttempt, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
+import { SkillEvidence } from "./SkillEvidence";
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
 
@@ -70,6 +71,7 @@ function StepChange({ exec, title, repository, startOpen }: { exec: any; title: 
       {scopeChecks.length > scopeBad.length && <Disclosure summary={`${plural(scopeChecks.length - scopeBad.length, "file")} within the allowed scope`}>
         {scopeChecks.filter((c) => c.passed).map((c, i) => <div key={i} style={{ marginBottom: 4 }}><CheckMark check={c} /> <span className="mono">{c.name}</span></div>)}
       </Disclosure>}
+      <SkillEvidence evidence={d.execution?.skillEvidence} card={false} />
       {d.changeSet ? <>
         <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
         {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}

@@ -11,6 +11,7 @@ import { attentionList, deliveryView, summarizeAll, summarizeInitiative } from "
 import { registerPromptRoutes } from "./prompt-routes.ts";
 import { registerEnvironmentRoutes } from "./environment-routes.ts";
 import { registerScopeRoutes } from "./scope-routes.ts";
+import { registerSkillRoutes } from "./skill-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -298,4 +299,5 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/artifacts/:hex", wrap(async (req, reply) => { const b = /^[a-f0-9]{64}$/.test(req.params.hex) ? p.artifacts.get(req.params.hex) : null; if (!b) return err(reply, "not found", 404); reply.type("text/plain").send(b); }));
   app.post("/api/gc", wrap(async () => ({ removed: await p.gc() })));
   registerPromptRoutes(app, p);
+  registerSkillRoutes(app, p); // wave1-B3
 }
