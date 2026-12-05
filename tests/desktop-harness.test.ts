@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { checkedGit } from "../packages/common/fsutil.ts";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { ArtifactStore } from "../packages/artifact-store/cas.ts";
 import { NativeRuntimeAdapter } from "../adapters/runtime-native/index.ts";
 import { piAdapter } from "../adapters/harness-pi/index.ts";
-import { discoverHarnessCommand, credentialGuard, harnessHome, harnessLaunchEnv, probeCredential, selectCredential } from "../adapters/harness-common/credentials.ts";
+import { discoverHarnessCommand, credentialGuard, harnessHome, harnessLaunchEnv, probeCredential, runnerCredentialHome, selectCredential } from "../adapters/harness-common/credentials.ts";
 import { runtimeCommand } from "../packages/verification-engine/runtime.ts";
 import type { EnvironmentLease, PhysicalRuntimePlan, RuntimeHandle } from "../packages/contracts/index.ts";
 
@@ -74,7 +74,10 @@ test("preflight reads the staged login from launch HOME, detects a missing CLI, 
   t.after(() => { for (const [name, value] of Object.entries(previous)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
   delete process.env.WSL_DISTRO_NAME; // use the test account home on both macOS and WSL
   process.env.HOME = user;
-  process.env.DEVSTUDIO_PI_CREDENTIAL = "login:chosen";
+  delete process.env.DEVSTUDIO_PI_CREDENTIAL;
+  const userInfo = os.userInfo();
+  t.mock.method(os, "userInfo", () => ({ ...userInfo, homedir: user }));
+  login(user, ".config/devstudio/harness-credentials.json", { pi: "login:chosen" });
   const value = "scoped-synthetic-test-token";
   login(user, pi.credentialFiles[0], { chosen: { type: "api_key", key: value }, other: { type: "api_key", key: "must-stay-in-host-home" } });
   handle.env.PATH = "/usr/bin:/bin"; // pi is deliberately absent in this executing runtime
@@ -174,4 +177,41 @@ test("a helper continuing after its CLI exits cannot rewrite the released harnes
   await runtime.release(handle);
   await delay(100);
   assert.equal(existsSync(home), false);
+});
+
+test("GUI-launched runners use saved native selectors in their own home and reject credential values", t => {
+  const root = mkdtempSync(join(tmpdir(), "devstudio-selector-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const distro = join(root, "distro");
+  const windows = join(root, "Windows User");
+  const config = ".config/devstudio/harness-credentials.json";
+  const clean = { HOME: windows, WSL_DISTRO_NAME: "ChosenDistro" };
+  login(windows, config, { pi: "login:windows" });
+  login(windows, pi.credentialFiles[0], { windows: { type: "api_key", key: "windows-token" } });
+  const home = runnerCredentialHome(clean, distro);
+  assert.equal(home, distro);
+  assert.equal(selectCredential(pi, undefined, clean, home).ok, false);
+  login(home, config, { codex: "login", claude: "login", pi: "login:anthropic", opencode: "login:openrouter" });
+  login(home, codex.credentialFiles[0], { OPENAI_API_KEY: "codex-test-login" });
+  login(home, claude.credentialFiles[0], { claudeAiOauth: { accessToken: "claude-test-login", expiresAt: Date.now() + 60_000 } });
+  for (const cfg of [pi, opencode]) {
+    login(home, cfg.credentialFiles[0], { anthropic: { type: "api", key: "pi-test-login" }, openrouter: { type: "api", key: "opencode-test-login" } });
+  }
+  for (const cfg of [codex, claude, pi, opencode]) {
+    const pick = selectCredential(cfg, undefined, clean, home);
+    assert(pick.ok, cfg.id);
+    assert.equal(pick.secrets.length, 1);
+    assert.equal(pick.secrets[0], cfg.id + "-test-login");
+  }
+  const override = { ...clean, DEVSTUDIO_PI_CREDENTIAL: "env:OPENAI_API_KEY", OPENAI_API_KEY: "process-override" };
+  const explicit = selectCredential(pi, undefined, override, home);
+  assert(explicit.ok && explicit.env.OPENAI_API_KEY === "process-override");
+  for (const bad of [{ codex: "raw-credential-value" }, { pi: { key: "raw-credential-value" } }, { invalid: "login" }, { pi: "env:PATH" }]) {
+    login(home, config, bad);
+    const denied = selectCredential(pi, undefined, { ...clean, OPENAI_API_KEY: "fallback-forbidden" }, home);
+    assert.equal(denied.ok, false);
+    assert.match(denied.detail, /invalid credential selection file/);
+    assert(!denied.detail.includes("raw-credential-value"));
+    assert.equal(selectCredential(pi, undefined, override, home).ok, true);
+  }
 });

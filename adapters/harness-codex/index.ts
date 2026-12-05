@@ -1,3 +1,4 @@
+import { credentialVariables } from "../harness-common/credentials.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CliHarnessAdapter, tryJson, type CliHarnessConfig } from "../harness-common/base.ts";
@@ -205,7 +206,7 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     modelSelection: "Supported OpenAI models", customTools: "Supported integrations (MCP)",
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: ["OPENAI_API_KEY", "CODEX_API_KEY"], credentialFiles: [".codex/auth.json"],
+  credentialEnv: credentialVariables.codex, credentialFiles: [".codex/auth.json"],
   buildArgs: (prompt, cwd, runtime, context) => {
     const report = runtime?.readOnlySource;
     // Native read-only execution already applies an OS sandbox to the entire CLI process tree.
