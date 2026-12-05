@@ -57,7 +57,7 @@ export async function startController({ host, port, dataDir, desktop = false }: 
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected a TCP listener.");
     const origin = `http://${address.family === "IPv6" ? "[" + address.address + "]" : address.address}:${address.port}`;
-    const studio = platform = await createPlatform({ dataDir, desktopGitHub: ["127.0.0.1", "::1", "localhost"].includes(host) });
+    const studio = platform = await createPlatform({ dataDir, desktopGitHub: !access });
     if (access) installAccess(app, access, ({ identity, ...operation }) =>
       studio.ledger.emitEvent({ eventType: "control-plane.operation", initiativeId: "-",
         actor: { type: identity.role === "runner" ? "system" : "human", identity: identity.id },

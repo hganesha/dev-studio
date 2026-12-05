@@ -13,7 +13,7 @@ export class PersonalGitHub {
 
   private async gh(args: string[]) {
     const env: NodeJS.ProcessEnv = { GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1" };
-    for (const key of ["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "LANG"]) {
+    for (const key of ["PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG"]) {
       if (process.env[key]) env[key] = process.env[key];
     }
     const result = await this.cli("gh", args, { env, timeoutMs: 15_000 });
@@ -23,16 +23,15 @@ export class PersonalGitHub {
 
   async confirm(account: string) {
     if (typeof account !== "string" || !loginPattern.test(account)) throw new Error("Enter a GitHub.com account login.");
-    const active = await this.gh(["auth", "status", "--active", "--hostname", host, "--json", "hosts", "--jq",
-      '.hosts["github.com"][] | select(.active and .state == "success") | .login']);
+    const active = await this.gh(["api", "--hostname", host, "user", "--jq", ".login"]);
     if (active.toLowerCase() !== account.toLowerCase()) throw new Error("The active GitHub CLI account differs from the selected account. Switch back or choose the intended account.");
     return active.toLowerCase();
   }
 
   async resolve(account: string, coordinates: { owner: string; repository: string }) {
     const login = await this.confirm(account);
-    // --user fixes the account even if another process changes the active gh account after the status probe.
-    const token = await this.gh(["auth", "token", "--hostname", host, "--user", login]);
+    // Verify the token itself against /user in case the active login changed between gh invocations.
+    const token = await this.gh(["auth", "token", "--hostname", host]);
     if (!token || /\s/.test(token)) throw new Error("Reconnect the selected GitHub CLI account.");
     const get = async (path: string) => {
       const response = await this.api("https://api.github.com" + path, {
@@ -58,7 +57,7 @@ export class PersonalGitHub {
 export class DesktopGitHubPublisher implements PullRequestPublisher {
   constructor(private selected: AccountSelection, private personal = new PersonalGitHub(),
     private legacy: PullRequestPublisher = new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN),
-    private withToken: (get: () => string, beforeWrite?: () => Promise<void>) => PullRequestPublisher =
+    private withToken: (get: () => string, beforeWrite?: () => Promise<string>) => PullRequestPublisher =
       (get, beforeWrite) => new GitHubPublisher(get, fetch, run, beforeWrite)) {}
 
   async target(path: string): Promise<PullRequestTarget> {
@@ -86,8 +85,8 @@ export class DesktopGitHubPublisher implements PullRequestPublisher {
       }
       return token;
     };
-    let token = await resolveCredential();
-    return this.withToken(() => token, async () => { token = await resolveCredential(); });
+    const token = await resolveCredential();
+    return this.withToken(() => token, resolveCredential);
   }
 
   async push(req: Parameters<NonNullable<PullRequestPublisher["push"]>>[0]) {
