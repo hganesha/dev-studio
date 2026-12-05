@@ -26,7 +26,7 @@ const fakeRuntime = () => {
 
 const fakeHarness = () => new CliHarnessAdapter({
   id: "fixture", binary: process.execPath, versionArgs: ["--version"],
-  capabilities: { integration: { preferred: "x", fallback: "y" }, session: "s", eventTransport: "e", permissions: "p", context: "c", modelSelection: "m", customTools: "t",
+  capabilities: { integration: { preferred: "fixture.cli", fallback: null }, session: "s", eventTransport: "e", permissions: "p", context: "c", modelSelection: "m", customTools: "t",
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false } },
   credentialEnv: [], credentialFiles: [], buildArgs: () => [],
   normalize: (line) => [{ type: "message", at: new Date().toISOString(), text: line }],
@@ -84,4 +84,26 @@ test("running or uncollected sessions are never evicted", async () => {
   assert.equal((await harness.inspect(running)).state, "running");
   assert.equal((await harness.inspect(uncollected)).state, "completed");
   assert.ok(((harness as any).sessions as Map<string, unknown>).size <= SESSION_RETENTION + 2);
+});
+
+test("upstream MCP declarations and installed tools are reported independently", async () => {
+  const { createHarnessRegistry, resolveHarnessAdapter } = await import("../adapters/harness-common/registry.ts");
+  const registry = createHarnessRegistry();
+  for (const [id, adapter] of Object.entries(registry)) {
+    const caps = await adapter.discover();
+    assert.equal(caps.surfaces.mcp.declared, ["claude", "codex", "opencode"].includes(id), id);
+    assert.equal(caps.surfaces.mcp.attached, false, id);
+    assert.equal(caps.supports.mcp, false, id);
+    assert.equal(caps.surfaces.mcp.probe, undefined);
+    for (const surface of Object.values(caps.surfaces)) {
+      assert.equal(typeof surface.declared, "boolean");
+      assert.equal(typeof surface.attached, "boolean");
+    }
+  }
+  const fixture = await resolveHarnessAdapter(registry, "fixture", "fixture.acp").discover();
+  assert.equal(fixture.surfaces.acp.declared, true);
+  assert.equal(fixture.surfaces.acp.attached, true);
+  assert.equal(fixture.surfaces.acp.probe?.ok, true);
+  assert.ok(Date.parse(fixture.surfaces.acp.probe!.at));
+  assert.equal(fixture.surfaces.mcp.attached, false);
 });

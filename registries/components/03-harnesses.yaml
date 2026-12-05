@@ -1,6 +1,7 @@
 # Coding harness components (§8 layer 05). Registry versions are certification pins (seed values).
 - id: harness.codex
   category: harness
+  harnessSettings: { integration: auto, protocol: cli }
   description: OpenAI Codex CLI / App Server
   provides: [harness.codex, agent.coding]
   versions: ["0.173.0"]
@@ -12,7 +13,8 @@
   network: approved-model-endpoints
 - id: harness.claude
   category: harness
-  description: Claude Code (Agent SDK / streaming CLI)
+  harnessSettings: { integration: auto, protocol: cli }
+  description: Claude Code streaming CLI
   provides: [harness.claude, agent.coding]
   versions: ["2.0.50"]
   requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }, { capability: utility.ripgrep, optional: true }]
@@ -23,7 +25,8 @@
   network: approved-model-endpoints
 - id: harness.opencode
   category: harness
-  description: OpenCode server / SDK
+  harnessSettings: { integration: auto, protocol: cli }
+  description: OpenCode headless CLI
   provides: [harness.opencode, agent.coding]
   versions: ["1.0.100"]
   requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }]
@@ -34,7 +37,8 @@
   network: approved-model-endpoints
 - id: harness.pi
   category: harness
-  description: Native Pi coding agent (SDK / RPC)
+  harnessSettings: { integration: auto, protocol: cli }
+  description: Native Pi coding agent CLI
   provides: [harness.pi, agent.coding]
   versions: ["0.10.0"]
   requires: [{ capability: runtime.node, version: ">=20" }, { capability: git.local }]
@@ -45,6 +49,7 @@
   network: approved-model-endpoints
 - id: harness.fixture
   category: harness
+  harnessSettings: { integration: auto, protocol: cli }
   description: Deterministic conformance harness (scripted; used by the conformance suite and demos — makes no model calls)
   provides: [harness.fixture, agent.coding]
   versions: ["1.0.0"]

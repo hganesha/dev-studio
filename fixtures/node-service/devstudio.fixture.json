@@ -37,6 +37,7 @@
       "execution": {
         "network": "approved-registry",
         "fixture": {
+          "acp": { "permissions": true },
           "edits": [
             {
               "path": "src/farewell.js",

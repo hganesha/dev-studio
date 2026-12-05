@@ -12,10 +12,14 @@ import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { installAccess, parseCredentials } from "../apps/control-plane/src/access.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { packageKey } from "../packages/persistence/store.ts";
-import { RunnerJobs } from "../packages/runner-transport/jobs.ts";
+import { digestOf } from "../packages/common/canonical.ts";
+import { createHarnessRegistry } from "../adapters/harness-common/registry.ts";
+import { RunnerWorker } from "../apps/runner-daemon/src/worker.ts";
+import { exportWorkspace } from "../packages/runner-transport/workspace.ts";
+import { RUNNER_JOB_VERSION, RunnerJobs } from "../packages/runner-transport/jobs.ts";
 import { runtimeCommand } from "../packages/verification-engine/runtime.ts";
 import { PullRuntimeAdapter } from "../adapters/runtime-remote/transport.ts";
-import type { PhysicalRuntimePlan, RuntimeHandle } from "../packages/contracts/index.ts";
+import type { AgentContextBundle, ExecutionEvidence, LaunchDescriptor, PhysicalRuntimePlan, RuntimeHandle } from "../packages/contracts/index.ts";
 
 async function startRunner(studio: Awaited<ReturnType<typeof createPlatform>>, runnerId: string, runtime: "native" | "docker") {
   const token = `synthetic_runner_token_for_loopback_only_${runnerId}`;
@@ -53,6 +57,52 @@ test("runner jobs reject foreign claims, stale epochs and duplicate completions"
   assert.equal(jobs.complete("runner-a", job.id, jobs.epoch, { ok: true, value: { alive: true, detail: "fixture" } }), true);
   assert.deepEqual(await pending, { alive: true, detail: "fixture" });
   assert.equal(jobs.complete("runner-a", job.id, jobs.epoch, { ok: true, value: null }), false);
+});
+
+test("legacy workers receive legacy jobs and reject descriptor jobs before claiming them", async () => {
+  const jobs = new RunnerJobs();
+  jobs.claim("legacy");
+  const pending = jobs.call("legacy", "RJOB-42", "probeIntegrations", { harness: "codex" });
+  assert.equal(jobs.claim("legacy", jobs.epoch).job, null);
+  await assert.rejects(pending, /protocol v2 required/);
+  const legacy = jobs.call("legacy", "RJOB-42", "preflight", { harness: "codex" });
+  const job = jobs.claim("legacy", jobs.epoch).job!;
+  assert.equal(job.v, 1);
+  assert.ok(jobs.complete("legacy", job.id, jobs.epoch, { ok: true, value: { interactive: false } }));
+  assert.deepEqual(await legacy, { interactive: false });
+});
+
+test("a worker rejects forced App Server, descriptor drift and downgrade before preparing the harness", async t => {
+  const registry = createHarnessRegistry();
+  const oldCaps = { ...await registry.codex.discover(), version: "0.170.0", available: true };
+  registry.codex.discover = async () => oldCaps;
+  const worker = new RunnerWorker("old-codex", "native", registry);
+  t.after(() => worker.close());
+  const dir = join(DATA, "descriptor-source");
+  mkdirSync(dir);
+  await checkedGit(dir, "init", "-q");
+  await checkedGit(dir, "-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "test");
+  const base = { id: "test", runtimeId: "RJOB-42", deadline: Date.now() + 30_000 };
+  const plan: PhysicalRuntimePlan = {
+    id: "descriptor", runtime: "native", runnerId: "old-codex", poolId: "daemon", environmentDigest: "-", imageKey: "-",
+    dependencyCacheKey: "-", cacheStatus: "not-applicable", reuseStrategy: "native-toolchain", artifacts: [], candidates: [],
+    estimatedProvisioningSeconds: 0, resources: { cpu: 1, memoryGB: 1, diskGB: 1, profile: "standard-implementation" },
+  };
+  await worker.execute({ ...base, operation: "provision", input: { plan, source: await exportWorkspace(dir) } });
+  await worker.execute({ ...base, operation: "enforce", input: { policy: { network: "restricted", allowPaths: [],
+    denyPaths: [], privileged: false, cpu: 1, memoryGB: 1 } } });
+  const context = { renderedBrief: { launchPrompt: "synthetic command" } } as AgentContextBundle;
+  await worker.execute({ ...base, operation: "hydrate", input: { contextBundle: context, instructionFiles: {} } });
+  const descriptor: LaunchDescriptor = { v: 1, harness: "codex", integrationId: "codex.app-server", requirement: "required", contextDigest: digestOf(context) };
+  const input = { harness: descriptor.harness, launchDescriptor: descriptor };
+  await assert.rejects(worker.execute({ ...base, v: 999, operation: "preflight", input }), /unsupported runner job version/);
+  await assert.rejects(worker.execute({ ...base, operation: "preflight", input }), /requires runner job protocol v2/);
+  await assert.rejects(worker.execute({ ...base, v: RUNNER_JOB_VERSION, operation: "preflight", input }), /codex.app-server unavailable.*0.171/);
+  await assert.rejects(worker.execute({ ...base, operation: "launch", input: { harness: "codex", context } }), /requires the descriptor accepted at preflight/);
+  await assert.rejects(worker.execute({ ...base, v: RUNNER_JOB_VERSION, operation: "launch", input: { ...input, context: { ...context, steering: ["changed"] } } }), /mismatched hydrated context/);
+  await assert.rejects(worker.execute({ ...base, v: RUNNER_JOB_VERSION, operation: "preflight", input: {
+    harness: "codex", launchDescriptor: { ...descriptor, integrationId: "codex.exec" },
+  } }), /cannot change the launch descriptor/);
 });
 
 test("a separately launched runner bootstraps an unborn repo, receives live steering and verifies delivery", { timeout: 45_000 }, async () => {
@@ -98,6 +148,59 @@ test("a separately launched runner bootstraps an unborn repo, receives live stee
   }
 });
 
+
+test("a pull runner registers probed integrations and relays fixture ACP approvals and steering over stdin", { timeout: 90_000 }, async t => {
+  const studio = await createPlatform({ dataDir: join(DATA, "acp-controller") });
+  const runnerId = "acp-runner";
+  const runner = await startRunner(studio, runnerId, "native");
+  t.after(() => runner.close());
+  await runner.wait();
+  const probes = studio.store.state.runners[runnerId].integrationProbes;
+  assert.equal(probes?.["fixture.cli"]?.ok, true);
+  assert.equal(probes?.["fixture.acp"]?.ok, true);
+  assert.ok(Number.isFinite(Date.parse(probes["fixture.acp"].at)));
+  assert.ok(probes["fixture.acp"].version);
+
+  const fixture = studio.registry.get("harness.fixture")!;
+  fixture.spec.harnessSettings = { integration: "fixture.acp", protocol: "acp" };
+  const remote = studio.runtimes.remote as PullRuntimeAdapter;
+  const write = remote.writeInput.bind(remote);
+  const frames: { method?: string; result?: unknown; params?: unknown }[] = [];
+  remote.writeInput = async (handle, text) => {
+    if (text) frames.push(JSON.parse(text));
+    await write(handle, text);
+  };
+  const source = join(DATA, "acp-source");
+  mkdirSync(source);
+  await checkedGit(source, "init", "-q", "-b", "main");
+  const repo = await studio.registerRepository(source);
+  const initiative = await studio.createInitiative("Create a greeting CLI", "Print a greeting", [repo.id], "bootstrap",
+    { test: `test "$(cat .devstudio/runner-id)" = ${runnerId} && node app.cjs` });
+  const plan = await studio.planInitiative(initiative.id);
+  const wp = plan.packages[0];
+  wp.spec.execution.fixture = { acp: { permissions: true }, edits: [{ path: "app.cjs", content: "console.log('hello');\n" }] };
+  wp.spec.execution.maxAttempts = 1;
+  studio.approvePlan(plan.id);
+  const ex = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture", runnerId });
+  await waitFor(() => studio.engine.pendingInteractions(ex.executionId).length > 0 || ex.state === "Failed", 30_000, 30);
+  assert.equal(ex.state, "Running", ex.error ?? runner.output());
+  assert.equal(ex.integration?.id, "fixture.acp");
+  const approval = studio.engine.pendingInteractions(ex.executionId)[0];
+  assert.equal(approval.kind, "approval");
+  const instruction = "Keep the greeting short";
+  assert.equal((await studio.engine.steer(ex.executionId, instruction)).delivery, "live");
+  await studio.engine.respondToInteraction(ex.executionId, approval.id, { kind: "approval", decision: "approve" });
+  await waitFor(() => ["Succeeded", "Failed"].includes(ex.state), 30_000, 40);
+  assert.equal(ex.state, "Succeeded", ex.error ?? runner.output());
+  assert.equal(ex.integration?.protocolVersion, 1);
+  assert.equal(ex.integration?.agentInfo?.name, "devstudio-fixture");
+  assert.deepEqual(ex.availableCommands?.["fixture-root"].map(c => c.name), ["inspect", "verify"]);
+  assert.ok(frames.some(frame => frame.method === "initialize"));
+  assert.ok(frames.some(frame => frame.method === "session/prompt" && JSON.stringify(frame.params).includes(instruction)));
+  assert.ok(frames.some(frame => frame.result && JSON.stringify(frame.result).includes("selected")));
+  const evidence = studio.artifacts.getJson<ExecutionEvidence>(ex.evidenceRef!);
+  assert.deepEqual(evidence?.acpUsage?.totalCost, { amount: 1, currency: "credits" });
+});
 
 test("headless steering is queued and reaches the next attempt’s hydrated brief", { timeout: 240_000 }, async () => {
   const controlData = join(DATA, "steering-controller");

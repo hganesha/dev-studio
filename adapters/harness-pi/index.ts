@@ -11,8 +11,9 @@ export function piTierArgs(context?: AgentContextBundle): string[] {
 /** Native Pi adapter (HAR-05). Preferred: Pi SDK / RPC mode. Active fallback: `pi --mode json -p`. */
 export const piAdapter = () => new CliHarnessAdapter({
   id: "pi", binary: "pi", versionArgs: ["--version"],
+  declaredSurfaces: ["skills"],
   capabilities: {
-    integration: { preferred: "Pi SDK / RPC", fallback: "CLI (pi --mode json -p)" },
+    integration: { preferred: "pi.cli", fallback: null },
     session: "Session", eventTransport: "Native events", permissions: "Tool policies", context: "Skills / extensions",
     modelSelection: "Multiple providers", customTools: "Native tools / extensions",
     limitations: [HEADLESS_NOTE],

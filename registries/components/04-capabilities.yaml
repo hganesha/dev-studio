@@ -28,14 +28,12 @@
   verification: [{ probe: rg.version, command: "rg --version" }]
 - id: capability.studio-client
   category: capability
-  description: Studio capability client (MCP gateway bridge — repository, contract, artifact, environment tools)
+  description: Planned Studio capability client (no bridge installed)
   provides: [studio.capabilities, mcp.client, contract.validation]
   versions: ["1.0.0"]
   requires: [{ capability: runtime.node, version: ">=18" }]
   platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
-  docker: { layer: utility, run: ["mkdir -p /opt/devstudio/bin && echo 'studio capability client' > /opt/devstudio/bin/README"] }
-  native: { probe: "node --version" }
-  verification: [{ probe: capability.gateway, command: "node --version" }]
+  verification: [{ probe: capability.gateway }]
 - id: browser.chromium
   category: testing
   provides: [browser.chromium]

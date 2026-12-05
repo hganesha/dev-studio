@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  AgentContextBundle, CheckpointRef, EnforcementReport, ExecutionPolicy, HarnessId, HydrationBundle,
+  LaunchDescriptor, CheckpointRef, EnforcementReport, ExecutionPolicy, HarnessId, HydrationBundle,
   HydrationResult, LaunchSpec, PhysicalRuntimePlan, ProcessHandle, ProvisionOptions, RuntimeAdapter,
   RuntimeCapabilities, RuntimeHandle, RuntimeStatus,
 } from "../../packages/contracts/index.ts";
@@ -58,7 +58,15 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
     return this.call(rt, "hydrate", bundle);
   }
 
-  preflight(rt: RuntimeHandle, harness: HarnessId) { return this.call(rt, "preflight", { harness }); }
+  probeIntegrations(rt: RuntimeHandle, harness: HarnessId) { return this.call(rt, "probeIntegrations", { harness }); }
+
+  async preflight(rt: RuntimeHandle, harness: HarnessId, launchDescriptor?: LaunchDescriptor) {
+    const result = await this.call(rt, "preflight", { harness, launchDescriptor });
+    if (launchDescriptor && result.integrationId !== launchDescriptor.integrationId) {
+      throw new Error("runner did not acknowledge the requested launch integration");
+    }
+    return result;
+  }
 
   async launch(rt: RuntimeHandle, spec: LaunchSpec, onLine: (s: "stdout" | "stderr", l: string) => void,
       onExit: (code: number | null) => void): Promise<ProcessHandle> {
@@ -85,7 +93,7 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
   }
 
   async sync(rt: RuntimeHandle, baseline: string, preserveReport = false) {
-    const result = await this.call(rt, "collect", null);
+    const result = await this.call(rt, "collect", { includeReport: preserveReport });
     checkPatch(result.patch);
     if (result.blockedPath) throw new Error("runner staged platform-private state");
     await checkedGit(rt.workspacePath, "reset", "--hard", baseline);

@@ -1,0 +1,273 @@
+import { pathToFileURL } from "node:url";
+import type { AgentEvent, AgentInteraction, AgentInteractionResponse, HarnessExecutionRequest, RuntimeAdapter, SessionHandle, SessionStatus } from "../../packages/contracts/index.ts";
+import { newId, nowIso } from "../../packages/common/canonical.ts";
+import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
+import { renderTaskBrief } from "../harness-common/base.ts";
+import { AcpEvents } from "./events.ts";
+import { approvalCard, object, onceOption, permissionDecision, string, type PermissionRules } from "./permissions.ts";
+
+export function initializeParams(subagents: boolean) {
+  return { protocolVersion: 1, clientInfo: { name: "dev-studio", version: "1.0.0" },
+    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, plan: {}, session: { notices: {} }, ...(subagents && { subagents: {} }) } };
+}
+
+export function handshakeInfo(result: JsonObject) {
+  if (result.protocolVersion !== 1) throw new Error(`Unsupported ACP protocol version ${String(result.protocolVersion)} (requires 1)`);
+  const info = object(result.agentInfo);
+  return { protocolVersion: 1, ...(typeof info.name === "string" && { agentInfo: {
+    name: info.name.slice(0, 256), ...(typeof info.version === "string" && { version: info.version.slice(0, 256) }),
+  } }) };
+}
+
+interface Pending {
+  request: AgentInteraction;
+  rpcId: RpcId;
+  sessionId: string;
+  options: unknown;
+  toolCallId?: string;
+}
+export interface AcpTiming { drainMs?: number; graceMs?: number }
+export class AcpSession {
+  readonly handle: SessionHandle;
+  private peer: JsonRpcPeer;
+  private updates: AcpEvents;
+  private history: AgentEvent[] = [];
+  private wake = new Set<() => void>();
+  private waiting = new Map<string, Pending>();
+  private instructions: string[] = [];
+  private early: JsonObject[] = [];
+  private status: SessionStatus["state"] = "running";
+  private error?: string;
+  private done = false;
+  private stopping = false;
+  private cancelling = false;
+  private interrupting = false;
+  private inTurn = false;
+  private canClose = false;
+  private lastActivity = 0;
+  private killTimer?: NodeJS.Timeout;
+  private readonly grace: number;
+  private readonly drain: number;
+
+  constructor(private req: HarnessExecutionRequest, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {}) {
+    this.handle = { sessionId: newId("SES"), harness: req.execution.agent.harness, interactive: true };
+    this.grace = timing.graceMs ?? 3000;
+    this.drain = timing.drainMs ?? 15_000;
+    this.updates = new AcpEvents(event => this.push(event), this.handle.harness === "fixture");
+    this.peer = new JsonRpcPeer({ name: "ACP agent", jsonrpc: true,
+      write: line => this.runtime.writeInput!(this.req.runtime, line),
+      onNotification: (method, params) => {
+        if (method === "_devstudio/fixture/expand" && this.handle.harness === "fixture" && params.sessionId === this.updates.root && this.updates.root) {
+          this.updates.event(this.updates.root, "environment.expansion.requested", "Fixture requested environment expansion", { capability: string(params.capability), reason: string(params.reason) });
+        }
+        if (method !== "session/update") return;
+        try {
+          if (!this.updates.root && this.early.length < 64) this.early.push(params);
+          else this.onUpdate(params);
+        } catch (error) { void this.fail(error); }
+      },
+      onRequest: (id, method, params) => { void this.onRequest(id, method, params).catch(error => this.fail(error)); },
+    });
+  }
+
+  private push(event: AgentEvent) {
+    this.history.push(event);
+    this.signal();
+  }
+  private signal() { for (const wake of [...this.wake]) wake(); }
+  private changed(ms?: number) {
+    return new Promise<void>(resolve => {
+      const wake = () => { clearTimeout(timer); this.wake.delete(wake); resolve(); };
+      const timer = ms === undefined ? undefined : setTimeout(wake, ms);
+      this.wake.add(wake);
+    });
+  }
+
+  async start() {
+    if (!this.runtime.writeInput) throw new Error("ACP requires a runtime with interactive stdin");
+    try {
+      const proc = await this.runtime.launch(this.req.runtime, this.req.launch, (stream, line) => {
+        if (!this.done && stream === "stdout") this.peer.receive(line);
+      }, code => this.exited(code));
+      this.handle.pid = proc.pid;
+      const initialized = await this.peer.call("initialize", initializeParams(this.handle.harness === "fixture"));
+      const info = handshakeInfo(initialized);
+      const expected = this.req.execution.launchDescriptor?.expectedVersion;
+      if (expected && this.handle.harness === "fixture" && info.agentInfo?.version !== expected) {
+        throw new Error(`ACP fixture version changed after preflight: expected ${expected}, observed ${info.agentInfo?.version ?? "unknown"}`);
+      }
+      const close = object(object(initialized.agentCapabilities).sessionCapabilities).close;
+      this.canClose = !!close && typeof close === "object";
+      const session = await this.peer.call("session/new", { cwd: this.rules.cwd, mcpServers: [] });
+      const root = string(session.sessionId);
+      if (!root) throw new Error("ACP agent returned no session ID");
+      this.handle.providerSessionRef = this.updates.root = root;
+      this.updates.event(root, "session.started", `ACP v1 · ${info.agentInfo?.name ?? this.handle.harness}`, { integration: `${this.handle.harness}.acp`, ...info });
+      for (const params of this.early.splice(0)) this.onUpdate(params);
+      const brief = this.req.context.renderedBrief?.text ?? renderTaskBrief(this.req.context);
+      void this.turns(brief).catch(error => this.fail(error));
+      return this.handle;
+    } catch (error) {
+      await this.fail(error);
+      throw error;
+    }
+  }
+
+  private onUpdate(params: JsonObject) {
+    if (this.updates.knows(params.sessionId)) {
+      this.lastActivity = Date.now();
+      this.updates.update(params.sessionId, object(params.update));
+      this.signal();
+    }
+  }
+  private async turns(prompt: string) {
+    const root = this.updates.root!;
+    let initial = true;
+    while (!this.stopping) {
+      this.inTurn = true;
+      // Resource links are a baseline ACP v1 prompt block. The working directory is that
+      // of the agent process, which can differ from the controller's workspace mirror.
+      const blocks: JsonObject[] = [{ type: "text", text: prompt }];
+      if (initial) {
+        const taskPath = this.rules.cwd.replace(/[\\/]$/, "") + "/.devstudio/TASK.md";
+        const uri = pathToFileURL(taskPath, { windows: /^[A-Za-z]:[\\/]/.test(taskPath) }).href;
+        blocks.push({ type: "resource_link", uri, name: "TASK.md", mimeType: "text/markdown" });
+        initial = false;
+      }
+      const response = await this.peer.call("session/prompt", { sessionId: root, prompt: blocks }, 0);
+      this.inTurn = false;
+      this.updates.flush(root);
+      if (this.cancelling) break;
+      if (response.stopReason !== "end_turn" && !(this.interrupting && response.stopReason === "cancelled")) {
+        if (response.stopReason === "cancelled") this.status = "cancelled";
+        else throw new Error(`ACP prompt stopped: ${String(response.stopReason)}`);
+        break;
+      }
+      this.interrupting = false;
+      const deadline = Date.now() + this.drain;
+      while (!this.stopping && !this.cancelling && !this.instructions.length) {
+        const remaining = deadline - Date.now();
+        if (this.updates.busy || this.waiting.size) {
+          if (remaining <= 0) throw new Error("ACP child work or permission still pending at drain deadline");
+          await this.changed(remaining);
+          continue;
+        }
+        // There is no prompt response for the parent's final reaction to a child. Allow
+        // trailing parent updates before closing, still bounded by the original deadline.
+        const settle = this.lastActivity + Math.min(100, this.drain / 2) - Date.now();
+        if (!this.updates.children.size || remaining <= 0 || settle <= 0) break;
+        await this.changed(Math.min(settle, remaining));
+      }
+      if (this.cancelling || !this.instructions.length) break;
+      prompt = this.instructions.shift()!;
+    }
+    if (!this.stopping) await this.shutdown();
+  }
+
+  private async onRequest(rpcId: RpcId, method: string, params: JsonObject) {
+    if (method !== "session/request_permission") {
+      await this.peer.reject(rpcId, -32601, "Client method unavailable");
+      return;
+    }
+    const id = params.sessionId;
+    if (!this.updates.knows(id) || this.cancelling || this.interrupting || this.stopping) {
+      await this.peer.respond(rpcId, { outcome: { outcome: "cancelled" } });
+      return;
+    }
+    const tool = this.updates.toolDetails(id, object(params.toolCall));
+    const d = permissionDecision(tool, this.rules, !!this.handle.interactive);
+    const request = approvalCard(newId("INT"), tool, d);
+    const pending: Pending = { request, rpcId, sessionId: id, options: params.options, toolCallId: string(tool.toolCallId) };
+    if (d.outcome === "ask" && onceOption(params.options, "allow_once").outcome === "selected") {
+      this.waiting.set(request.id, pending);
+      this.updates.event(id, "interaction.requested", request.kind === "approval" ? request.reason ?? "Approval requested" : "Approval requested", { ...request, toolCallId: pending.toolCallId });
+    } else await this.answer(pending, d.outcome === "ask" ? "reject_once" : d.outcome, d.rule, "policy");
+  }
+
+  private async answer(pending: Pending, kind: "allow_once" | "reject_once" | "cancelled", rule: string, decidedBy: string) {
+    this.waiting.delete(pending.request.id);
+    const outcome = kind === "cancelled" ? { outcome: "cancelled" } : onceOption(pending.options, kind);
+    await this.peer.respond(pending.rpcId, { outcome });
+    this.updates.event(pending.sessionId, "interaction.resolved", "ACP permission resolved", {
+      id: pending.request.id, kind: "approval", toolCallId: pending.toolCallId, rule, decidedBy, decision: outcome.outcome === "selected" ? kind : "cancelled",
+    });
+  }
+
+  pending() { return [...this.waiting.values()].map(entry => entry.request); }
+  async respond(id: string, response: AgentInteractionResponse) {
+    const pending = this.waiting.get(id);
+    if (!pending || response.kind !== "approval") throw new Error("ACP approval is no longer pending or response is invalid");
+    await this.answer(pending, response.decision === "approve" ? "allow_once" : "reject_once", "requires human approval", "human");
+  }
+
+  async steer(instruction: string, interrupt = false) {
+    if (this.stopping || this.cancelling || this.done) throw new Error("ACP session has ended");
+    this.instructions.push(instruction);
+    if (interrupt && this.inTurn && !this.interrupting) {
+      this.interrupting = true;
+      await this.cancelTurn();
+    }
+    this.signal();
+  }
+
+  private async cancelTurn() {
+    await Promise.all([...this.waiting.values()].map(p => this.answer(p, "cancelled", "turn cancelled", "studio")));
+    await this.peer.notify("session/cancel", { sessionId: this.updates.root });
+    for (const child of this.updates.children.values()) {
+      if (child.canCancel && child.state !== "idle") await this.peer.notify("session/cancel", { sessionId: child.id });
+    }
+  }
+
+  async cancel() {
+    if (this.done || this.cancelling) return;
+    this.cancelling = true;
+    this.status = "cancelled";
+    this.scheduleKill();
+    try { await this.cancelTurn(); } finally { this.signal(); }
+  }
+
+  private scheduleKill() {
+    this.killTimer ??= setTimeout(() => {
+      if (!this.done) void this.runtime.terminate(this.req.runtime).catch(error => { this.error = String(error); });
+    }, this.grace);
+  }
+  private async shutdown() {
+    this.stopping = true;
+    this.updates.flush();
+    this.scheduleKill();
+    await Promise.all([...this.waiting.values()].map(p => this.answer(p, "cancelled", "session ended", "studio")));
+    if (this.canClose) await this.peer.call("session/close", { sessionId: this.updates.root }, this.grace);
+    await this.runtime.writeInput!(this.req.runtime, null);
+  }
+  private async fail(cause: unknown) {
+    if (this.done) return;
+    this.stopping = true;
+    this.error = cause instanceof Error ? cause.message : String(cause);
+    if (!this.cancelling) this.status = "failed";
+    await Promise.allSettled([...this.waiting.values()].map(p => this.answer(p, "cancelled", "session failed", "studio")));
+    await this.runtime.terminate(this.req.runtime).catch(() => {});
+    this.signal();
+  }
+  private exited(code: number | null) {
+    if (this.done) return;
+    this.done = true;
+    clearTimeout(this.killTimer);
+    this.peer.close();
+    this.updates.flush();
+    this.waiting.clear();
+    if (this.status === "running") this.status = this.stopping && code === 0 ? "completed" : "failed";
+    const acpUsage = this.updates.usageEvidence();
+    this.push({ type: this.status === "completed" ? "completed" : "error", at: nowIso(), ...(acpUsage && { data: { acpUsage } }),
+      text: this.error ?? (this.status === "failed" ? `ACP process exited unexpectedly (${code})` : `ACP session ${this.status}`) });
+  }
+
+  inspect(): SessionStatus { return { state: this.status, detail: this.error }; }
+  async *events(cursor = 0) {
+    while (true) {
+      while (cursor < this.history.length) yield this.history[cursor++];
+      if (this.done) return;
+      await this.changed();
+    }
+  }
+  async waitForExit() { while (!this.done) await this.changed(); }
+}
