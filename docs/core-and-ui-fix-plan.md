@@ -11,7 +11,8 @@ Goal: a **calm but powerful** Studio. One obvious path for the common job, with 
 | C1 verifiers | **Done**; `tests_added` is a warning by decision; legacy names still load |
 | C2 network consent | **Done**; offered before dispatch and on a blocked run; consent recorded in the ledger |
 | C3 Claude tool policy | **Done**; verified live (the agent runs its own `npm test`) |
-| C4, U3, U4, U5, U6, T1, C5, C6, U7 | Not started |
+| C4 initiative summary | **Done**; `GET /api/initiatives/:id/summary` and `GET /api/attention` return stage, one next action and an attention list |
+| U3, U4, U5, U6, T1, C5, C6, U7 | In progress (agents) |
 
 ## Decisions (recorded)
 

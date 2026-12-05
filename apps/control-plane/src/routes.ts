@@ -7,6 +7,7 @@ import { API_VERSION, EVENT_CATALOG } from "../../../packages/contracts/index.ts
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
+import { attentionList, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -103,6 +104,9 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id)
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
+  const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
+  app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
+  app.get("/api/attention", wrap(async () => attentionList(summaryDeps())));
   const planView = (id: string) => {
     const plan = S().plans[id]; if (!plan) throw new Error("unknown plan");
     return { ...plan, layers: layerPlan(plan.packages), readiness: p.engine.readiness(id), states: Object.fromEntries(plan.packages.map((w) => [w.metadata.id, S().packageStates[packageKey(id, w.metadata.id)] ?? { state: "Planned" }])),
