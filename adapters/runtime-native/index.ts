@@ -81,7 +81,12 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
     else if (spec.stdin !== undefined) child.stdin?.write(spec.stdin);
     child.stdin?.on("error", () => {}); // writeInput reports failures to the session
     child.on("error", (e) => onLine("stderr", `spawn error: ${e.message}`));
-    child.on("close", (code) => { this.procs.delete(rt.runtimeId); onExit(code); });
+    child.on("close", async code => {
+      // Background helpers can survive a successful CLI exit too.
+      await this.terminate(rt);
+      this.procs.delete(rt.runtimeId);
+      onExit(code);
+    });
     return { pid: child.pid ?? -1, runtimeId: rt.runtimeId };
   }
   async writeInput(rt: RuntimeHandle, text: string | null) {
@@ -107,7 +112,17 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   }
   async terminate(rt: RuntimeHandle): Promise<void> {
     const p = this.procs.get(rt.runtimeId);
-    if (p?.pid) { try { process.kill(-p.pid, "SIGTERM"); } catch { /* gone */ } setTimeout(() => { if (this.procs.get(rt.runtimeId) !== p) return; try { process.kill(-p.pid!, "SIGKILL"); } catch { /* gone */ } }, 3000).unref(); }
+    if (!p?.pid) return;
+    const group = -p.pid;
+    try { process.kill(group, "SIGTERM"); } catch { return; }
+    // A CLI may exit before a helper in its process group. Keep its attempt HOME until the whole group stops.
+    const alive = () => {
+      try { process.kill(group, 0); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+    };
+    const grace = Date.now() + 3000;
+    while (alive() && Date.now() < grace) await new Promise(resolve => setTimeout(resolve, 25));
+    if (alive()) { try { process.kill(group, "SIGKILL"); } catch { /* group exited */ } }
   }
   async release(rt: RuntimeHandle): Promise<void> {
     await this.terminate(rt);

@@ -152,3 +152,26 @@ test("an accidental credential in CLI output and a staged source edit stays out 
     for (const name of readdirSync(join(artifacts, dir))) assert(!readFileSync(join(artifacts, dir, name)).includes(value));
   }
 });
+
+test("a helper continuing after its CLI exits cannot rewrite the released harness home", async t => {
+  const root = mkdtempSync(join(tmpdir(), "devstudio-teardown-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const runtime = new NativeRuntimeAdapter(new ArtifactStore(root));
+  const handle = await runtime.provision(plan, join(root, "checkout"));
+  t.after(() => runtime.release(handle));
+  const home = harnessHome(handle)!;
+  const helper = [
+    "const fs = require('node:fs');",
+    "process.on('SIGTERM', () => {});",
+    "fs.writeFileSync('helper-ready', 'yes');",
+    "setInterval(() => { fs.mkdirSync(process.env.HOME, { recursive: true }); fs.writeFileSync(process.env.HOME + '/cache', 'active'); }, 20);",
+  ].join("\n");
+  const launcher = "require('node:child_process').spawn(process.execPath, ['-e', " + JSON.stringify(helper) + "], { stdio: 'ignore' }); setInterval(() => {}, 1000);";
+  await runtime.launch(handle, { command: process.execPath, args: ["-e", launcher], env: harnessLaunchEnv(handle), cwd: handle.workspacePath },
+    () => {}, () => {});
+  for (let i = 0; i < 100 && !existsSync(join(handle.workspacePath, "helper-ready")); i++) await delay(20);
+  assert(existsSync(join(handle.workspacePath, "helper-ready")));
+  await runtime.release(handle);
+  await delay(100);
+  assert.equal(existsSync(home), false);
+});
