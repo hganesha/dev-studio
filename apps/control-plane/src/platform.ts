@@ -38,7 +38,7 @@ import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
 import { PullRuntimeAdapter } from "../../../adapters/runtime-remote/transport.ts";
 import { RemoteRuntimeAdapter } from "../../../adapters/runtime-remote/index.ts";
 import { PromptStore } from "../../../packages/prompts/index.ts";
-import { SecretStore, defaultSecretsKeyFile } from "../../../packages/persistence/secrets.ts";
+import { SecretStore, defaultSecretsKeyFile, type SecretKind } from "../../../packages/persistence/secrets.ts";
 import { tokenVariable } from "../../../packages/integration-engine/registry.ts";
 import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
@@ -50,7 +50,9 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
-  secretsKeyFile?: string } = {}) {
+  secretsKeyFile?: string;
+  /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
+  secretKinds?: Record<string, SecretKind> } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -61,14 +63,14 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
-  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile());
+  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds);
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
   const dockerCaps = await docker.discover();
   const remoteJobs = new RunnerJobs();
   const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts,
-    // a runner's commands get only its own environment's and its own secrets that opt in to runners (none do yet)
+    // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
     ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
   if (dockerCaps.available) runtimes.docker = docker;
 

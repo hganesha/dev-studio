@@ -1,7 +1,8 @@
 import { DATA, waitFor } from "./helpers.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -11,7 +12,8 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { createPlatform, type Platform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { installAccess, parseCredentials } from "../apps/control-plane/src/access.ts";
-import { SecretStore, scrubSecrets } from "../packages/persistence/secrets.ts";
+import { SECRET_NAMES, SecretStore, scrubSecrets } from "../packages/persistence/secrets.ts";
+import { ROOT } from "../packages/common/fsutil.ts";
 import { RunnerJobs } from "../packages/runner-transport/jobs.ts";
 import { exportWorkspace } from "../packages/runner-transport/workspace.ts";
 import { PullRuntimeAdapter } from "../adapters/runtime-remote/transport.ts";
@@ -76,7 +78,9 @@ test("the store encrypts each value under a key kept outside the data directory,
 
   // a remote runner only ever gets its own environment's and runner's secrets, and only kinds that opt in
   assert.deepEqual(store.forRunner({ runnerId: "builder-07", environmentId: "staging" }), {}, "the registry token never leaves the controller");
-  const kinds = { "registry-token": { label: "x", use: "x", runnerEnv: "NPM_TOKEN" } };
+  assert.deepEqual(store.forRunner({ runnerId: "builder-07" }, { "registry-token": { label: "x", use: "x", runnerEnv: "NPM_TOKEN" } }), {},
+    "naming a variable is not enough: a kind with no reach stays on the controller");
+  const kinds = { "registry-token": { label: "x", use: "x", reach: "runner-checks" as const, runnerEnv: "NPM_TOKEN" } };
   assert.deepEqual(store.forRunner({ runnerId: "builder-07", environmentId: "staging" }, kinds), { NPM_TOKEN: value }, "the environment wins");
   assert.deepEqual(store.forRunner({ runnerId: "builder-07" }, kinds), { NPM_TOKEN: runnerValue });
   assert.deepEqual(store.forRunner({ runnerId: "builder-42" }, kinds), {}, "another runner's secret is not sent, nor the server's");
@@ -271,7 +275,7 @@ test("delivery publishes with the environment's token at the point of use, and t
 
 // ───────── point of use on a remote runner: the job carries the runner's own secrets, scrubbed on the way back ─────────
 
-test("a remote runner's command job carries only its own secrets, which it uses for that command and scrubs from the output", { timeout: 60_000 }, async () => {
+test("a remote runner's check command carries only its own secrets, which it uses for that command and scrubs from the output; other commands carry none", { timeout: 60_000 }, async () => {
   const value = sentinel("runner-job");
   const jobs = new RunnerJobs();
   const asked: unknown[] = [];
@@ -299,16 +303,86 @@ test("a remote runner's command job carries only its own secrets, which it uses 
       estimatedProvisioningSeconds: 1 } as unknown as PhysicalRuntimePlan;
     const runtime = await adapter.provision(plan, source);
     await adapter.enforce(runtime, { network: "restricted", allowPaths: [source], denyPaths: [], privileged: false, cpu: 1, memoryGB: 1 });
-    const result = await runtime.runCommand!('test -n "$NPM_TOKEN" && echo "token is $NPM_TOKEN" && echo "$NPM_TOKEN" >&2', 20_000);
+    const result = await runtime.runCommand!('test -n "$NPM_TOKEN" && echo "token is $NPM_TOKEN" && echo "$NPM_TOKEN" >&2', 20_000, { purpose: "check" });
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout.trim(), "token is [secret]", "the command saw the value; the output does not carry it");
     assert.equal(result.stderr.trim(), "[secret]");
     assert.deepEqual(asked, [{ runnerId: "builder-07", poolId: "build-farm" }, { sent: { NPM_TOKEN: value } }], "looked up when the command is sent, for this runner only");
-    const leaked = await runtime.runCommand!('env | grep -c NPM_TOKEN || true', 20_000);
-    assert.equal(leaked.stdout.trim(), "1", "each command gets it afresh; nothing is kept between commands");
+    const plain = await runtime.runCommand!('env | grep -c NPM_TOKEN || true', 20_000);
+    assert.equal(plain.stdout.trim(), "0", "a command that is not a check (setup, a probe, the agent) gets no secrets");
+    assert.deepEqual(asked.at(-1), { sent: undefined }, "and the job does not carry them");
+    const again = await runtime.runCommand!('env | grep -c NPM_TOKEN || true', 20_000, { purpose: "check" });
+    assert.equal(again.stdout.trim(), "1", "each check gets it afresh; nothing is kept between commands");
     await adapter.release(runtime);
     assert.deepEqual(filesContaining(source, value), [], "nothing was written into the workspace");
     await assert.rejects(worker.execute({ id: "x", runtimeId: "RJOB-X", operation: "command", input: { command: "true", timeoutMs: 1000, secrets: { "bad name": value } }, deadline: Date.now() + 5000 } as any),
       (e: Error) => !e.message.includes(value));
   } finally { stop = true; await loop; await worker.close(); }
+});
+
+// ───────── end to end: a kind that opts in reaches the runner's checks only, and nothing it leaves behind holds the value ─────────
+
+test("an opted-in secret kind reaches only the step's check on its own runner, never the agent's jobs, and is scrubbed from all evidence", { timeout: 90_000 }, async () => {
+  const value = sentinel("install"), registryValue = sentinel("registry-runner");
+  const dataDir = join(DATA, "opt-in");
+  const p = await createPlatform({ dataDir, reconcile: false, secretsKeyFile: keyFile(), secretKinds: { ...SECRET_NAMES,
+    "test-install-token": { label: "Test install token", use: "Test only: read by a step's check", reach: "runner-checks", runnerEnv: "TEST_INSTALL_TOKEN" } } });
+  const runnerId = "opt-in-runner";
+  const token = `synthetic_runner_token_for_loopback_only_${runnerId}`;
+  const api = Fastify();
+  installAccess(api, parseCredentials([{ id: runnerId, role: "runner", runnerId, token }]));
+  await registerRoutes(api, p);
+  const address = await api.listen({ host: "127.0.0.1", port: 0 });
+  const child = spawn(process.execPath, ["--import", "tsx", "apps/runner-daemon/src/daemon.ts", "--api", address + "/api", "--id", runnerId, "--jobs", "--runtime", "native"],
+    { cwd: ROOT, env: { PATH: process.env.PATH, HOME: process.env.HOME, DEVSTUDIO_TOKEN: token }, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  child.stdout.on("data", d => { output += d.toString(); }); child.stderr.on("data", d => { output += d.toString(); });
+  const exit = once(child, "exit");
+  // every job the controller sends, with what it carried
+  const sent: { operation: string; input: any }[] = [];
+  const call = p.remoteJobs.call.bind(p.remoteJobs);
+  (p.remoteJobs as any).call = (runner: string, runtimeId: string, operation: string, input: any, ...rest: any[]) => {
+    sent.push({ operation, input }); return (call as any)(runner, runtimeId, operation, input, ...rest);
+  };
+  try {
+    await waitFor(() => p.remoteJobs.available(runnerId) || child.exitCode !== null, 12_000, 50);
+    assert.equal(p.remoteJobs.available(runnerId), true, output);
+    const alice = { id: "alice", role: "admin" };
+    p.environments.setSecret("runner", runnerId, "test-install-token", value, alice);
+    p.environments.setSecret("runner", runnerId, "registry-token", registryValue, alice);
+
+    const source = join(DATA, "opt-in-src");
+    mkdirSync(source);
+    execFileSync("git", ["-C", source, "init", "-q", "-b", "main"]);
+    const repo = await p.registerRepository(source);
+    const check = 'test -n "$TEST_INSTALL_TOKEN" && echo "install token: $TEST_INSTALL_TOKEN" && test "$(node app.cjs)" = hello';
+    const ini = await p.createInitiative("Create a greeting CLI", "Print a greeting", [repo.id], "bootstrap", { test: check });
+    const plan = await p.planInitiative(ini.id);
+    const wp = plan.packages[0];
+    wp.spec.execution.fixture = { edits: [{ path: "app.cjs", content: "console.log('hello');\n" }] };
+    wp.spec.execution.maxAttempts = 1;
+    p.approvePlan(plan.id);
+    const ex = await p.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture", runnerId });
+    await waitFor(() => ["Succeeded", "Failed"].includes(p.store.state.executions[ex.executionId].state), 45_000, 50);
+    assert.equal(p.store.state.executions[ex.executionId].state, "Succeeded", (p.store.state.executions[ex.executionId].error ?? "") + output);
+
+    const carrying = sent.filter(j => j.input?.secrets && Object.keys(j.input.secrets).length);
+    assert.ok(carrying.length > 0, "the check needed the value and got it, so the step passed");
+    for (const job of carrying) {
+      assert.equal(job.operation, "command");
+      assert.equal(job.input.command, check, "only the step's own check carries secrets");
+      assert.deepEqual(job.input.secrets, { TEST_INSTALL_TOKEN: value }, "only the opted-in kind; the registry token stays on the controller");
+    }
+    assert.ok(sent.some(j => j.operation !== "command"), "the step's other jobs (provision, launch, …) were sent too, without secrets");
+    assert.equal(JSON.stringify(sent).includes(registryValue), false, "the registry token never went to the runner");
+
+    assert.ok(filesContaining(dataDir, "install token: [secret]").length > 0 || JSON.stringify(p.ledger.query({})).includes("install token: [secret]"),
+      "the check's output was kept, scrubbed");
+    for (const v of [value, registryValue]) {
+      assert.equal(JSON.stringify(p.ledger.query({})).includes(v), false, "no event holds a value");
+      assert.deepEqual(filesContaining(dataDir, v), [], "no evidence, artifact, state file or workspace file holds a value");
+      assert.deepEqual(filesContaining(source, v), [], "nor the repository");
+      assert.equal(output.includes(v), false, "nor the runner's own log");
+    }
+  } finally { child.kill("SIGTERM"); await exit; await api.close(); }
 });

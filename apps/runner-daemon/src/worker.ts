@@ -129,7 +129,7 @@ export class RunnerWorker {
         const { command, timeoutMs } = job.input;
         const secrets = checkJobSecrets(job.input.secrets);
         // the secrets live for this one command: passed in its environment, never written down, scrubbed from what goes back
-        const result = await runtimeCommand(handle, command, Math.min(timeoutMs, Math.max(1, job.deadline - Date.now())), secrets);
+        const result = await runtimeCommand(handle, command, Math.min(timeoutMs, Math.max(1, job.deadline - Date.now())), { secretEnv: secrets });
         const max = 8 * 1024 * 1024;
         if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > max) throw new Error("remote command output exceeds 8 MiB");
         const values = Object.values(secrets);

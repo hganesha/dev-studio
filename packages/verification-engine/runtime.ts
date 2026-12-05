@@ -6,11 +6,13 @@ import type { ComponentRegistry } from "../environment-factory/component-registr
 import type { EnvironmentRecord, RuntimeAdapter, RuntimeHandle, RuntimeKind } from "../contracts/index.ts";
 
 /**
- * Runs one command in a runtime. `secretEnv` (a remote runner's job secrets) is added to that one process's environment only:
+ * Runs one command in a runtime. `purpose: "check"` marks a step's own check: on a remote runtime only such a command carries
+ * the runner's opted-in secrets. `secretEnv` (those secrets, on the runner) is added to that one process's environment only:
  * for Docker it is passed by name (`-e NAME`) so no value appears on a command line.
  */
-export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutMs = 600_000, secretEnv: Record<string, string> = {}): Promise<ExecResult> {
-  if (runtime.runCommand) return runtime.runCommand(command, timeoutMs);
+export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutMs = 600_000,
+  { purpose, secretEnv = {} }: { purpose?: "check"; secretEnv?: Record<string, string> } = {}): Promise<ExecResult> {
+  if (runtime.runCommand) return runtime.runCommand(command, timeoutMs, purpose ? { purpose } : undefined);
   if (runtime.runtime === "docker") {
     const names = Object.keys(secretEnv).flatMap(name => ["-e", name]);
     return run("docker", ["exec", ...names, "-w", "/workspace", runtime.runtimeId, "sh", "-c", command], { timeoutMs, env: names.length ? { ...process.env, ...secretEnv } : undefined });
@@ -62,7 +64,7 @@ export function createTreeVerifier(adapters: Partial<Record<RuntimeKind, Runtime
           if (result.code || observed !== node.resolvedVersion) throw new Error(`verifier toolchain drift: ${node.componentId} pinned ${node.resolvedVersion}, observed ${observed ?? "unavailable"}`);
         }));
       }
-      return await runtimeCommand(runtime, command);
+      return await runtimeCommand(runtime, command, undefined, { purpose: "check" });
     } finally {
       try { if (runtime) await adapter.release(runtime); }
       finally { rmSync(dir, { recursive: true, force: true }); }

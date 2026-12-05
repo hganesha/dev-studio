@@ -32,9 +32,9 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
     const runtime: RuntimeHandle = {
       runtime: "remote", runtimeId: newId("RJOB"), runnerId: plan.runnerId, executionRuntime: plan.runtime, workspacePath,
       readOnlySource: options?.readOnlySource, env: {},
-      // secrets are looked up at the point of use, for this runner only, and never kept on the handle
-      runCommand: async (command, timeout = 600_000) => {
-        const secrets = this.secrets({ runnerId: plan.runnerId, poolId: plan.poolId });
+      // secrets go with a step's checks only, looked up at the point of use, for this runner only, and never kept on the handle
+      runCommand: async (command, timeout = 600_000, opts) => {
+        const secrets = opts?.purpose === "check" ? this.secrets({ runnerId: plan.runnerId, poolId: plan.poolId }) : {};
         const result = await this.call(runtime, "command", { command, timeoutMs: timeout, ...(Object.keys(secrets).length && { secrets }) }, timeout + 10_000);
         const values = Object.values(secrets);
         return values.length ? { ...result, stdout: scrubSecrets(result.stdout, values), stderr: scrubSecrets(result.stderr, values) } : result;

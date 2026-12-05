@@ -668,7 +668,8 @@ export interface RuntimeHandle {
   runnerId?: string;
   executionRuntime?: RuntimeKind;
   workdir?: string;
-  runCommand?: (command: string, timeoutMs?: number) => Promise<{ code: number; stdout: string; stderr: string }>;
+  /** `purpose: "check"` marks a step's own check; only such a command may carry a remote runner's opted-in secrets. */
+  runCommand?: (command: string, timeoutMs?: number, opts?: { purpose?: "check" }) => Promise<{ code: number; stdout: string; stderr: string }>;
   workspacePath: string;
   readOnlySource?: boolean;
   enforcedReadOnlySource?: boolean;

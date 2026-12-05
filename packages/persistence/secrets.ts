@@ -18,21 +18,23 @@ import { nowIso } from "../common/canonical.ts";
  */
 
 /**
- * One named secret. `runnerEnv` opts a kind in to reaching remote runners: it is then handed to the step's commands on the
- * runner as that environment variable, with each `command` job, and scrubbed from what comes back. A kind without it never
- * leaves the controller.
+ * One named secret and where it may be used. `reach` defaults to "controller": the value is read on this server only and never
+ * leaves it, so a new kind cannot leak to a runner by accident. "runner-checks" opts a kind in to remote runners: it is handed
+ * to the step's checks there (never to the agent's environment, readiness probes or anything else) as the variable `runnerEnv`,
+ * with each check's `command` job, and scrubbed from what comes back.
  */
-export interface SecretKind { label: string; use: string; runnerEnv?: string }
+export interface SecretKind { label: string; use: string; reach?: "controller" | "runner-checks"; runnerEnv?: string }
 
 /** The named secrets the server knows. A new kind is one entry here plus the code that uses it. */
-export const SECRET_NAMES = {
+export const SECRET_NAMES: Record<string, SecretKind> = {
   // controller-only: a token that can publish must not reach code the agent wrote, which is what a runner's checks run
   "registry-token": {
     label: "Package registry token",
     use: "Publishes a delivered package to its registry, and takes it back down if the delivery is undone. Used on this server only; it is never sent to a runner.",
   },
-} as const satisfies Record<string, SecretKind>;
-export type SecretName = keyof typeof SECRET_NAMES;
+};
+/** A key of the kinds a store knows (SECRET_NAMES unless the platform was given others). */
+export type SecretName = string;
 export type SecretScopeKind = "environment" | "runner";
 export interface SecretScope { kind: SecretScopeKind; id: string }
 /** What anyone may see about a secret. There is deliberately no value field. */
@@ -43,7 +45,6 @@ export type SecretSource = { kind: SecretScopeKind; id: string } | { kind: "serv
 interface Entry { iv: string; tag: string; data: string; updatedAt: string; updatedBy: string }
 interface FileShape { version: 1; entries: Record<string, Entry> }
 
-export const isSecretName = (name: unknown): name is SecretName => typeof name === "string" && Object.hasOwn(SECRET_NAMES, name);
 const slot = (scope: SecretScope, name: SecretName) => `${scope.kind}:${scope.id}:${name}`;
 const OWNER = /^[a-zA-Z0-9_.-]{1,128}$/;
 
@@ -71,7 +72,12 @@ export class SecretStore {
   private file: FileShape;
   private key?: Buffer;
 
-  constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile()) {
+  /** `kinds`: the named secrets this store accepts; SECRET_NAMES unless a caller (a test) adds an opted-in kind. */
+  constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile(), readonly kinds: Record<string, SecretKind> = SECRET_NAMES) {
+    for (const [name, kind] of Object.entries(kinds)) {
+      if (!/^[a-z][a-z0-9-]{1,47}$/.test(name)) throw new Error(`invalid secret name ${name}`);
+      if (kind.reach === "runner-checks" && !/^[A-Z][A-Z0-9_]{1,63}$/.test(kind.runnerEnv ?? "")) throw new Error(`secret ${name} reaches runners but names no variable`);
+    }
     this.path = resolve(dataDir, "secrets.json");
     const data = realDir(dataDir), keyDir = realDir(dirname(keyFile));
     if (keyDir === data || keyDir.startsWith(data + sep)) throw new Error("the secrets key must be kept outside the data directory (set DEVSTUDIO_SECRETS_KEY_FILE)");
@@ -79,12 +85,14 @@ export class SecretStore {
     if (existsSync(this.path)) chmodSync(this.path, 0o600);
   }
 
+  isKnown(name: unknown): name is SecretName { return typeof name === "string" && Object.hasOwn(this.kinds, name); }
+
   /** Metadata only: which secrets are set, for which environment or runner, and when they last changed. */
   list(scope?: SecretScope): SecretInfo[] {
     return Object.entries(this.file.entries).flatMap(([key, entry]) => {
       const [kind, id, name] = key.split(":") as [SecretScopeKind, string, SecretName];
-      if (scope && (scope.kind !== kind || scope.id !== id) || !isSecretName(name)) return [];
-      return [{ name, label: SECRET_NAMES[name].label, scope: { kind, id }, updatedAt: entry.updatedAt, updatedBy: entry.updatedBy }];
+      if (scope && (scope.kind !== kind || scope.id !== id) || !this.isKnown(name)) return [];
+      return [{ name, label: this.kinds[name].label, scope: { kind, id }, updatedAt: entry.updatedAt, updatedBy: entry.updatedBy }];
     });
   }
 
@@ -93,6 +101,7 @@ export class SecretStore {
   /** Sets or replaces a value. Returns whether one was there before. */
   set(scope: SecretScope, name: SecretName, value: unknown, by: string): { replaced: boolean; info: SecretInfo } {
     if (!OWNER.test(scope.id)) throw new Error("invalid environment or runner identifier");
+    if (!this.isKnown(name)) throw new Error("unknown secret");
     const plain = checkSecretValue(value);
     const key = this.loadKey(true)!;
     const iv = randomBytes(12);
@@ -135,14 +144,14 @@ export class SecretStore {
   }
 
   /**
-   * What a remote runner receives with a job: the secrets of its own environment and its own runner, for kinds that opt in
-   * (`runnerEnv`), keyed by that variable; the environment's value wins as in `resolve`. Never the server's own variables and
-   * never another runner's or environment's secrets.
+   * What a remote runner's check receives: the secrets of its own environment and its own runner, for kinds whose reach is
+   * "runner-checks", keyed by their variable; the environment's value wins as in `resolve`. Never a controller-only kind, never
+   * the server's own variables and never another runner's or environment's secrets.
    */
-  forRunner(where: { environmentId?: string; runnerId: string }, kinds: Record<string, SecretKind> = SECRET_NAMES): Record<string, string> {
+  forRunner(where: { environmentId?: string; runnerId: string }, kinds: Record<string, SecretKind> = this.kinds): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [name, kind] of Object.entries(kinds)) {
-      if (!kind.runnerEnv) continue;
+      if (kind.reach !== "runner-checks" || !kind.runnerEnv) continue;
       for (const scope of [where.environmentId && { kind: "environment" as const, id: where.environmentId }, { kind: "runner" as const, id: where.runnerId }]) {
         if (!scope || !this.file.entries[slot(scope, name as SecretName)]) continue;
         out[kind.runnerEnv] = this.decrypt(scope, name as SecretName);
@@ -167,7 +176,7 @@ export class SecretStore {
       decipher.setAuthTag(Buffer.from(entry.tag, "base64"));
       return Buffer.concat([decipher.update(Buffer.from(entry.data, "base64")), decipher.final()]).toString("utf8");
     } catch {
-      throw new Error(`the ${SECRET_NAMES[name].label.toLowerCase()} for ${scope.kind} ${scope.id} cannot be read with the current secrets key; set it again`);
+      throw new Error(`the ${(this.kinds[name]?.label ?? name).toLowerCase()} for ${scope.kind} ${scope.id} cannot be read with the current secrets key; set it again`);
     }
   }
 
