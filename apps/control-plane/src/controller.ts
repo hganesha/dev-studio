@@ -12,7 +12,7 @@ import { registerRoutes } from "./routes.ts";
 import { installAccess, installLoopbackAccess, loadAccessConfig } from "./access.ts";
 import { claimProfile } from "./profile-lock.ts";
 
-interface StartupOptions { host: string; port: number; dataDir: string; desktop?: boolean }
+interface StartupOptions { host: string; port: number; dataDir: string; desktop?: boolean; secretsKey?: Buffer }
 
 async function closeListener(server: Server) {
   if (!server.listening) return;
@@ -22,7 +22,7 @@ async function closeListener(server: Server) {
   await closed;
 }
 
-export async function startController({ host, port, dataDir, desktop = false }: StartupOptions): Promise<LocalSession> {
+export async function startController({ host, port, dataDir, desktop = false, secretsKey }: StartupOptions): Promise<LocalSession> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Choose a port between 0 and 65535.");
   if (desktop && host !== "127.0.0.1") throw new Error("Desktop startup requires IPv4 loopback.");
   const access = loadAccessConfig(host);
@@ -57,7 +57,7 @@ export async function startController({ host, port, dataDir, desktop = false }: 
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected a TCP listener.");
     const origin = `http://${address.family === "IPv6" ? "[" + address.address + "]" : address.address}:${address.port}`;
-    const studio = platform = await createPlatform({ dataDir });
+    const studio = platform = await createPlatform({ dataDir, secretsKey });
     if (access) installAccess(app, access, ({ identity, ...operation }) =>
       studio.ledger.emitEvent({ eventType: "control-plane.operation", initiativeId: "-",
         actor: { type: identity.role === "runner" ? "system" : "human", identity: identity.id },
