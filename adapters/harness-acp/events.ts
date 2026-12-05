@@ -4,6 +4,13 @@ import type { JsonObject } from "../harness-common/jsonrpc.ts";
 import { object, string } from "./permissions.ts";
 
 interface Child { id: string; parentId: string; title?: string; state?: string; stopReason?: string; canCancel: boolean; toolCallId?: string }
+const participantFields = ["senderSessionId", "recipientSessionId", "senderMessageId", "recipientMessageId"] as const;
+type MessageParticipants = Partial<Record<typeof participantFields[number], string>>;
+interface DirectedMessage {
+  text: string;
+  participants: MessageParticipants;
+  emitted?: { text: string; participants: MessageParticipants };
+}
 type UsageEvidence = NonNullable<ExecutionEvidence["acpUsage"]>;
 type UsageSnapshot = Pick<UsageEvidence["sessions"][number], "used" | "size" | "cost">;
 const MAX_TEXT = 64_000;
@@ -14,6 +21,8 @@ export class AcpEvents {
   root?: string;
   readonly children = new Map<string, Child>();
   private messages = new Map<string, Map<string, string>>();
+  private directed = new Map<string, Map<string, DirectedMessage>>();
+  private pendingDirected = new Map<string, Set<string>>();
   private usage = new Map<string, UsageSnapshot>();
   private pendingUsage = new Set<string>();
   private tools = new Map<string, Map<string, JsonObject>>();
@@ -32,12 +41,24 @@ export class AcpEvents {
 
   flush(id?: string) {
     if (id === undefined) {
-      for (const session of this.messages.keys()) this.flush(session);
+      for (const session of new Set([...this.messages.keys(), ...this.pendingDirected.keys()])) this.flush(session);
       for (const session of this.pendingUsage) this.event(session, "message", "Session usage updated");
       return;
     }
     for (const [messageId, text] of this.messages.get(id) ?? []) this.event(id, "message", text, { messageId });
     this.messages.delete(id);
+    for (const messageId of this.pendingDirected.get(id) ?? []) {
+      const message = this.directed.get(id)!.get(messageId)!;
+      const previous = message.emitted;
+      const sameText = previous?.text === message.text;
+      if (sameText && participantFields.every(key => previous.participants[key] === message.participants[key])) continue;
+      const append = previous && message.text.startsWith(previous.text);
+      const contentChange = sameText ? "unchanged" : append ? "append" : "replace";
+      this.event(id, "message", append ? message.text.slice(previous.text.length) : message.text,
+        { sessionUpdate: "session_message", messageId, contentChange, ...message.participants });
+      message.emitted = { text: message.text, participants: { ...message.participants } };
+    }
+    this.pendingDirected.delete(id);
   }
 
   /** ACP permission requests can refer to a previously reported tool by ID alone.
@@ -62,11 +83,44 @@ export class AcpEvents {
     return { sessions, ...(totalCost && { totalCost }) };
   }
 
+  private directedUpdate(id: string, update: JsonObject) {
+    const messageId = string(update.messageId);
+    if (!messageId || !this.subagents) return;
+    const transcript = this.directed.get(id) ?? new Map<string, DirectedMessage>();
+    this.directed.set(id, transcript);
+    const message = transcript.get(messageId) ?? { text: "", participants: {} as MessageParticipants };
+    if (update.sessionUpdate === "session_message_chunk") {
+      const block = object(update.content);
+      if (block.type !== "text" || typeof block.text !== "string") return;
+      message.text = (message.text + block.text).slice(0, MAX_TEXT);
+    } else {
+      for (const key of participantFields) {
+        if (update[key] === null) delete message.participants[key];
+        else if (typeof update[key] === "string") message.participants[key] = update[key];
+      }
+      if (update.content === null) message.text = "";
+      if (Array.isArray(update.content)) {
+        message.text = "";
+        for (const block of update.content.map(object)) {
+          if (block.type === "text") message.text += string(block.text)?.slice(0, MAX_TEXT - message.text.length) ?? "";
+          if (message.text.length === MAX_TEXT) break;
+        }
+      }
+    }
+    transcript.set(messageId, message);
+    const pending = this.pendingDirected.get(id) ?? new Set<string>();
+    this.pendingDirected.set(id, pending.add(messageId));
+  }
+
   update(id: string, update: JsonObject) {
     const variant = update.sessionUpdate;
     const contents = object(update.content);
-    if (variant === "agent_message_chunk" || variant === "session_message_chunk") {
-      if (contents.type !== "text" || (variant === "session_message_chunk" && !this.subagents)) return;
+    if (variant === "session_message" || variant === "session_message_chunk") {
+      this.directedUpdate(id, update);
+      return;
+    }
+    if (variant === "agent_message_chunk") {
+      if (contents.type !== "text") return;
       const messages = this.messages.get(id) ?? new Map<string, string>();
       this.messages.set(id, messages);
       const key = string(update.messageId) ?? "message";
@@ -90,8 +144,7 @@ export class AcpEvents {
       if ("capabilities" in update) child.canCancel = typeof object(update.capabilities).cancel === "object" && object(update.capabilities).cancel !== null;
       this.children.set(childId, child);
       this.event(childId, "message", `Subagent ${child.title ?? childId}: ${child.state ?? "unconfirmed"}`);
-    } else if (variant === "session_message" && this.subagents) {
-      this.event(id, "message", "Session message", { messageId: string(update.messageId), senderSessionId: string(update.senderSessionId), recipientSessionId: string(update.recipientSessionId) });
+
     } else if (variant === "tool_call" || variant === "tool_call_update") {
       const toolCallId = string(update.toolCallId);
       if (!toolCallId) return;

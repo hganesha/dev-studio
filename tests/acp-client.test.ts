@@ -132,3 +132,43 @@ test("ACP preserves per-session context compaction and unknown tree cost", () =>
   ] });
   assert.equal(log.filter(e => (e.data as { usage?: unknown }).usage).length, 2, "trailing usage reaches the event stream");
 });
+
+test("session-directed ACP wire updates preserve participants and replace or append message content in each transcript", async () => {
+  const { JsonRpcPeer } = await import("../adapters/harness-common/jsonrpc.ts");
+  const log: AgentEvent[] = [];
+  const events = new AcpEvents(event => log.push(event), true);
+  events.root = "parent";
+  const peer = new JsonRpcPeer({ name: "ACP test", jsonrpc: true, write: async () => {}, onRequest: () => {},
+    onNotification: (method, p) => { if (method === "session/update" && events.knows(p.sessionId)) events.update(p.sessionId, p.update as Record<string, unknown>); } });
+  const send = (sessionId: string, update: object) => peer.receive(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } }));
+  const text = (text: string) => ({ type: "text", text });
+  send("parent", { sessionUpdate: "subagent_update", sessionId: "child" });
+  const message = { sessionUpdate: "session_message", messageId: "received-1" };
+  const chunk = { ...message, sessionUpdate: "session_message_chunk" };
+  send("child", { ...message, senderSessionId: "parent", recipientSessionId: "child" });
+  send("child", { ...chunk, content: text("Look ") });
+  send("child", { ...message, content: [text("Check "), text("the files")] });
+  send("child", { ...chunk, content: text(".") });
+  events.flush();
+  send("child", { ...message, content: [text("Check the files.")] });
+  events.flush();
+  send("child", { ...chunk, content: text(" Then report.") });
+  events.flush();
+  send("child", { ...message, senderSessionId: null, senderMessageId: "sent-4" });
+  events.flush();
+  send("child", { ...message, content: null });
+  send("parent", { ...message, content: [text("Independent view")] });
+  events.flush();
+
+  const messages = log.filter(e => (e.data as any).sessionUpdate === "session_message");
+  assert.deepEqual(messages.map(e => [e.text, (e.data as any).contentChange]), [
+    ["Check the files.", "replace"], [" Then report.", "append"], ["", "unchanged"], ["", "replace"], ["Independent view", "replace"],
+  ]);
+  const data = messages.map(e => e.data as any);
+  assert.ok(data.every(d => d.messageId === "received-1"));
+  assert.ok(data.slice(0, 4).every(d => d.sessionId === "child" && d.recipientSessionId === "child" && d.subagent.parentId === "parent"));
+  assert.equal(data[1].senderSessionId, "parent");
+  assert.equal(data[2].senderMessageId, "sent-4");
+  assert.equal(data[2].senderSessionId, undefined);
+  assert.equal(data[4].recipientSessionId, undefined);
+});
