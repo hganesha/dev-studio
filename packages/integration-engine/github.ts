@@ -1,6 +1,8 @@
 import { checkedGit, git, run } from "../common/fsutil.ts";
 
-export interface PullRequestTarget { owner: string; repository: string; base: string }
+import type { PersonalGitHubBinding } from "../contracts/index.ts";
+
+export interface PullRequestTarget { personalGitHub?: PersonalGitHubBinding; owner: string; repository: string; base: string }
 /** `created` is false when an open draft for the branch already existed (for example from an earlier delivery). */
 export interface PublishedPullRequest { number: number; url: string; created?: boolean }
 export interface PullRequestRollback { target: PullRequestTarget; branch: string; head: string; number?: number;
@@ -21,7 +23,7 @@ export interface PullRequestPublisher {
   rollback?(request: PullRequestRollback): Promise<void>;
 }
 
-function repositoryCoordinates(remote: string) {
+export function repositoryCoordinates(remote: string) {
   const path = remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9-]+)\/([a-zA-Z0-9_.-]+)\/?$/i);
   const repository = path?.[2].replace(/\.git$/i, "");
   if (!path || !repository || [".", ".."].includes(repository)) throw new Error("pull-request delivery requires a github.com origin");
@@ -33,7 +35,8 @@ type Fetcher = typeof fetch;
 const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
 export class GitHubPublisher implements PullRequestPublisher {
-  constructor(private token: () => string | undefined, private fetcher: Fetcher = fetch, private gitRunner: GitRunner = run) {}
+  constructor(private token: () => string | undefined, private fetcher: Fetcher = fetch, private gitRunner: GitRunner = run,
+    private beforeWrite?: () => Promise<void>) {}
 
   private credential() {
     const token = this.token();
@@ -55,7 +58,8 @@ export class GitHubPublisher implements PullRequestPublisher {
     return { ...coordinates, base: data.default_branch };
   }
 
-  private api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object, method = body ? "POST" : "GET") {
+  private async api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object, method = body ? "POST" : "GET") {
+    if (method !== "GET") await this.beforeWrite?.();
     return this.fetcher(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repository)}${path}`, {
       method,
       redirect: "error",
@@ -89,6 +93,7 @@ export class GitHubPublisher implements PullRequestPublisher {
     if (remoteHead.code !== 0 && remoteHead.code !== 2) throw new Error("could not read GitHub delivery branch");
     if (remoteHead.stdout.trim().split("\t")[0] !== head) {
       if (expected) await checkedGit(checkout, "merge-base", "--is-ancestor", expected, head);
+      await this.beforeWrite?.();
       const push = await transport(["push", "--quiet", `--force-with-lease=${ref}:${expected ?? ""}`, remote, `${head}:${ref}`]);
       if (push.code) throw new Error("GitHub branch publication failed or delivery head changed");
     }

@@ -29,6 +29,8 @@ const list = (s?: string) => (s ? s.split(",").map((x) => x.trim()).filter(Boole
 
 const commands: Record<string, [string, () => Promise<void>]> = {
   startup: ["Show controller readiness, instance and backend capabilities", async () => out(await call("GET", "/startup"))],
+  "github-account": ["github-account [LOGIN | --token] — show or choose the local publication identity", async () =>
+    out(pos[0] || flags.token ? await call("PUT", "/settings/personal-github", { account: flags.token ? null : pos[0] }) : await call("GET", "/settings/personal-github"))],
   overview: ["Platform overview", async () => out(await call("GET", "/overview"))],
   bootstrap: ["Register the sample repositories used for checks", async () => table((await call("POST", "/demo/bootstrap", {})).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind })))],
   repos: ["List repositories", async () => table((await call("GET", "/repositories")).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind, path: r.path })))],

@@ -84,7 +84,7 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
       <Table rows={delivered} cols={[
         { k: "strategy", h: "How", r: (d) => STRATEGY[d.strategy] ?? d.strategy },
         { k: "outcome", h: "Result", r: (d) => <Badge>{d.outcome}</Badge> },
-        { k: "ref", h: "Where", r: (d) => d.pullRequest?.url ? <a href={d.pullRequest.url} target="_blank" rel="noreferrer">Open draft pull request</a>
+        { k: "ref", h: "Where", r: (d) => d.pullRequest?.url ? <><a href={d.pullRequest.url} target="_blank" rel="noreferrer">Open draft pull request</a>{d.pullRequest.personalGitHub && <div className="dim">{d.pullRequest.owner}/{d.pullRequest.repository} · {d.pullRequest.personalGitHub.account}</div>}</>
           : d.artifact ? <a href={`/api/artifacts/${d.artifact.digest.slice(7)}`} target="_blank" rel="noreferrer">{d.strategy === "findings-report" ? "Open findings" : "Open patch"}</a>
           : <span className="mono">{d.ref}</span> },
         { k: "detail", h: "Detail", r: (d) => <span className="dim">{d.destinationPath ?? d.detail}</span> },

@@ -36,3 +36,11 @@ The receipt and advisory locks belong to the local backend's data directory. Use
 ## Verify a launcher change
 
 Run `npm run typecheck` and `node --import tsx --test tests/desktop-startup.test.ts`. The tests exercise concurrent processes, graceful shutdown, crash recovery, port conflict, cross-origin refusal, hosted selection and CLI state. For the UI/CLI round trip, make Playwright and its Chromium executable available to the test process. The browser loads fixtures through Studio, the CLI reads them and registers another repository, and the browser displays that repository after reload. Check the test report for the browser result. [Startup tests](../tests/desktop-startup.test.ts)
+
+## Personal GitHub delivery
+
+In Settings → Repositories, enter the active GitHub.com login and choose **Use GitHub CLI account**. The CLI equivalent is `npm run cli -- github-account LOGIN`. Omit the login to inspect the selection. Use `github-account --token` to return to the configured token. The controller invokes `gh` on its own host. For Windows desktop, run `gh auth login` in the launcher's selected WSL distro.
+
+Each validated pull-request delivery records the login, host, account ID and repository ID. Retries and group compensation require that identity and repository to match. Patch-bundle delivery works offline.
+
+To qualify a signed-in account against a disposable initialized repository, set `DEVSTUDIO_TEST_GITHUB_ACCOUNT` and `DEVSTUDIO_TEST_GITHUB_REPO` (owner/name), then run `node --import tsx --test tests/personal-github-live.test.ts`. The test leaves a delivery branch and a draft pull request and prints its URL and verified commit.

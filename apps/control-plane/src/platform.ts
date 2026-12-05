@@ -22,7 +22,7 @@ import { LeaseManager } from "../../../packages/execution-runtime/lease-manager.
 import { WorkspaceManager } from "../../../packages/workspace-manager/workspace.ts";
 import { WorkflowEngine } from "../../../packages/workflow-runtime/engine.ts";
 import { createTreeVerifier } from "../../../packages/verification-engine/runtime.ts";
-import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
+import { DesktopGitHubPublisher, PersonalGitHub } from "../../../packages/integration-engine/personal-github.ts";
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -48,7 +48,7 @@ import { environmentFor } from "../../../packages/environment-factory/run-enviro
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
-export async function createPlatform(opts: { dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
+export async function createPlatform(opts: { desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
@@ -124,7 +124,21 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts });
-  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN), undefined,
+  const personal = new PersonalGitHub();
+  const githubSelection = () => {
+    const account = store.state.settings?.personalGitHubAccount;
+    if (account && !opts.desktopGitHub) throw new Error("This profile selected personal GitHub publishing. Open it on loopback to use or change that selection.");
+    return account;
+  };
+  const githubSettings = () => ({ enabled: !!opts.desktopGitHub, account: store.state.settings?.personalGitHubAccount ?? null });
+  async function selectGitHub(account: unknown) {
+    if (!opts.desktopGitHub) throw new Error("Personal GitHub selection is only available on a local controller.");
+    if (account !== null && typeof account !== "string") throw new Error("Choose a GitHub login or the configured token.");
+    const selected = account === null ? undefined : await personal.confirm(account);
+    store.mutate(s => { if (selected) s.settings.personalGitHubAccount = selected; else delete s.settings.personalGitHubAccount; });
+    return githubSettings();
+  }
+  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new DesktopGitHubPublisher(githubSelection, personal), undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
   const environments = createEnvironmentService({ store, ledger, secrets, runnerInventory, isLocalRunner: id => localIds.has(id) });
@@ -594,7 +608,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
   return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
-    stopHeartbeat: () => clearInterval(hb),
+    stopHeartbeat: () => clearInterval(hb), githubSettings, selectGitHub,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
