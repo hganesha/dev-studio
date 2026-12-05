@@ -145,7 +145,7 @@ test("allowed-tools, hooks, model overrides, forks and dynamic commands are flag
 test("resolution records why each binding was chosen, unavailable or downgraded", () => {
   const { bundle } = loadBundle(NAME);
   const entry = (policy: SkillLockEntry["bindingPolicy"]): SkillLockEntry => ({ ...lockEntry({ id: SKILL, version: "1.0.0", description: "", requires: [], procedure: [] }), bundleDigest: bundle.bundleDigest, bindingPolicy: policy });
-  const on = (harness: any, integrationId: string, policy: SkillLockEntry["bindingPolicy"] = "brief-fallback-allowed", runner?: any, b: SkillBundle | null = bundle, bundleProblem?: string) =>
+  const on = (harness: any, integrationId: any, policy: SkillLockEntry["bindingPolicy"] = "brief-fallback-allowed", runner?: any, b: SkillBundle | null = bundle, bundleProblem?: string) =>
     resolveSkill({ entry: entry(policy), bundle: b ?? undefined, bundleProblem, harness, integrationId, runner });
 
   const claude = on("claude", "claude.cli");

@@ -548,7 +548,7 @@ export type SkillBindingPolicy = "native-required" | "brief-fallback-allowed";
 /** One approved way a harness integration can use a bundle. */
 export interface SkillBinding {
   harness: HarnessId;
-  integrationId: string; // TODO(wave1-merge): HarnessIntegrationId (chunk A), e.g. "claude.cli", "codex.app-server"
+  integrationId: HarnessIntegrationId;
   kind: SkillBindingKind;
   /** the name the harness knows the skill by; the bundle directory name unless set */
   nativeName?: string;
@@ -602,7 +602,7 @@ export interface SkillEvidence {
   digest: string;
   bundleDigest: string;
   bindingPolicy: SkillBindingPolicy;
-  integrationId: string; // TODO(wave1-merge): HarnessIntegrationId; read from ExecutionAttempt.integration once chunk A lands
+  integrationId: HarnessIntegrationId;
   resolution: {
     route: "native" | "task-brief" | "blocked";
     binding?: SkillBinding;

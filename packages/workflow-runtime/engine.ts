@@ -310,7 +310,7 @@ export class WorkflowEngine {
       if (!lockDigestHolds(entry)) throw new Error(`approved skill digest mismatch: ${entry.id}`);
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
-    // TODO(wave1-merge): take the integration from ExecutionAttempt.integration (chunk A) instead of deriving it
+    // the runner's integration is negotiated at readiness (wave1-A); resolve against the predicted one and retarget below
     const skills = hasBundledSkills(wp)
       ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, (await live.harness.discover()).integration.active), this.d.artifacts) : undefined;
     if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve())) return;
@@ -455,6 +455,8 @@ export class WorkflowEngine {
     const { descriptor, integration, available } = selectIntegration(ex.harness, settings, probes, digestOf(bundle));
     this.d.store.mutate(() => { ex.integration = integration; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
+    // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
+    if (skills && this.skillsBlocked(ex, plan, skills, skills.retarget(descriptor.integrationId), env)) return;
     const harness = live.harness = resolveHarnessAdapter(this.d.harnesses, ex.harness, descriptor.integrationId);
     const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor);
     const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);

@@ -1,8 +1,8 @@
-import type { HarnessId, SkillBundle, SkillEvidence, SkillLockEntry, VerificationResult, WorkPackage } from "../contracts/index.ts";
+import type { HarnessId, HarnessIntegrationId, SkillBundle, SkillEvidence, SkillLockEntry, VerificationResult, WorkPackage } from "../contracts/index.ts";
 import { shortDigest } from "../common/canonical.ts";
 import { canonicalCriterion } from "../verification-engine/verify.ts";
 import { bundleOf, BUNDLES_DIR, snapshotFor, type BundleSnapshot, type SnapshotStore } from "./bundles.ts";
-import { loadObservation, SKILL_DISCOVERY } from "./discovery.ts";
+import { loadObservation, sameDiscoveryRoot, SKILL_DISCOVERY } from "./discovery.ts";
 import { DEFAULT_BINDING_POLICY, downgradeAfterStaging, resolveSkill } from "./lock.ts";
 import { SkillLoadObserver } from "./observe.ts";
 import { stagedIntact, stageSnapshot, StagingError } from "./stage.ts";
@@ -19,10 +19,10 @@ interface Item { entry: SkillLockEntry; snapshot?: BundleSnapshot; bundle?: Skil
  * as they did.
  */
 export class SkillAttempt {
-  private constructor(private items: Item[], readonly harness: HarnessId, readonly integrationId: string) {}
+  private constructor(private items: Item[], readonly harness: HarnessId, private integration: HarnessIntegrationId) {}
 
   /** Undefined when the package locks no bundled skill. */
-  static for(wp: WorkPackage, harness: HarnessId, integrationId: string, store?: SnapshotStore, root = BUNDLES_DIR): SkillAttempt | undefined {
+  static for(wp: WorkPackage, harness: HarnessId, integrationId: HarnessIntegrationId, store?: SnapshotStore, root = BUNDLES_DIR): SkillAttempt | undefined {
     const bundled = (wp.spec.skillLock ?? []).filter(entry => entry.bundleDigest);
     if (!bundled.length) return undefined;
     return new SkillAttempt(bundled.map(entry => {
@@ -42,6 +42,28 @@ export class SkillAttempt {
       };
       return { entry, snapshot, bundle, problem, evidence };
     }), harness, integrationId);
+  }
+
+  get integrationId(): HarnessIntegrationId { return this.integration; }
+
+  /**
+   * Moves the attempt to the integration the runner actually negotiated (chunk A's launch descriptor). A staged copy still
+   * serves an integration with the same discovery root, so only the recorded ID changes. Otherwise the brief and the staged
+   * files no longer match what will run, so every natively staged skill is blocked before the harness starts.
+   */
+  retarget(actual: HarnessIntegrationId): string[] {
+    if (actual === this.integration) return [];
+    const from = this.integration, keep = sameDiscoveryRoot(from, actual);
+    this.integration = actual;
+    for (const item of this.items) {
+      item.evidence.integrationId = actual;
+      const r = item.evidence.resolution;
+      if (keep || r.route !== "native") continue;
+      item.evidence.resolution = { route: "blocked", candidates: r.candidates,
+        blockedReason: `${item.entry.id}: resolved for ${from}, but the runner negotiated ${actual}, which does not discover skills staged for ${from}` };
+      this.requestFact(item);
+    }
+    return this.blocked();
   }
 
   /** Resolves every skill; returns the reasons of any that are blocked. Call before provisioning, and again once placed. */

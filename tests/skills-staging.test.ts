@@ -191,9 +191,11 @@ test("Codex integrations stage into .agents/skills; other harnesses use the task
   const store = new ArtifactStore(join(root, "cas"));
   const skill = (await createPlatform({ dataDir: join(DATA, "codex"), reconcile: false })).registry.skill(SKILL)!;
   const wp = { spec: { skillLock: [lockEntry(skill)] } } as unknown as WorkPackage;
-  assert.equal(integrationFor("codex", "App Server (JSON-RPC)"), "codex.app-server");
-  assert.equal(integrationFor("codex", "Headless CLI (codex exec --json)"), "codex.exec");
-  for (const integration of ["codex.app-server", "codex.exec"]) {
+  assert.equal(integrationFor("codex", "codex.app-server"), "codex.app-server");
+  assert.equal(integrationFor("codex", "codex.exec"), "codex.exec");
+  assert.equal(integrationFor("codex", null), "codex.exec");
+  assert.equal(integrationFor("claude", "fixture.cli"), "claude.cli", "an active integration of another harness is ignored");
+  for (const integration of ["codex.app-server", "codex.exec"] as const) {
     const a = SkillAttempt.for(wp, "codex", integration, store)!;
     a.resolve();
     const dir = mkdtempSync(join(root, "ws-"));
@@ -209,4 +211,27 @@ test("Codex integrations stage into .agents/skills; other harnesses use the task
   assert.equal(pi.evidence()[0].resolution.route, "task-brief");
   assert.match(pi.evidence()[0].resolution.fallbackReason!, /claude\.cli skill-file: for claude; this attempt runs pi/);
   assert.match(pi.note(), /no native skill binding is available here/);
+});
+
+test("a negotiated integration that does not discover the staged copy blocks before launch; one that does keeps it (wave 1 merge)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "skills-retarget-"));
+  const store = new ArtifactStore(join(root, "cas"));
+  const skill = (await createPlatform({ dataDir: join(DATA, "retarget"), reconcile: false })).registry.skill(SKILL)!;
+  const wp = { spec: { skillLock: [{ ...lockEntry(skill), bindingPolicy: "brief-fallback-allowed" }] } } as unknown as WorkPackage;
+
+  const codex = SkillAttempt.for(wp, "codex", "codex.exec", store)!;
+  codex.resolve();
+  codex.stage(mkdtempSync(join(root, "ws-")), "native");
+  assert.deepEqual(codex.retarget("codex.app-server"), [], "both Codex integrations discover .agents/skills");
+  assert.equal(codex.integrationId, "codex.app-server");
+  assert.equal(codex.evidence()[0].integrationId, "codex.app-server");
+  assert.equal(codex.evidence()[0].resolution.route, "native");
+
+  const claude = SkillAttempt.for(wp, "claude", "claude.cli", store)!;
+  claude.resolve();
+  claude.stage(mkdtempSync(join(root, "ws-")), "native");
+  const blocked = claude.retarget("claude.acp");
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0], /resolved for claude\.cli, but the runner negotiated claude\.acp/);
+  assert.equal(claude.evidence()[0].resolution.route, "blocked");
 });

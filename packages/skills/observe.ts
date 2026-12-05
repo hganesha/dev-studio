@@ -1,5 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
-import type { AgentEvent } from "../contracts/index.ts";
+import type { AgentEvent, HarnessIntegrationId } from "../contracts/index.ts";
 import { loadObservation } from "./discovery.ts";
 
 /** The file path a normalized tool event names, if any: `{"file_path": …}` as the Claude adapter writes tool input (possibly truncated). */
@@ -18,7 +18,7 @@ export interface LoadObservation { observed: "observed" | "not-observed" | "not-
  */
 export class SkillLoadObserver {
   private seen = new Map<string, { proof?: string; skillTool?: string }>();
-  constructor(private integrationId: string, private roots: string[], private targets: { skillId: string; name: string; rel: string }[]) {
+  constructor(private integrationId: HarnessIntegrationId, private roots: string[], private targets: { skillId: string; name: string; rel: string }[]) {
     for (const t of targets) this.seen.set(t.skillId, {});
   }
 

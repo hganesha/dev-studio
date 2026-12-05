@@ -1,5 +1,5 @@
 import { digestOf } from "../common/canonical.ts";
-import type { HarnessId, WorkPackage, SkillBinding, SkillBindingCandidate, SkillBindingPolicy, SkillBundle, SkillEvidence, SkillLockEntry, SkillSpec } from "../contracts/index.ts";
+import type { HarnessId, WorkPackage, SkillBinding, SkillBindingCandidate, SkillBindingPolicy, SkillBundle, SkillEvidence, SkillLockEntry, SkillSpec, HarnessIntegrationId } from "../contracts/index.ts";
 import { BundleError, loadBundle, snapshotFor, type LoadedBundle, type SnapshotStore } from "./bundles.ts";
 import { discoveryPath } from "./discovery.ts";
 
@@ -35,7 +35,7 @@ export interface ResolveInput {
   bundle?: SkillBundle;
   bundleProblem?: string;
   harness: HarnessId;
-  integrationId: string; // TODO(wave1-merge): HarnessIntegrationId
+  integrationId: HarnessIntegrationId;
   /** known once the attempt is placed; before that the runner check is skipped */
   runner?: { runnerId: string; remote: boolean; runtime: string };
 }
@@ -91,7 +91,7 @@ export function resolveSkill(i: ResolveInput): SkillEvidence["resolution"] {
 }
 
 /** Moves a chosen native route to the task brief after staging failed, or blocks it when the policy requires native. */
-export function downgradeAfterStaging(resolution: SkillEvidence["resolution"], policy: SkillBindingPolicy, skillId: string, harness: HarnessId, integrationId: string, why: string): SkillEvidence["resolution"] {
+export function downgradeAfterStaging(resolution: SkillEvidence["resolution"], policy: SkillBindingPolicy, skillId: string, harness: HarnessId, integrationId: HarnessIntegrationId, why: string): SkillEvidence["resolution"] {
   const candidates = resolution.candidates.map(c => c.outcome === "chosen" ? { ...c, outcome: "downgraded" as const, reason: `staging failed: ${why}` } : c);
   if (policy === "native-required") return { route: "blocked", candidates, blockedReason: `${skillId} requires a native binding, but staging failed: ${why}` };
   return { route: "task-brief", binding: { harness, integrationId, kind: "task-brief", invocation: "brief" }, candidates, fallbackReason: `staging failed: ${why}` };
