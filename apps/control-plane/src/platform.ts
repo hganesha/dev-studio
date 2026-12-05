@@ -13,6 +13,7 @@ import { digestOf, newId, nowIso } from "../../../packages/common/canonical.ts";
 import { OperationalStore } from "../../../packages/persistence/store.ts";
 import { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
 import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
+import { ImageIndex } from "../../../packages/environment-factory/image-materializer.ts";
 import { ComponentRegistry } from "../../../packages/environment-factory/component-registry.ts";
 import { EnvironmentFactory } from "../../../packages/environment-factory/index.ts";
 import { discoverLocalRunner, declaredRunners } from "../../../packages/environment-factory/runner-registry.ts";
@@ -60,7 +61,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const ledger = new EventLedger(dataDir);
   const artifacts = new ArtifactStore(dataDir);
   const rkpCompiler = new RkpCompiler(dataDir, artifacts, opts.rkpEnvironment);
-  const registry = new ComponentRegistry();
+  const registry = new ComponentRegistry(undefined, dataDir);
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
@@ -113,9 +114,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
         reserved: { cpu: mine.reduce((a, b) => a + b.cpu, 0), memoryGB: mine.reduce((a, b) => a + b.memoryGB, 0) } };
     });
   };
-  const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
 
-  const factory = new EnvironmentFactory(registry, policy, runnerInventory);
+  const factory = new EnvironmentFactory(registry, policy, runnerInventory, new ImageIndex(dataDir));
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
@@ -590,7 +590,9 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
+  const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
   return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+    stopHeartbeat: () => clearInterval(hb),
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

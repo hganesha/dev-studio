@@ -90,6 +90,22 @@ const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbea
 
 const readOnlyMethod = (request: FastifyRequest) => request.method === "GET" || request.method === "HEAD";
 
+/** The source-install and desktop loopback modes both accept browser writes only from Studio. */
+export function installLoopbackAccess(app: FastifyInstance) {
+  app.addHook("onRequest", async (req, reply) => {
+    let host: URL;
+    try { host = new URL("http://" + req.headers.host); }
+    catch { return reply.code(403).send({ error: "invalid local Host" }); }
+    if (!isLoopback(host.hostname.replace(/^\[|\]$/g, "")) || host.host !== req.headers.host) {
+      return reply.code(403).send({ error: "expected a loopback Host" });
+    }
+    if (!readOnlyMethod(req) && (req.headers["sec-fetch-site"] === "cross-site" ||
+        req.headers.origin !== undefined && req.headers.origin !== host.origin)) {
+      return reply.code(403).send({ error: "cross-origin mutation denied" });
+    }
+  });
+}
+
 function authorized(request: FastifyRequest, identity: Identity) {
   const path = request.routeOptions.url;
   const body = request.body as { runnerId?: string; approvals?: unknown; network?: string; includeUncommitted?: boolean;

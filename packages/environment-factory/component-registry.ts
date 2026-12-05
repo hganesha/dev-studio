@@ -46,10 +46,13 @@ export class ComponentRegistry {
   private skills = new Map<string, SkillSpec>();
   aliases: Record<string, string> = {};
   revision = "";
-  private overlayPath = resolve(DATA_DIR, "registry-overlay.json");
+  private overlayPath: string;
   audit: { at: string; componentId: string; from: string; to: string; actor: string }[] = [];
 
-  constructor(private dir = resolve(ROOT, "registries")) { this.load(); }
+  constructor(private dir = resolve(ROOT, "registries"), dataDir = DATA_DIR) {
+    this.overlayPath = resolve(dataDir, "registry-overlay.json");
+    this.load();
+  }
 
   load() {
     this.components.clear();

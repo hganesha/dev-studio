@@ -5,6 +5,7 @@
   "description": "SDLC Dev Studio — Multi-Harness Orchestration & Dynamic Agent Execution Environment (Local Developer Edition)",
   "type": "module",
   "scripts": {
+    "desktop": "tsx apps/control-plane/src/desktop.ts",
     "dev": "tsx apps/control-plane/src/server.ts",
     "build:web": "vite build --config apps/studio-web/vite.config.ts",
     "start": "npm run build:web && tsx apps/control-plane/src/server.ts",
@@ -21,6 +22,7 @@
   "dependencies": {
     "@fastify/static": "^8.0.0",
     "fastify": "^5.0.0",
+    "fs-native-extensions": "1.6.0",
     "mustache": "^4.2.0",
     "sanitize-html": "^2.18.2",
     "tsx": "^4.19.0",

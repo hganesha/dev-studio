@@ -28,6 +28,7 @@ const table = (rows: Record<string, unknown>[]) => { if (flags.json) return out(
 const list = (s?: string) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
 
 const commands: Record<string, [string, () => Promise<void>]> = {
+  startup: ["Show controller readiness, instance and backend capabilities", async () => out(await call("GET", "/startup"))],
   overview: ["Platform overview", async () => out(await call("GET", "/overview"))],
   bootstrap: ["Register the sample repositories used for checks", async () => table((await call("POST", "/demo/bootstrap", {})).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind })))],
   repos: ["List repositories", async () => table((await call("GET", "/repositories")).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind, path: r.path })))],

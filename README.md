@@ -203,6 +203,8 @@ Set `services` to capabilities such as `["database.postgresql", "cache.redis"]` 
 
 ## Shared control plane
 
+For the shared macOS and Windows launcher interface, profile selection, readiness, and shutdown, see the [desktop startup contract](docs/desktop-startup.md).
+
 Loopback mode works without credentials. For shared access, terminate TLS at a reverse proxy and set `DEVSTUDIO_PUBLIC_ORIGIN` to the browser-facing HTTPS origin. Set `DEVSTUDIO_AUTH_FILE` to a JSON array of identities. Each entry has `id`, `role`, and a unique random `token` of at least 32 characters. Runner identities also specify `runnerId`. Keep the file outside the workspace. Non-loopback mode requires both settings. Roles apply across the shared workspace.
 
 - `viewer` reads workspace state and evidence.
