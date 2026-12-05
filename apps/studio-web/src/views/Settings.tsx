@@ -4,16 +4,18 @@ import { Repositories } from "./Repositories";
 import { Registry } from "./Registry";
 import { Governance } from "./Governance";
 import { ModelTiers } from "./ModelTiers";
+import { Prompts } from "./Prompts";
 
 const TABS = [
   { id: "repositories", label: "Repositories" },
   { id: "registry", label: "Registry and scanners" },
   { id: "model-tiers", label: "Model tiers" },
+  { id: "prompts", label: "Prompts" },
   { id: "governance", label: "Governance" },
 ];
 
 /**
- * Where the rarely used inspectors live: repositories, the component registry and scanners, model tiers, policy and the event
+ * Where the rarely used inspectors live: repositories, the component registry and scanners, model tiers, prompts, policy and the event
  * ledger. The page heading is "Settings"; each tab shows its description without a second heading.
  */
 export function Settings({ section, q, go }: { section?: string; q: Record<string, string>; go: (to: string) => void }) {
@@ -28,6 +30,7 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
         {tab === "repositories" && <Repositories q={q} go={go} />}
         {tab === "registry" && <Registry q={q} go={go} />}
         {tab === "model-tiers" && <ModelTiers />}
+        {tab === "prompts" && <Prompts q={q} go={go} />}
         {tab === "governance" && <Governance />}
       </EmbeddedPage.Provider></div>
     </div>

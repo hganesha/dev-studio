@@ -14,13 +14,13 @@ function Diff({ text }: { text: string }) {
 }
 
 /** The task brief the agent received, as TASK.md had it, and the prompt revisions that produced it. Loaded when opened. */
-function BriefEvidence({ brief }: { brief: { ref: string; promptRefs: { id: string; revision: number; digest: string }[] } }) {
+function BriefEvidence({ brief }: { brief: { ref: string; promptRefs: { id: string; revision: number; digest: string }[]; variant?: string } }) {
   const [text, setText] = useState<string | null>(null);
   const load = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
     if (e.currentTarget.open && text === null) api<string>(`/artifacts/${hexOf(brief.ref)}`).then(t => setText(typeof t === "string" ? t : JSON.stringify(t, null, 2)), () => setText("(brief unavailable)"));
   };
   const used = brief.promptRefs.find(r => r.id === "dispatch.task-brief");
-  return <details className="disclosure" onToggle={load}><summary>Task brief the agent received{used ? ` (brief ${used.revision ? `revision ${used.revision}` : "default"})` : ""}</summary>
+  return <details className="disclosure" onToggle={load}><summary>Task brief the agent received{used ? ` (brief ${used.revision ? `revision ${used.revision}` : "default"}${brief.variant ? `, variant “${brief.variant}”` : ""})` : ""}</summary>
     <div className="row gap wrap">{brief.promptRefs.map(r => <span key={r.id} className="chip" title={r.digest}>{r.id} · {r.revision ? `revision ${r.revision}` : "default"}</span>)}</div>
     {text === null ? <Empty>Loading the brief…</Empty> : <pre className="code" style={{ maxHeight: 360 }}>{text}</pre>}
   </details>;

@@ -155,8 +155,10 @@ All writes require a human `studioIdentity` (the same gate as the registry route
 | PUT | `/api/prompts/:id/variants/:name` | Name a revision for trials |
 | POST | `/api/prompts/planning.decompose/trial` | Run the planner with a draft or revision against an existing initiative's snapshot. Returns the rendered prompt, raw reply, validation result and layers. **Nothing is persisted as a plan** (§4.3) |
 | GET | `/api/prompts/:id/usage` | Plans and executions that used each revision, for comparison |
+| POST | `/api/prompts/:id/export` | "Export as seed": write a saved revision to `registries/prompts/<id>.md` with its version raised, for a pull request (§7 Q1) |
+| GET | `/api/initiatives/:id/plan-revisions` | Every plan revision of a task with the planning prompt it was made from (§4.5) |
 
-CLI mirrors: `npm run cli -- prompts list|show|render|diff`.
+CLI mirrors: `npm run cli -- prompts list|show|render|diff|trial|export`.
 
 ### 3.6 Validation on save
 
@@ -244,10 +246,23 @@ Overlay persistence, revisions, active pointers, variants, audit, validation (§
 **Phase 4: Settings → Prompts UI.**
 The list, editor, live preview, variables, diff and history from §4.1–4.2.
 *Done when:* a UI-flow test edits the brief, previews it, saves, activates, dispatches the node-service demo with the fixture harness, and finds the new wording in TASK.md and the evidence.
+*Status:* done; `tests/prompt-ui-flow.test.ts` (Playwright; it skips where Playwright or Chromium is missing) covers the check. How it was built:
+- `apps/studio-web/src/views/Prompts.tsx`, the fifth Settings tab. The list shows each prompt under a plain name (Planning prompt, Task brief, …) with where it is used, the revision in use and a *Default*, *Modified* or *Stale* badge.
+- The editor has the wording on the left and Preview, Variables, Changes and History tabs on the right. Locked partials are read-only chips under the wording; each opens to show its text, and a missing required one is flagged before saving. Tunable numbers (the path limits) have their own fields with their bounds.
+- Preview re-renders 350 ms after typing stops (`POST …/render`) and lists the save-time problems as you type. It renders for the named samples in `packages/prompts/samples.ts` (the golden-test cases), "From a real task…" for the planning prompt (`render` takes `initiativeId` and reads the task's repositories at a fresh snapshot, as a plan would) and "From a real step run…" for the brief (a stored context bundle). Variables shows each variable's type, meaning and its value in a chosen sample (`render` returns the view).
+- Save needs a note and never activates. A "Use revision N" button follows the save, and History has *Use this*, *Switch back*, *Name as variant*, *Edit from here* and *Export as default*, plus the plans and runs that used each revision and the audit trail.
+- Export as seed (§7 Q1): `POST /api/prompts/:id/export` writes the revision to `registries/prompts/<id>.md`, keeps the front matter and its comments, sets the params and raises the seed version one minor step. It needs a person with the approver role. `DEVSTUDIO_PROMPT_EXPORT_DIR` writes elsewhere. The golden snapshots then need updating in the same pull request, and once the new seed is merged the revision in use shows as stale.
+- Not built: per-harness brief variants (§7 Q2, not needed in this version).
 
 **Phase 5: trials, comparison and variants.**
 The trial endpoint and panel, side-by-side comparison, variant selectors on plan and dispatch, `live-check --prompt-variant`, and the optional retry note.
 *Done when:* a trial with the fixture proposer shows the validation outcome without creating a plan; one initiative re-planned with two variants shows both plan revisions with their prompt refs.
+*Status:* done; `tests/prompt-trials.test.ts` covers the checks. How it was built:
+- `POST /api/prompts/planning.decompose/trial` takes a task and a draft, a revision or a variant (and optionally the agent). `ModelSupervisor.trial` runs the same proposer, sandbox, timeout and `validateProposal` as a real plan and returns the rendered prompt, the raw reply, the outcome (`ok`, or `failure`: rejected, model or not-split, with the reason) and the packages and layers. No plan is made and the task does not change; a `prompt.trial.ran` event records each trial. A draft must pass the save-time checks first, so a trial never sends a prompt without the output contract. Trials need the operator role, like planning.
+- *Try it* and *Compare* tabs on the planning prompt (`PromptTrial.tsx`). Both warn that a trial uses model tokens and can take up to the planner timeout (from `GET /api/prompts/planning.decompose`). Compare runs A and B one to five times each, one after another, and shows the runs side by side: accepted count, step and layer counts, step titles and paths, whether the step count held steady, and how much of the paths the first accepted plans share.
+- Variants on real work (`PromptVariants.tsx`): a "Planning prompt" choice in the start form's advanced options when "Break into steps" is on, and "Plan again" with a variant under the plan's Technical details, next to a table of every plan revision with its planning prompt, step count and layers. The plan records `promptVariant` with its `promptRefs`. A "Brief wording" choice in Run settings is sent with each dispatch (`briefVariant`), resolved to a revision, recorded in `dispatchOptions` and in the evidence (`brief.variant`); a retry or resume keeps the attempt's revisions. Choices appear only once a variant is named.
+- `npm run live-check -- --harness <h> --prompt-variant <name> [--prompts-from <dataDir>]` copies the Studio's prompt overlay into its throwaway data directory and plans (and with `--run`, dispatches) with that variant, checking that the plan and the run recorded it.
+- The retry note (§4.6) was built in phase 2.
 
 ## 6. Risks and decisions
 
@@ -263,6 +278,6 @@ The trial endpoint and panel, side-by-side comparison, variant selectors on plan
 
 ## 7. Open questions
 
-1. Should prompt edits be per installation only (the overlay in the data directory), or also exportable as a bundle so a tuned set can be shared between machines or promoted back into the git seeds? Suggested answer: add **Export as seed** (it writes `registries/prompts/*.md` for a PR) in phase 4.
-2. Per-harness variants of the brief (for example shorter wording for Pi)? The resolution order in §3.4 can take a `harness` key later. Not needed for the first version.
+1. Should prompt edits be per installation only (the overlay in the data directory), or also exportable as a bundle so a tuned set can be shared between machines or promoted back into the git seeds? Decided: **Export as seed** (it writes `registries/prompts/*.md` for a PR), built in phase 4.
+2. Per-harness variants of the brief (for example shorter wording for Pi)? The resolution order in §3.4 can take a `harness` key later. Decided: not in this version.
 3. Should the complexity/model-tier feature (remediation plan §4) store its planner instructions in `planning.decompose`? Yes. It should land after phase 1, so its new instructions arrive as a template edit rather than more string concatenation.

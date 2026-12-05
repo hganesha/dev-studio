@@ -16,7 +16,7 @@ export const DISPATCH_PROMPTS: PromptId[] = ["dispatch.task-brief", "dispatch.se
  * them every template resolves to its active revision.
  */
 export function renderDispatchBrief(ctx: AgentContextBundle, opts: {
-  harness: HarnessId; prompts?: PromptResolver; pins?: PromptRef[]; bindings?: ResourceBinding[]; retry?: RetryNoteInput | null;
+  harness: HarnessId; prompts?: PromptResolver; pins?: Pick<PromptRef, "id" | "revision">[]; bindings?: ResourceBinding[]; retry?: RetryNoteInput | null;
 }): RenderedBrief {
   const resolver = opts.prompts ?? promptRegistry();
   const partials = resolver.partials();

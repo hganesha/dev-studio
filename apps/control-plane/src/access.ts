@@ -75,12 +75,13 @@ const operatorPosts = new Set([
   "/api/executions/:id/interactions/:requestId/reply",
   "/api/demo/preview",
   "/api/repositories/:id/rkp",
+  "/api/prompts/:id/trial",
 ]);
 const approverPosts = new Set([
   "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
   "/api/integration/enqueue", "/api/delivery/:id/publish",
   "/api/executions/:id/interactions/:requestId/approval",
-  "/api/prompts/:id/revisions", "/api/prompts/:id/activate",
+  "/api/prompts/:id/revisions", "/api/prompts/:id/activate", "/api/prompts/:id/export",
 ]);
 /** PUT routes an approver may call (any other PUT needs an admin). */
 const approverPuts = new Set(["/api/prompts/:id/variants/:name"]);

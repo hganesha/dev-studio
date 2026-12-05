@@ -100,10 +100,20 @@ const commands: Record<string, [string, () => Promise<void>]> = {
     for (const e of r.events) console.log(`${e.sequence} ${e.eventType.padEnd(36)} ${e.workPackageId ?? ""} ${JSON.stringify(e.payload).slice(0, 100)}`);
   }],
   gc: ["Garbage-collect released environments", async () => out(await call("POST", "/gc", {}))],
-  prompts: ["prompts list | show <id> [--revision n] | render <id> [--sample s] [--file draft.md] [--revision n|--variant v] [--execution id] | diff <id> [--from n] [--to m]", async () => {
+  prompts: ["prompts list | show <id> [--revision n] | render <id> [--sample s] [--file draft.md] [--revision n|--variant v] [--execution id] | diff <id> [--from n] [--to m] | trial <taskId> [--file draft.md] [--revision n|--variant v] [--harness h] | export <id> --revision n", async () => {
     const [sub, id] = pos;
     if (sub === "list" || !sub) return table((await call("GET", "/prompts")).map((p: any) => ({ id: p.id, used: p.usedIn, active: p.active,
       revisions: p.revisions, state: p.stale ? "stale" : p.modified ? "modified" : "default", variants: Object.keys(p.variants).join(",") })));
+    if (sub === "trial") {
+      if (!id) throw new Error("prompts trial needs a task id");
+      console.error("Running the planner once: this uses model tokens and can take up to the planner timeout. No plan is made.");
+      const r = await call("POST", "/prompts/planning.decompose/trial", { initiativeId: id, harness: flags.harness, variant: flags.variant,
+        revision: flags.revision !== undefined ? Number(flags.revision) : undefined, ...(flags.file && { body: readFileSync(flags.file, "utf8").replace(/\n$/, "") }) });
+      if (flags.json) return out(r);
+      console.log(r.ok ? `✔ accepted: ${r.packages.length} step(s) in ${r.layers.length} layer(s) via ${r.via} (${Math.round(r.durationMs / 1000)} s)` : `✖ ${r.failure}: ${r.reason}`);
+      r.layers.forEach((layer: string[], i: number) => console.log(`  layer ${i + 1}: ${layer.map(pkg => `${pkg} ${r.packages.find((x: any) => x.metadata.id === pkg)?.spec.title ?? ""}`).join(" | ")}`));
+      return;
+    }
     if (!id) throw new Error(`prompts ${sub} needs a prompt id`);
     const enc = encodeURIComponent(id);
     if (sub === "show") {
@@ -134,6 +144,11 @@ const commands: Record<string, [string, () => Promise<void>]> = {
       if (JSON.stringify(from.params) !== JSON.stringify(to.params)) console.log(`params: ${JSON.stringify(from.params)} → ${JSON.stringify(to.params)}`);
       for (const { op, line } of lineDiff(from.body, to.body)) console.log(op + line);
       return;
+    }
+    if (sub === "export") {
+      if (flags.revision === undefined) throw new Error("prompts export needs --revision n");
+      const r = await call("POST", `/prompts/${enc}/export`, { revision: Number(flags.revision) });
+      return flags.json ? out(r) : console.log(`wrote ${r.file} (version ${r.version}); open a pull request with it`);
     }
     throw new Error(`unknown prompts command ${sub}`);
   }],
