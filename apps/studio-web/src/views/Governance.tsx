@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { useApi, useEventStream } from "../hooks";
-import { Badge, Card, Page, Table, Tabs } from "../ui";
+import { Badge, Card, Table, Tabs } from "../ui";
 import { Timeline } from "./timeline";
 
 export function Governance() {
@@ -13,7 +13,7 @@ export function Governance() {
   const events = [...(hist?.events ?? []), ...liveEvents.filter((e) => (!type || e.eventType === type) && !(hist?.events ?? []).some((h: any) => h.eventId === e.eventId))];
 
   return (
-    <Page title="Governance" subtitle="Policy, what each coding harness supports, and the full event history.">
+    <div className="page-plain">
       <Tabs value={tab} onChange={setTab} tabs={[{ id: "ledger", label: "Event ledger" }, { id: "harness", label: "Harness matrix" }, { id: "policy", label: "Policy" }]} />
       {tab === "ledger" && <Card title={<>Engineering events <span className="dim" style={{ fontWeight: 400 }}>· {events.length} shown</span></>} extra={<div className="row gap"><span className="row gap dim" style={{ fontSize: 12 }}><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "live" : "offline"}</span>
         <select value={type} onChange={(e) => setType(e.target.value)} style={{ width: 280 }}><option value="">All event types</option>{(hist?.catalog ?? []).map((t: string) => <option key={t}>{t}</option>)}</select></div>}>
@@ -30,6 +30,6 @@ export function Governance() {
           { k: "auth", h: "Auth", r: (h) => <span className="dim" style={{ fontSize: 11.5 }}>{h.auth?.ok ? "ok" : h.auth?.detail}</span> }]} />
       </Card>}
       {tab === "policy" && <Card title={`Policy ${policy?.metadata?.id ?? policy?.id ?? ""}`}><pre className="code" style={{ maxHeight: 640 }}>{JSON.stringify(policy, null, 2)}</pre></Card>}
-    </Page>
+    </div>
   );
 }

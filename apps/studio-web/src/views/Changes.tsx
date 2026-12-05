@@ -1,53 +1,63 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
-import { Badge, Card, CheckMark, checkLabel, Empty, KV, Page, short, Table } from "../ui";
+import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, short } from "../ui";
+import type { PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
 
 function Diff({ text }: { text: string }) {
-  return <pre className="code" style={{ maxHeight: 600 }}>{text.split("\n").map((l, i) => {
+  return <pre className="code" style={{ maxHeight: 520 }}>{text.split("\n").map((l, i) => {
     const c = l.startsWith("+++") || l.startsWith("---") ? "diff-meta" : l.startsWith("+") ? "diff-add" : l.startsWith("-") ? "diff-del" : l.startsWith("@@") ? "diff-hunk" : l.startsWith("diff ") ? "diff-file" : undefined;
     return <div key={i} className={c}>{l || " "}</div>;
   })}</pre>;
 }
 
-export function Changes({ q }: { q: Record<string, string> }) {
-  const [execs] = useApi<any[]>("/executions", { poll: 5000 });
-  const withChanges = (execs ?? []).filter((e) => e.changeSetId || e.evidenceRef);
-  const [exId, setExId] = useState<string | null>(q.ex ?? null);
-  useEffect(() => { if (!exId && withChanges.length) setExId(withChanges[0].executionId); }, [withChanges.length, exId]);
-  const [d] = useApi<any>(exId ? `/executions/${exId}` : null);
-  const [diff, setDiff] = useState<string>("");
+/** One step's change: the checks that decide whether it can ship, then the files and diff. */
+function StepChange({ exec, title, startOpen }: { exec: any; title: string; startOpen: boolean }) {
+  const [open, setOpen] = useState(startOpen);
+  const [d] = useApi<any>(open ? `/executions/${exec.executionId}` : null);
+  const [diff, setDiff] = useState("");
   useEffect(() => { setDiff(""); const ref = d?.changeSet?.diffRef; if (ref) api<string>(`/artifacts/${hexOf(ref)}`).then((t) => setDiff(typeof t === "string" ? t : JSON.stringify(t, null, 2))).catch(() => setDiff("(diff unavailable)")); }, [d?.changeSet?.diffRef]);
   const ev = d?.evidence;
+  const checks: any[] = ev ? [...ev.scopeValidation.checks.slice(0, 6), ...ev.acceptanceValidation.checks] : [];
+  const files: string[] = d?.changeSet?.changedFiles ?? [];
+  const failed = checks.filter(c => !c.passed).length;
+  return <details className="card step-change" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>
+      <b>{exec.workPackageId} {title}</b>
+      <span className="dim"> · attempt {exec.attempt}</span>
+      <span className="grow" />
+      {d && <span className="muted">{files.length ? `${files.length} file${files.length > 1 ? "s" : ""} changed` : "No code changes"}</span>}
+      {ev && <Badge tone={failed ? "attention" : "done"}>{failed ? `${failed} check${failed > 1 ? "s" : ""} failed` : "All checks passed"}</Badge>}
+    </summary>
+    {open && (!d ? <Loading /> : <div className="stack" style={{ paddingTop: 12 }}>
+      {checks.length > 0 && <div className="stack" style={{ gap: 6 }}>{checks.map((c: any, i: number) => <div key={i}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b> <span className="dim">{c.detail}</span></div>)}</div>}
+      {d.changeSet ? <>
+        <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
+        {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}
+      </> : <p className="dim">This step produced no accepted change set{d.execution.error ? `: ${d.execution.error}` : ""}.</p>}
+      {ev && <Disclosure summary="Details">
+        <KV items={[["Baseline", <span className="mono">{short(ev.sourceBaseline, 12)}</span>], ["Result commit", <span className="mono">{short(ev.resultCommit, 12)}</span>], ["Environment", <span className="mono">{short(ev.environmentDigest, 16)}</span>], ["Context", <span className="mono">{short(ev.contextDigest, 16)}</span>], ["Agent", ev.harnessVersion], ["Policy", ev.policyDecisionRef], ["Resources", `${ev.resourceUsage.wallSeconds}s wall · ${ev.resourceUsage.cpu} vCPU · ${ev.resourceUsage.memoryGB} GB`]]} />
+        <h4>Evidence bundle (raw)</h4>
+        <pre className="code" style={{ maxHeight: 320 }}>{JSON.stringify(ev, null, 2)}</pre>
+      </Disclosure>}
+    </div>)}
+  </details>;
+}
 
-  return (
-    <Page title="Changes & Evidence" subtitle="What each agent changed, and the independent checks that decide whether it can ship.">
-      <div className="grid g-side-l">
-        <Card title="Change sets" pad={false}>
-          <Table rows={withChanges} empty="No change sets yet." onRow={(e) => setExId(e.executionId)} active={(e) => e.executionId === exId} cols={[
-            { k: "wp", h: "Package", r: (e) => <><b>{e.workPackageId}</b> <span className="dim">#{e.attempt} · {e.harness}</span></> },
-            { k: "state", h: "Outcome", r: (e) => <Badge>{e.state}</Badge> }]} />
-        </Card>
-        {!d ? <Card><Empty>Select a change set.</Empty></Card> : <div className="stack">
-          {ev && <div className="grid g2">
-            <Card title="Verification" extra={<Badge tone={ev.acceptanceValidation.passed ? "ok" : "bad"}>{ev.acceptanceValidation.passed ? "passed" : "failed"}</Badge>}>
-              {[...ev.scopeValidation.checks.slice(0, 6), ...ev.acceptanceValidation.checks].map((c: any, i: number) => <div key={i} style={{ marginBottom: 6 }}><CheckMark check={c} /> <b title={c.name}>{checkLabel(c.name)}</b> <span className="dim">{c.detail}</span></div>)}
-            </Card>
-            <Card title="Provenance">
-              <KV items={[["Baseline", <span className="mono">{short(ev.sourceBaseline, 12)}</span>], ["Result commit", <span className="mono">{short(ev.resultCommit, 12)}</span>], ["Environment", <span className="mono">{short(ev.environmentDigest, 16)}</span>], ["Context", <span className="mono">{short(ev.contextDigest, 16)}</span>], ["Harness", ev.harnessVersion], ["Policy", ev.policyDecisionRef], ["Resources", `${ev.resourceUsage.wallSeconds}s wall · ${ev.resourceUsage.cpu} vCPU · ${ev.resourceUsage.memoryGB} GB`]]} />
-            </Card>
-          </div>}
-          <Card title={<>Diff {d.changeSet && <span className="dim" style={{ fontWeight: 400 }}>— {d.changeSet.changedFiles.length} files vs {short(d.changeSet.baseline, 10)}</span>}</>}>
-            {d.changeSet ? <>
-              <div className="row gap wrap" style={{ marginBottom: 10 }}>{d.changeSet.changedFiles.map((f: string) => <span key={f} className="chip mono">{f}</span>)}</div>
-              {diff ? <Diff text={diff} /> : <Empty>Loading diff…</Empty>}
-            </> : <Empty>This attempt produced no accepted change set{d.execution.error ? ` — ${d.execution.error}` : ""}.</Empty>}
-          </Card>
-          {ev && <Card title="Evidence bundle (raw)"><pre className="code" style={{ maxHeight: 320 }}>{JSON.stringify(ev, null, 2)}</pre></Card>}
-        </div>}
-      </div>
-    </Page>
-  );
+/** The Review tab: what each step changed, and the independent checks behind it. */
+export function Changes({ planId, packages, q }: { planId?: string; packages: PackageSummary[]; q: Record<string, string> }) {
+  const [execs] = useApi<any[]>("/executions", { poll: 5000 });
+  const mine = (execs ?? []).filter(e => e.planId === planId && (e.changeSetId || e.evidenceRef));
+  // one entry per step: its latest accepted attempt, else its latest attempt
+  const latest = packages.flatMap(p => {
+    const tries = mine.filter(e => e.workPackageId === p.id).sort((a, b) => b.attempt - a.attempt);
+    const pick = tries.find(e => e.state === "Succeeded") ?? tries[0];
+    return pick ? [{ exec: pick, title: p.title }] : [];
+  });
+  if (!execs) return <Card><Loading /></Card>;
+  if (!latest.length) return <Card><Empty>Nothing to review yet. Finished steps appear here with their changes and checks.</Empty></Card>;
+  return <div className="stack">{latest.map(({ exec, title }, i) =>
+    <StepChange key={exec.executionId} exec={exec} title={title} startOpen={q.ex ? q.ex === exec.executionId : i === 0} />)}</div>;
 }

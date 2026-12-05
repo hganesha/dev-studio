@@ -138,9 +138,12 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     return out(stage, stage === "deliver" ? "Bringing the changes together." : `${progress.running || 1} step${progress.running > 1 ? "s" : ""} in progress.`, retry, attention);
   }
 
-  if (queued.length && queued.length + count(["Integrated", "Delivered"]) === packages.length - count(["Cancelled"]) && !attention.some((a) => a.kind === "failed" || a.kind === "blocked")) {
+  // Nothing is running or startable and something is waiting for review: deliver it. Steps that depend on
+  // delivered work (condition "integrated") only become startable afterwards, so a partial set is deliverable too.
+  if (queued.length && !ready.length && !attention.some((a) => a.kind === "failed" || a.kind === "blocked")) {
+    const all = queued.length + count(["Integrated", "Delivered", "Cancelled"]) === packages.length;
     attention.push(item("review", `${queued.length} step${queued.length === 1 ? "" : "s"} finished and ready for your review`, "review"));
-    return out("review", "All steps are finished. Review the changes, then deliver them.",
+    return out("review", all ? "All steps are finished. Review the changes, then deliver them." : "Some steps are finished. Review and deliver them so the remaining steps can start.",
       { label: "Deliver changes", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
   }
 

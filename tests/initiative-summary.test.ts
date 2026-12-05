@@ -86,6 +86,13 @@ test("when every step is finished the stage is review and the action delivers", 
   assert.deepEqual(s.attention.map((a) => a.kind), ["review"]);
 });
 
+test("finished steps are offered for delivery when later steps wait on delivered work", () => {
+  const s = make({ states: { "WP-01": "IntegrationQueued" } }).summary();
+  assert.equal(s.stage, "review");
+  assert.equal(s.nextAction?.endpoint, "/api/integration/enqueue");
+  assert.match(s.headline, /remaining steps can start/);
+});
+
 test("a step still failing keeps the task out of review", () => {
   const s = make({ states: { "WP-01": "IntegrationQueued", "WP-02": "Failed" }, executions: [exec("E2", "WP-02", "Failed", { error: "x" })] }).summary();
   assert.equal(s.stage, "run");

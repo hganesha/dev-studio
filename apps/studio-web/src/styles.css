@@ -192,3 +192,60 @@ textarea { resize: vertical; min-height: 80px; }
 .folder-list { display: grid; max-height: 200px; overflow: auto; background: var(--panel2); border-radius: var(--r-sm); padding: 4px; }
 .folder-list button { text-align: left; font: inherit; color: var(--text); background: transparent; border: 0; padding: 7px 8px; cursor: pointer; border-radius: 8px; }
 .folder-list button:hover { background: var(--raise); }
+
+/* ---------- Work: front door, lists, stage stepper ---------- */
+.section-h { font-size: 13px; text-transform: uppercase; letter-spacing: .07em; color: var(--dim); font-weight: 600; margin: 0 0 2px; }
+.calm-row { display: flex; align-items: center; gap: 10px; color: var(--muted); padding: 4px 2px; }
+.dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--tone-attn-bg); }
+.prompt { min-height: 112px; font-size: 16px; line-height: 1.55; }
+.list-rows { background: var(--panel); border-radius: var(--r); overflow: hidden; display: flex; flex-direction: column; }
+.list-rows.flush { background: transparent; border-radius: 0; }
+.list-row { display: flex; align-items: center; gap: 14px; padding: 14px 24px; color: var(--text); text-decoration: none; border-top: 1px solid var(--line); background: none; border-left: 0; border-right: 0; border-bottom: 0; font: inherit; text-align: left; width: 100%; }
+.list-row:first-child { border-top: 0; }
+a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decoration: none; cursor: pointer; }
+.list-row.active { background: var(--accent-soft); }
+.list-row .grow { min-width: 0; overflow-wrap: anywhere; }
+.row-go { color: var(--accent2); font-weight: 550; white-space: nowrap; }
+.pop > summary.ghost { background: transparent; color: var(--muted); }
+.pop-panel.left { right: auto; left: 0; }
+.page-plain { min-width: 0; }
+.plain-list { margin: 10px 0 0; padding-left: 20px; color: var(--muted); }
+
+.stepper { display: flex; align-items: center; gap: 6px; margin: 0 0 22px; flex-wrap: wrap; }
+.step-i { display: inline-flex; align-items: center; gap: 10px; background: none; border: 0; border-radius: var(--r-sm); padding: 6px 12px 6px 6px; font: inherit; font-weight: 550; color: var(--dim); cursor: pointer; }
+.step-i:hover { background: var(--panel2); }
+.step-i.past { color: var(--muted); } .step-i.now { color: var(--text); }
+.step-i.sel { background: var(--panel2); }
+.step-dot { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 13px; background: var(--panel2); color: var(--muted); }
+.step-i.sel .step-dot { background: var(--raise); }
+.step-i.past .step-dot { background: var(--tone-done-bg); color: var(--tone-done-fg); }
+.step-i.now .step-dot { background: var(--accent-strong); color: var(--on-accent); }
+.step-line { width: 28px; height: 2px; background: var(--line2); border-radius: 2px; } .step-line.past { background: var(--accent); }
+.now { display: flex; gap: 24px; align-items: center; justify-content: space-between; flex-wrap: wrap; background: var(--panel); border-radius: var(--r); padding: 22px 24px; margin-bottom: 20px; }
+.now-line { font-size: 18px; font-weight: 600; line-height: 1.4; margin: 0 0 10px; }
+.now-progress { display: flex; align-items: center; gap: 14px; max-width: 460px; } .now-progress .bar { flex: 1; }
+.now-actions { flex: none; }
+.card.pinned { box-shadow: inset 3px 0 0 var(--warn); }
+
+/* ---------- Run tab ---------- */
+.status-line { font-size: 17px; font-weight: 600; margin: 0; }
+.feed { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.feed-row { display: grid; grid-template-columns: 78px 1fr; gap: 10px; padding: 4px 0; overflow-wrap: anywhere; }
+.feed-row.attention { color: var(--tone-attn-fg); } .feed-row.done { color: var(--tone-done-fg); }
+.feed-t { color: var(--dim); font: 12px var(--mono); padding-top: 3px; }
+.step-change { padding: 16px 24px; min-width: 0; }
+.step-change > summary { cursor: pointer; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; list-style-position: inside; }
+
+/* ---------- Drawer ---------- */
+.drawer-wrap { position: fixed; inset: 0; z-index: 40; }
+.drawer-back { position: absolute; inset: 0; background: rgba(0, 0, 0, .35); }
+.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: min(520px, 100%); background: var(--panel); box-shadow: var(--shadow); display: flex; flex-direction: column; }
+.drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 22px 24px 8px; }
+.drawer-head h2 { margin: 0; font-size: 19px; font-weight: 650; line-height: 1.3; }
+.drawer-body { padding: 8px 24px 28px; overflow-y: auto; }
+
+/* ---------- Settings ---------- */
+.settings-head { padding: 32px 40px 0; max-width: 1280px; }
+.settings-head h1 { margin-bottom: 14px; }
+.settings-body .page { padding-top: 8px; }
+@media (max-width: 1100px) { .settings-head { padding: 24px 20px 0; } }

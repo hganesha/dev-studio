@@ -7,7 +7,7 @@ import { API_VERSION, EVENT_CATALOG } from "../../../packages/contracts/index.ts
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
-import { attentionList, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
+import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -106,6 +106,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
   const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
+  app.get("/api/summaries", wrap(async () => summarizeAll(summaryDeps())));
   app.get("/api/attention", wrap(async () => attentionList(summaryDeps())));
   const planView = (id: string) => {
     const plan = S().plans[id]; if (!plan) throw new Error("unknown plan");
@@ -118,7 +119,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {
     const out = [];
-    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { network: req.body?.network, runnerId: req.body?.runnerId }).catch((e) => ({ error: e.message, packageId: r.packageId })));
+    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId }).catch((e) => ({ error: e.message, packageId: r.packageId })));
     return out;
   }));
 

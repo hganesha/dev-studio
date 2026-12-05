@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { toast, useAction, useApi, useEventStream } from "../hooks";
-import { ago, Badge, Btn, Card, CheckMark, checkLabel, Empty, KV, Loading, Page, short, Table, time } from "../ui";
-import { Timeline } from "./timeline";
+import { ago, Badge, Btn, Card, CheckMark, checkLabel, Disclosure, Empty, humanState, KV, Loading, short, time } from "../ui";
+import { ActivityFeed, Timeline } from "./timeline";
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
+import type { AttentionItem, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 const LIVE = ["Requested", "Provisioning", "Hydrating", "Running", "Checkpointing", "Verifying"];
 const INTERACTION_EVENTS = new Set(["agent.user_input.requested", "agent.approval.requested", "agent.interaction.resolved"]);
+const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
 
 function BuildPreview({ executionId, preview }: { executionId: string; preview: NonNullable<ExecutionEvidence["preview"]> }) {
   const [open, setOpen] = useState(false);
@@ -31,11 +33,11 @@ function InteractionCard({ request, executionId, canRespond, reload }: {
     run(label, () => api(`/executions/${executionId}/interactions/${request.id}/${endpoint}`, body), reload);
 
   if (request.kind === "approval") {
-    return <Card title={request.tool === "command" ? "Command approval" : "File change approval"}>
+    return <Card title={request.tool === "command" ? "The agent wants to run a command" : "The agent wants to change files"} className="pinned">
       {request.reason && <p>{request.reason}</p>}
-      {request.command && <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{request.command}</pre>}
+      {request.command && <pre className="code" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{request.command}</pre>}
       {request.paths?.length ? <ul>{request.paths.map(path => <li className="mono" key={path}>{path}</li>)}</ul> : null}
-      {canRespond ? <div className="row gap">
+      {canRespond ? <div className="row gap" style={{ marginTop: 14 }}>
         <Btn kind="primary" disabled={!!busy} busy={busy === "Approve once"}
           onClick={() => submit("approval", { decision: "approve" }, "Approve once")}>Approve once</Btn>
         <Btn kind="danger" disabled={!!busy} busy={busy === "Deny"}
@@ -44,7 +46,7 @@ function InteractionCard({ request, executionId, canRespond, reload }: {
     </Card>;
   }
 
-  return <Card title="Codex needs your input">
+  return <Card title="The agent needs your input" className="pinned">
     <div className="stack">
       {request.questions.map(question => {
         const inputId = `${request.id}-${question.id}`;
@@ -71,86 +73,115 @@ function InteractionCard({ request, executionId, canRespond, reload }: {
   </Card>;
 }
 
-export function Cockpit({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
-  const [execs] = useApi<any[]>("/executions", { poll: 3000 });
-  const [exId, setExId] = useState<string | null>(q.ex ?? null);
-  useEffect(() => { if (!exId && execs?.length) setExId((execs.find((e) => LIVE.includes(e.state)) ?? execs[0]).executionId); }, [execs, exId]);
+const stateWord = (state: string) => LIVE.includes(state) ? "Running" : state === "Succeeded" ? "Finished" : state === "Failed" ? "Failed" : humanState(state);
+
+/** The Run tab: what is happening now, anything that needs you pinned at the top, technical detail on request. */
+export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
+  planId?: string; packages: PackageSummary[]; attention: AttentionItem[]; q: Record<string, string>; go: (to: string) => void; onChanged: () => void;
+}) {
+  const [all] = useApi<any[]>("/executions", { poll: 3000 });
+  const execs = (all ?? []).filter(e => e.planId === planId);
+  const title = (id: string) => packages.find(p => p.id === id)?.title ?? "";
+  const pkgState = (id: string) => packages.find(p => p.id === id)?.state;
+  const [picked, setPicked] = useState<string | null>(q.ex ?? null);
+  useEffect(() => { if (q.ex) setPicked(q.ex); }, [q.ex]);
+  useEffect(() => { if (q.pkg) { const latest = execs.filter(e => e.workPackageId === q.pkg).sort((a, b) => b.attempt - a.attempt)[0]; if (latest) setPicked(latest.executionId); } }, [q.pkg, execs.length]);
+  const waitingOn = attention.find(a => (a.kind === "question" || a.kind === "approval") && a.packageId);
+  const fallback = !picked && execs.length
+    ? (waitingOn && execs.filter(e => e.workPackageId === waitingOn.packageId && LIVE.includes(e.state))[0]) || execs.find(e => LIVE.includes(e.state)) || execs[0]
+    : undefined;
+  const exId = picked ?? fallback?.executionId ?? null;
   const [detail, , reload] = useApi<any>(exId ? `/executions/${exId}` : null, { poll: 3000 });
   const { events, connected } = useEventStream(exId ? `/api/executions/${exId}/events` : null);
   const interactionEvent = events.filter(event => event.executionId === exId && INTERACTION_EVENTS.has(event.eventType)).at(-1)?.eventId;
   useEffect(() => { if (interactionEvent) void reload(); }, [interactionEvent, reload]);
   const [msg, setMsg] = useState("");
   const [harness, setHarness] = useState("");
+  const [raw, setRaw] = useState(false);
   const { busy, run } = useAction();
   const ex = detail?.execution?.executionId === exId ? detail.execution : undefined;
   const live = ex && LIVE.includes(ex.state);
   const canSend = ex && ["Running", "Failed", "Interrupted"].includes(ex.state);
+  const changed = () => { void reload(); onChanged(); };
   const send = () => run("Send instruction", () => api<{ delivery: string }>(`/executions/${ex.executionId}/steer`, { instruction: msg.trim() }),
-    result => { setMsg(""); reload(); toast(result.delivery === "live" ? "Sent to the running harness" : "Queued for the next attempt", "info"); });
+    result => { setMsg(""); changed(); toast(result.delivery === "live" ? "Sent to the running agent" : "Queued for the next attempt", "info"); });
 
+  // a network block anywhere in the plan is pinned, not only on the execution being viewed
+  const latestOf = (pkg: string) => execs.filter(e => e.workPackageId === pkg).sort((a, b) => b.attempt - a.attempt)[0];
+  const blocked = packages.filter(p => ["Blocked", "Failed", "Interrupted", "RepairRequired"].includes(p.state)).map(p => latestOf(p.id)).find(e => e?.blocked?.remedy);
+  const checks: any[] = detail?.evidence?.acceptanceValidation?.checks ?? [];
+  const status = ex ? `${stateWord(ex.state)}${checks.length ? `, ${checks.filter(c => c.passed).length} of ${checks.length} checks passed` : ""}` : "";
+
+  if (!planId || (all && !execs.length && !blocked)) return <Card><Empty>Nothing has run yet. Once work starts, you can follow it here.</Empty></Card>;
   return (
-    <Page title="Agent Cockpit" subtitle="Watch runs, send instructions, and answer questions or approval requests.">
+    <div className="stack">
+      {blocked && <Card title="Needs your OK" className="pinned">
+        <p style={{ marginBottom: 14 }}>{blocked.blocked.remedy.plainText}</p>
+        <Btn busy={busy === "Run on this machine"} onClick={() => run("Run on this machine",
+          () => api<{ executionId: string }>(`/packages/${blocked.workPackageId}/dispatch`, { planId: blocked.planId, network: blocked.blocked.remedy.network, runnerId: blocked.blocked.remedy.runnerId }),
+          next => { setPicked(next.executionId); onChanged(); })}>Run on this machine</Btn>
+      </Card>}
+      {(detail?.interactions as AgentInteraction[] | undefined)?.map(request =>
+        <InteractionCard key={request.id} request={request} executionId={detail.execution.executionId} reload={changed}
+          canRespond={request.kind === "question" ? detail.interactionPermissions?.reply : detail.interactionPermissions?.approve} />)}
+
       <div className="grid g-side-l">
-        <Card title="Executions" pad={false} extra={<span className="dim">{execs?.filter((e) => LIVE.includes(e.state)).length ?? 0} live</span>}>
-          <Table rows={execs ?? []} empty="No executions yet." onRow={(e) => setExId(e.executionId)} active={(e) => e.executionId === exId} cols={[
-            { k: "wp", h: "Package", r: (e) => <><b>{e.workPackageId}</b> <span className="dim">#{e.attempt}</span><div className="dim mono" style={{ fontSize: 11 }}>{e.executionId}</div></> },
-            { k: "state", h: "State", r: (e) => <><Badge>{e.state}</Badge><div className="dim" style={{ fontSize: 11 }}>{e.harness} · {ago(e.startedAt)}</div></> }]} />
+        <Card title="Steps" pad={false} extra={<span className="dim">{execs.filter(e => LIVE.includes(e.state)).length} running</span>}>
+          <div className="list-rows flush">{execs.map(e => (
+            <button key={e.executionId} className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} onClick={() => setPicked(e.executionId)}>
+              <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>
+                <div className="dim">Attempt {e.attempt} · {e.harness} · {ago(e.startedAt)}</div></span>
+              <Badge>{e.state}</Badge>
+            </button>))}
+          </div>
         </Card>
-        {!ex ? <Card><Empty>Select an execution.</Empty></Card> : <div className="stack">
-          <Card title={<>{ex.workPackageId} · attempt {ex.attempt} <span className="dim mono" style={{ fontWeight: 400 }}>{ex.executionId}</span></>}
-            extra={<div className="row gap"><Badge>{ex.state}</Badge><span className="row gap dim" style={{ fontSize: 12 }}><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "streaming" : "offline"}</span></div>}>
-            <div className="grid g2">
-              <KV items={[["Harness", ex.harness], ["Session", <span className="mono">{ex.sessionId ?? "—"}</span>], ["Started", `${time(ex.startedAt)} (${ago(ex.startedAt)})`], ["Finished", ex.endedAt ? time(ex.endedAt) : "—"], ["Plan", <a href={`#/planning?plan=${ex.planId}`}>{ex.planId}</a>]]} />
-              <KV items={[
-                ["Environment", detail.environment ? <>{detail.environment.environmentId} <Badge>{detail.environment.state}</Badge> r{detail.environment.revision}</> : "—"],
-                ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId}` : "—"],
-                ["Lease", detail.lease ? <>{detail.lease.status} · fencing token <b>{detail.lease.fencingToken}</b></> : "—"],
-                ["Checkpoint", detail.checkpoint ? <>{detail.checkpoint.checkpointId ?? ex.checkpointRef} · {detail.checkpoint.completedRequirements?.length ?? 0} completed · {detail.checkpoint.diffBytes} B portable diff</> : "—"],
-                ["Evidence", detail.evidence ? <Badge tone={detail.evidence.acceptanceValidation?.passed ? "ok" : "bad"}>{detail.evidence.acceptanceValidation?.passed ? "verified" : "failed verification"}</Badge> : "—"]]} />
-            </div>
+
+        {!ex ? <Card><Empty>{detail ? "Select a step." : <Loading />}</Empty></Card> : <div className="stack">
+          <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}</>} extra={<span className="row gap dim"><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Offline"}</span>}>
+            <p className="status-line" role="status">{status}</p>
             {ex.error && <div className="errbox" style={{ marginTop: 12, marginBottom: 0 }}>{ex.error}</div>}
-            <div className="row gap" style={{ marginTop: 14 }}>
-              <input aria-label="User instruction" value={msg} onChange={e => setMsg(e.target.value)}
-                placeholder="Instruction for the agent" disabled={!canSend} maxLength={8000}
+            <div className="row gap" style={{ marginTop: 16 }}>
+              <input aria-label="Tell the agent something" value={msg} onChange={e => setMsg(e.target.value)}
+                placeholder="Tell the agent something…" disabled={!canSend} maxLength={8000}
                 onKeyDown={e => { if (e.key === "Enter" && msg.trim() && canSend) void send(); }} />
-              <Btn disabled={!canSend || !msg.trim()} busy={busy === "Send instruction"} onClick={send}>Send instruction</Btn>
-              <Btn kind="danger" disabled={!live} busy={busy === "Cancel"} onClick={() => run("Cancel", () => api(`/executions/${ex.executionId}/cancel`, {}), reload)}>Cancel</Btn>
+              <Btn disabled={!canSend || !msg.trim()} busy={busy === "Send instruction"} onClick={send}>Send</Btn>
+              <Btn kind="danger" disabled={!live} busy={busy === "Cancel"} onClick={() => run("Cancel", () => api(`/executions/${ex.executionId}/cancel`, {}), changed)}>Cancel</Btn>
             </div>
             {ex.queuedSteering?.length ? <div className="dim" role="status" style={{ marginTop: 8 }}>
               {ex.queuedSteering.length} instruction(s) queued for the next attempt.
             </div> : null}
-            {!live && ["Failed", "Interrupted"].includes(ex.state) && <div className="row gap" style={{ marginTop: 10 }}>
-              <span className="dim">Resume from the portable checkpoint on</span>
-              <select value={harness} onChange={(e) => setHarness(e.target.value)} style={{ width: 160 }}><option value="">same/fallback harness</option>{["codex", "claude", "opencode", "pi", "fixture"].map((h) => <option key={h}>{h}</option>)}</select>
-              <Btn kind="primary" busy={busy === "Resume"} onClick={() => run("Resume", () => api(`/executions/${ex.executionId}/resume`, { harness: harness || undefined }), (n: any) => setExId(n.executionId))}>Resume</Btn>
+            {!live && ["Failed", "Interrupted"].includes(ex.state) && <div className="row gap wrap" style={{ marginTop: 12 }}>
+              <span className="dim">Continue from the saved progress with</span>
+              <select aria-label="Agent to continue with" value={harness} onChange={(e) => setHarness(e.target.value)} style={{ width: 170 }}><option value="">the same or a fallback agent</option>{HARNESSES.map((h) => <option key={h}>{h}</option>)}</select>
+              <Btn busy={busy === "Resume"} onClick={() => run("Resume", () => api(`/executions/${ex.executionId}/resume`, { harness: harness || undefined }), (n: any) => { setPicked(n.executionId); onChanged(); })}>Continue</Btn>
             </div>}
           </Card>
-          {ex.blocked?.remedy && <Card title="Needs your OK">
-            <p style={{ marginBottom: 14 }}>{ex.blocked.remedy.plainText}</p>
-            <Btn kind="primary" busy={busy === "Run with trusted local access"} onClick={() => run("Run with trusted local access",
-              () => api<{ executionId: string }>(`/packages/${ex.workPackageId}/dispatch`, { planId: ex.planId, network: ex.blocked.remedy.network, runnerId: ex.blocked.remedy.runnerId }),
-              next => setExId(next.executionId))}>Run on this machine</Btn>
+
+          <Card title="What the agent did" extra={<Btn small kind="ghost" onClick={() => setRaw(!raw)}>{raw ? "Hide raw events" : "Show raw events"}</Btn>}>
+            {raw ? <Timeline events={events} max={460} /> : <ActivityFeed events={events} max={320} />}
+          </Card>
+
+          {checks.length > 0 && <Card title="Independent checks">
+            <div className="stack" style={{ gap: 8 }}>{checks.map((c: any) => <div key={c.name}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b><div className="dim">{c.detail}</div></div>)}</div>
+            <p className="dim" style={{ marginTop: 10 }}>The agent's own claims never decide anything. Only these platform checks do.</p>
           </Card>}
-          {(detail.interactions as AgentInteraction[] | undefined)?.map(request =>
-            <InteractionCard key={request.id} request={request} executionId={ex.executionId} reload={reload}
-              canRespond={request.kind === "question" ? detail.interactionPermissions?.reply : detail.interactionPermissions?.approve} />)}
-          {ex.state === "Succeeded" && detail.evidence?.preview &&
-            <BuildPreview key={ex.executionId} executionId={ex.executionId} preview={detail.evidence.preview} />}
-          <div className="grid g-side">
-            <Card title="Event stream" extra={<span className="dim">{events.length} events</span>}><Timeline events={events} max={560} /></Card>
-            <div className="stack">
-              {detail.evidence && <Card title="Independent verification" extra={<a href={`#/changes?ex=${ex.executionId}`} onClick={() => go(`changes?ex=${ex.executionId}`)}>evidence →</a>}>
-                {detail.evidence.acceptanceValidation.checks.map((c: any) => <div key={c.name} style={{ marginBottom: 6 }}><CheckMark check={c} /> <b title={c.name}>{checkLabel(c.name)}</b><div className="dim" style={{ fontSize: 12 }}>{c.detail}</div></div>)}
-                <p className="dim" style={{ fontSize: 11.5, marginTop: 8 }}>Agent claims never authorise integration — only these platform checks do.</p>
-              </Card>}
-              {detail.environment?.revisions?.length > 0 && <Card title="Environment revisions">
-                {detail.environment.revisions.map((r: any) => <div key={r.revision} style={{ marginBottom: 6 }}><b>r{r.revision}</b> <span className="mono dim">{short(r.digest)}</span><div className="dim" style={{ fontSize: 12 }}>{r.reason}</div></div>)}
-              </Card>}
-              {detail.changeSet && <Card title="Change set"><KV items={[["Commit", <span className="mono">{short(detail.changeSet.commit, 10)}</span>], ["Files", detail.changeSet.changedFiles.join(", ")], ["Baseline", <span className="mono">{short(detail.changeSet.baseline, 10)}</span>]]} /></Card>}
+          {ex.state === "Succeeded" && detail.evidence?.preview && <BuildPreview key={ex.executionId} executionId={ex.executionId} preview={detail.evidence.preview} />}
+
+          <Card><Disclosure summary="Technical details">
+            <div className="grid g2">
+              <KV items={[["Execution", <span className="mono">{ex.executionId}</span>], ["Agent", ex.harness], ["Session", <span className="mono">{ex.sessionId ?? "—"}</span>], ["Started", `${time(ex.startedAt)} (${ago(ex.startedAt)})`], ["Finished", ex.endedAt ? time(ex.endedAt) : "—"], ["Plan", <span className="mono">{ex.planId}</span>]]} />
+              <KV items={[
+                ["Environment", detail.environment ? <>{detail.environment.environmentId} <Badge>{detail.environment.state}</Badge> r{detail.environment.revision}</> : "—"],
+                ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId}` : "—"],
+                ["Lease", detail.lease ? <>{detail.lease.status} · fencing token <b>{detail.lease.fencingToken}</b></> : "—"],
+                ["Checkpoint", detail.checkpoint ? <>{detail.checkpoint.checkpointId ?? ex.checkpointRef} · {detail.checkpoint.completedRequirements?.length ?? 0} completed · {detail.checkpoint.diffBytes} B portable diff</> : "—"]]} />
             </div>
-          </div>
+            {detail.environment?.revisions?.length > 0 && <><h4>Environment revisions</h4>
+              {detail.environment.revisions.map((r: any) => <div key={r.revision} style={{ marginBottom: 6 }}><b>r{r.revision}</b> <span className="mono dim">{short(r.digest)}</span><div className="dim">{r.reason}</div></div>)}</>}
+            {detail.changeSet && <><h4>Change set</h4><KV items={[["Commit", <span className="mono">{short(detail.changeSet.commit, 10)}</span>], ["Files", detail.changeSet.changedFiles.join(", ")], ["Baseline", <span className="mono">{short(detail.changeSet.baseline, 10)}</span>]]} /></>}
+          </Disclosure></Card>
         </div>}
       </div>
-    </Page>
+    </div>
   );
 }

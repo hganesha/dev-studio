@@ -128,13 +128,43 @@ export function Bar({ value, max, tone = "info" }: { value: number; max: number;
 }
 
 /** Secondary controls tucked behind a button; closes on outside click. */
-export function Popover({ label, children }: { label: React.ReactNode; children: React.ReactNode }) {
+export function Popover({ label, children, kind, align = "right" }: { label: React.ReactNode; children: React.ReactNode; kind?: "ghost"; align?: "left" | "right" }) {
   const ref = React.useRef<HTMLDetailsElement>(null);
   React.useEffect(() => {
     const close = (e: MouseEvent) => { if (ref.current?.open && !ref.current.contains(e.target as Node)) ref.current.open = false; };
     document.addEventListener("mousedown", close); return () => document.removeEventListener("mousedown", close);
   }, []);
-  return <details className="pop" ref={ref}><summary className="btn">{label}</summary><div className="pop-panel">{children}</div></details>;
+  return <details className="pop" ref={ref}><summary className={cx("btn", kind)}>{label}</summary><div className={cx("pop-panel", align === "left" && "left")}>{children}</div></details>;
+}
+
+export const STAGES = [{ id: "plan", label: "Plan" }, { id: "run", label: "Run" }, { id: "review", label: "Review" }, { id: "deliver", label: "Deliver" }] as const;
+
+/** Where a task is, in one word, using the server-derived summary. */
+export function StageBadge({ summary: s }: { summary: { stage: string; headline: string; planId?: string; attention: { kind: string }[]; progress: { running: number } } }) {
+  const needsYou = s.attention.length > 0;
+  const [label, tone] =
+    s.stage === "done" ? [/cancelled/i.test(s.headline) ? "Cancelled" : "Delivered", /cancelled/i.test(s.headline) ? "neutral" : "done"]
+    : s.stage === "plan" ? [s.planId ? "Needs your OK" : "Planning", "attention"]
+    : s.stage === "review" ? ["Ready to review", "attention"]
+    : needsYou ? ["Needs attention", "attention"]
+    : s.stage === "deliver" ? ["Delivering", "live"]
+    : s.progress.running > 0 ? ["Working", "live"] : ["Waiting", "neutral"];
+  return <Badge tone={tone}>{label}</Badge>;
+}
+
+/** Side panel for one item's detail; Escape or the backdrop closes it. */
+export function Drawer({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
+  React.useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", key); return () => document.removeEventListener("keydown", key);
+  }, [onClose]);
+  return <div className="drawer-wrap">
+    <div className="drawer-back" onClick={onClose} />
+    <aside className="drawer" role="dialog" aria-label="Step details">
+      <header className="drawer-head"><h2>{title}</h2><button className="btn sm ghost" onClick={onClose} aria-label="Close details">Close</button></header>
+      <div className="drawer-body">{children}</div>
+    </aside>
+  </div>;
 }
 
 /** Advanced options: closed by default. */
