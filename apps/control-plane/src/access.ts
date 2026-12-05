@@ -67,7 +67,7 @@ function authenticate(authorization: string | undefined, credentials: Credential
     (id === undefined || id === credential.identity.id))?.identity;
 }
 
-const readPosts = new Set(["/api/environments/compile", "/api/environments/resolve", "/api/capacity/estimate"]);
+const readPosts = new Set(["/api/environments/compile", "/api/environments/resolve", "/api/capacity/estimate", "/api/prompts/:id/render"]);
 const operatorPosts = new Set([
   "/api/initiatives", "/api/initiatives/:id/plan", "/api/repositories/:id/inspect", "/api/repositories/:id/snapshot",
   "/api/packages/:id/dispatch", "/api/plans/:id/dispatch-ready", "/api/environments/provision",
@@ -80,7 +80,10 @@ const approverPosts = new Set([
   "/api/plans/:id/approve", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
   "/api/integration/enqueue", "/api/delivery/:id/publish",
   "/api/executions/:id/interactions/:requestId/approval",
+  "/api/prompts/:id/revisions", "/api/prompts/:id/activate",
 ]);
+/** PUT routes an approver may call (any other PUT needs an admin). */
+const approverPuts = new Set(["/api/prompts/:id/variants/:name"]);
 const dispatchPaths = new Set(["/api/packages/:id/dispatch", "/api/plans/:id/dispatch-ready", "/api/environments/provision"]);
 const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbeat", "/api/runners/:id/jobs/claim", "/api/runners/:id/jobs/:jobId/complete"]);
 
@@ -97,6 +100,7 @@ function authorized(request: FastifyRequest, identity: Identity) {
     return !!path && runnerPaths.has(path) && (request.params as { id?: string }).id === identity.runnerId;
   }
   if (readOnlyMethod(request)) return true;
+  if (request.method === "PUT" && path && approverPuts.has(path)) return identity.role === "approver";
   if (request.method !== "POST" || !path || runnerPaths.has(path)) return false;
   if (readPosts.has(path)) return true;
   if (identity.role === "approver") return operatorPosts.has(path) || approverPosts.has(path);

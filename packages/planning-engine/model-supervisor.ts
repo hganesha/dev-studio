@@ -1,12 +1,12 @@
-import type { ExecutionPlan, HarnessCapabilities, HarnessId, RepositorySnapshot, Workflow, WorkPackage } from "../contracts/index.ts";
+import type { ExecutionPlan, HarnessCapabilities, HarnessId, PromptRef, RepositorySnapshot, Workflow, WorkPackage } from "../contracts/index.ts";
 import { checkedGit } from "../common/fsutil.ts";
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
 import type { PiSupervisor } from "./supervisor.ts";
 import { MAX_PACKAGES, parseProposalText, validateProposal, type ProposedPackage } from "./plan-validation.ts";
-import { exportNames, planningPrompt, type PlanProposer } from "./plan-proposer.ts";
+import { exportNames, type PlanProposer } from "./plan-proposer.ts";
 import { directoryNames } from "../common/names.ts";
 import { compositeCommand } from "../workspace-manager/composite.ts";
-import { renderPackageObjective } from "../prompts/index.ts";
+import { promptRegistry, refOf, renderPackageObjective, renderPlanningPrompt, type PromptResolver, type ResolvedPrompt } from "../prompts/index.ts";
 
 /** Only workflows that produce changes may be split; review, audit and demo plans are never decomposed. */
 export const DECOMPOSABLE: readonly Workflow[] = ["feature", "fix", "bootstrap", "modernization", "performance", "migration", "conversion"];
@@ -14,6 +14,9 @@ const DEFAULT_TIMEOUT_MS = 300_000;
 
 type PlanInput = Parameters<PiSupervisor["plan"]>[0];
 type PlanOutput = Awaited<ReturnType<PiSupervisor["plan"]>>;
+
+/** What the planner was asked and answered, kept with the plan whether or not the proposal was used. */
+interface PlanningRecord { prompt?: string; reply?: string; promptRefs: PromptRef[] }
 
 const filePaths = async (snapshot: RepositorySnapshot) => (await checkedGit(snapshot.sourcePath!, "ls-tree", "-r", "--name-only", snapshot.commitSha))
   .split("\n").filter(path => path && !path.startsWith(".devstudio/"));
@@ -27,7 +30,11 @@ const filePaths = async (snapshot: RepositorySnapshot) => (await checkedGit(snap
 export class ModelSupervisor implements PiSupervisor {
   readonly name = "model-supervisor";
   constructor(private base: PiSupervisor, private proposer: PlanProposer,
-    private options: { timeoutMs?: number; listPaths?: (snapshot: RepositorySnapshot) => Promise<string[]> } = {}) {}
+    private options: { timeoutMs?: number; listPaths?: (snapshot: RepositorySnapshot) => Promise<string[]>;
+      /** prompt revisions (the Studio overlay); the seeds when absent */
+      prompts?: PromptResolver;
+      /** where the rendered prompt and the raw reply are stored; without it the plan records only the revisions */
+      artifacts?: { put(content: string, mediaType?: string): { uri: string } } } = {}) {}
 
   selectAgent(wp: WorkPackage, availability: Record<HarnessId, HarnessCapabilities>) { return this.base.selectAgent(wp, availability); }
   classifyFailure(failure: Parameters<PiSupervisor["classifyFailure"]>[0]) { return this.base.classifyFailure(failure); }
@@ -35,11 +42,20 @@ export class ModelSupervisor implements PiSupervisor {
   async plan(input: PlanInput): Promise<PlanOutput> {
     const heuristic = await this.base.plan(input); // configuration errors still throw, exactly as without decomposition
     if (!input.initiative.decompose) return heuristic;
+    const record: PlanningRecord = { promptRefs: [] };
     try {
-      return await this.decompose(input, heuristic);
+      return this.provenance(await this.decompose(input, heuristic, record), record);
     } catch (error) {
-      return this.fallback(heuristic, error instanceof Error ? error.message : String(error));
+      return this.provenance(this.fallback(heuristic, error instanceof Error ? error.message : String(error)), record);
     }
+  }
+
+  /** The plan records which prompt revisions it used, and the prompt and reply themselves as artifacts (docs/prompt-plan.md §3.4). */
+  private provenance(plan: PlanOutput, record: PlanningRecord): PlanOutput {
+    if (!record.prompt) return plan;
+    const store = this.options.artifacts;
+    return { ...plan, promptRefs: record.promptRefs,
+      ...(store && { planningArtifacts: { prompt: store.put(record.prompt, "text/markdown").uri, ...(record.reply !== undefined && { reply: store.put(record.reply, "text/plain").uri }) } }) };
   }
 
   private fallback(heuristic: PlanOutput, reason: string): PlanOutput {
@@ -49,7 +65,7 @@ export class ModelSupervisor implements PiSupervisor {
       `Could not break this into steps: ${plain}. ${kept}`] } };
   }
 
-  private async decompose(input: PlanInput, heuristic: PlanOutput): Promise<PlanOutput> {
+  private async decompose(input: PlanInput, heuristic: PlanOutput, record: PlanningRecord): Promise<PlanOutput> {
     const { initiative, repos, availability } = input;
     const templates = heuristic.packages;
     if (templates.length !== repos.length || templates.some((t, i) => t.spec.repositories[0].id !== repos[i].repo.id)) {
@@ -73,19 +89,25 @@ export class ModelSupervisor implements PiSupervisor {
     });
     const timeoutMs = this.options.timeoutMs ?? (Number(process.env.DEVSTUDIO_PLANNER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
     const directories = exportNames(loaded.map(r => r.repository.name));
-    const prompt = planningPrompt({ initiative, paths: loaded[0].paths, workflow, verifyCommand: templates[0].spec.verifyCommand, maxPackages: MAX_PACKAGES,
-      repositories: loaded.map((r, i) => ({ name: r.repository.name, directory: directories[i], paths: r.paths, verifyCommand: templates[i].spec.verifyCommand })) });
+    const prompts = this.options.prompts ?? promptRegistry();
+    const planning = prompts.resolve("planning.decompose"), objective = prompts.resolve("planning.package-objective");
+    const prompt = renderPlanningPrompt({ initiative, paths: loaded[0].paths, workflow, verifyCommand: templates[0].spec.verifyCommand, maxPackages: MAX_PACKAGES,
+      repositories: loaded.map((r, i) => ({ name: r.repository.name, directory: directories[i], paths: r.paths, verifyCommand: templates[i].spec.verifyCommand })) },
+      planning, prompts.partials());
+    record.prompt = prompt;
+    record.promptRefs = [refOf(planning), refOf(objective)];
     let timer: NodeJS.Timeout | undefined;
     const proposal = await Promise.race([
       this.proposer.propose({ initiative, ...loaded[0], repository: loaded[0].repository, repositories: loaded, harnesses, prompt, timeoutMs }),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the model did not answer within ${Math.round(timeoutMs / 1000)} seconds`)), timeoutMs); }),
     ]).finally(() => clearTimeout(timer));
+    record.reply = typeof proposal.raw === "string" ? proposal.raw : JSON.stringify(proposal.raw, null, 2);
     const parsed = typeof proposal.raw === "string" ? parseProposalText(proposal.raw) : proposal.raw;
     const checked = validateProposal(parsed, loaded.length > 1
       ? { repositories: loaded.map(r => ({ id: r.repository.id, name: r.repository.name, paths: r.paths })) } : { paths: loaded[0].paths });
     if (!checked.ok) throw new Error(`the proposed plan was rejected: ${checked.reason}`);
     const names = directoryNames(repos.map(r => r.repo.name));
-    const packages = checked.proposal.packages.map(item => this.build(item, templates, repos.map(r => r.repo.id), names, initiative.objective));
+    const packages = checked.proposal.packages.map(item => this.build(item, templates, repos.map(r => r.repo.id), names, initiative.objective, objective, prompts.partials()));
     const layers = layerPlan(packages); // throws on cycles
     const conflicts = detectScopeConflicts(packages);
     const crossRepo = packages.filter(p => p.spec.dependencies.some(d => { const upstream = packages.find(q => q.metadata.id === d.package); return !!upstream && !upstream.spec.repositories.some(r => r.id === p.spec.repositories[0].id); }));
@@ -101,7 +123,8 @@ export class ModelSupervisor implements PiSupervisor {
   }
 
   /** One proposed package on top of the heuristic package: it keeps the skill lock, checks, harness choice and protected defaults. */
-  private build(item: ProposedPackage, templates: WorkPackage[], repositoryIds: string[], dirs: string[], overall: string): WorkPackage {
+  private build(item: ProposedPackage, templates: WorkPackage[], repositoryIds: string[], dirs: string[], overall: string,
+    objectiveTemplate?: ResolvedPrompt, partials?: Record<string, string>): WorkPackage {
     const indexOf = (id?: string) => Math.max(0, repositoryIds.indexOf(id ?? repositoryIds[0]));
     const template = templates[indexOf(item.repositoryId)];
     const w = structuredClone(template);
@@ -116,7 +139,7 @@ export class ModelSupervisor implements PiSupervisor {
     const verifiable = !!w.spec.verifyCommand;
     w.metadata.id = item.id;
     w.spec.title = item.title;
-    w.spec.objective = renderPackageObjective({ objective: item.objective, request: overall });
+    w.spec.objective = renderPackageObjective({ objective: item.objective, request: overall }, objectiveTemplate, partials);
     const inherited = spans ? item.repositoryIds!.flatMap(id => templates[indexOf(id)].spec.scope.protected.map(glob => `${dirs[indexOf(id)]}/${glob}`)) : template.spec.scope.protected;
     w.spec.scope = { writable: item.writable, protected: [...new Set([...inherited, ...item.protected])] };
     w.spec.dependencies = item.dependsOn.map(dep => ({ package: dep, kind: "artifact" as const, condition: "integrated" }));

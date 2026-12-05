@@ -66,6 +66,9 @@ class CodexCliAdapter extends CliHarnessAdapter {
     }
     if (!interactive) {
       if (mockProviderUrl) throw new Error("Codex mock provider is available for App Server sessions");
+      // The report suffix was resolved on the control plane with the brief; codex exec takes its prompt as the last argument.
+      const reportPrompt = context.renderedBrief?.codexReportPrompt;
+      if (runtime.readOnlySource && reportPrompt) launch.args[launch.args.length - 1] = reportPrompt;
       return launch;
     }
     const commands = approvalCommands ?? (process.env.DEVSTUDIO_CODEX_APPROVAL_COMMANDS ?? "").split(",").map(command => command.trim()).filter(Boolean);

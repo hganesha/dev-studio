@@ -8,6 +8,7 @@ import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, Runtime
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
 import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
+import { registerPromptRoutes } from "./prompt-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -281,4 +282,5 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/policy", async () => p.policy);
   app.get("/api/artifacts/:hex", wrap(async (req, reply) => { const b = /^[a-f0-9]{64}$/.test(req.params.hex) ? p.artifacts.get(req.params.hex) : null; if (!b) return err(reply, "not found", 404); reply.type("text/plain").send(b); }));
   app.post("/api/gc", wrap(async () => ({ removed: await p.gc() })));
+  registerPromptRoutes(app, p);
 }

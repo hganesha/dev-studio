@@ -5,6 +5,7 @@
  *   npm run cli -- <command> [args]     (DEVSTUDIO_API defaults to http://localhost:8080/api)
  */
 import { readFileSync } from "node:fs";
+import { lineDiff } from "../../../packages/prompts/diff.ts";
 
 process.stdout.on("error", (e: any) => { if (e.code === "EPIPE") process.exit(0); throw e; });
 const API = process.env.DEVSTUDIO_API ?? "http://localhost:8080/api";
@@ -99,6 +100,43 @@ const commands: Record<string, [string, () => Promise<void>]> = {
     for (const e of r.events) console.log(`${e.sequence} ${e.eventType.padEnd(36)} ${e.workPackageId ?? ""} ${JSON.stringify(e.payload).slice(0, 100)}`);
   }],
   gc: ["Garbage-collect released environments", async () => out(await call("POST", "/gc", {}))],
+  prompts: ["prompts list | show <id> [--revision n] | render <id> [--sample s] [--file draft.md] [--revision n|--variant v] [--execution id] | diff <id> [--from n] [--to m]", async () => {
+    const [sub, id] = pos;
+    if (sub === "list" || !sub) return table((await call("GET", "/prompts")).map((p: any) => ({ id: p.id, used: p.usedIn, active: p.active,
+      revisions: p.revisions, state: p.stale ? "stale" : p.modified ? "modified" : "default", variants: Object.keys(p.variants).join(",") })));
+    if (!id) throw new Error(`prompts ${sub} needs a prompt id`);
+    const enc = encodeURIComponent(id);
+    if (sub === "show") {
+      const d = await call("GET", `/prompts/${enc}`);
+      if (flags.json && !flags.revision) return out(d);
+      const n = flags.revision !== undefined ? Number(flags.revision) : d.active;
+      const r = d.revisions.find((x: any) => x.revision === n);
+      if (!r) throw new Error(`${id} has no revision ${n}`);
+      if (flags.json) return out(r);
+      console.log(`# ${id} revision ${r.revision}${r.revision === d.active ? " (active)" : ""} — ${r.note}  ${r.digest}`);
+      console.log(`# seed ${d.seed.version}; required partials: ${d.requiredPartials.join(", ") || "none"}; params: ${JSON.stringify(r.params)}`);
+      return console.log(r.body);
+    }
+    if (sub === "render") {
+      const r = await call("POST", `/prompts/${enc}/render`, { sample: flags.sample, executionId: flags.execution, variant: flags.variant,
+        revision: flags.revision !== undefined ? Number(flags.revision) : undefined, ...(flags.file && { body: readFileSync(flags.file, "utf8").replace(/\n$/, "") }) });
+      if (flags.json) return out(r);
+      for (const problem of r.problems ?? []) console.error(`⚠ ${problem}`);
+      if (r.text === null) process.exit(1);
+      process.stdout.write(r.text + "\n");
+      return;
+    }
+    if (sub === "diff") {
+      const d = await call("GET", `/prompts/${enc}`);
+      const pick = (n: number) => { const r = d.revisions.find((x: any) => x.revision === n); if (!r) throw new Error(`${id} has no revision ${n}`); return r; };
+      const from = pick(flags.from !== undefined ? Number(flags.from) : 0), to = pick(flags.to !== undefined ? Number(flags.to) : d.active);
+      console.log(`--- ${id} revision ${from.revision}\n+++ ${id} revision ${to.revision}`);
+      if (JSON.stringify(from.params) !== JSON.stringify(to.params)) console.log(`params: ${JSON.stringify(from.params)} → ${JSON.stringify(to.params)}`);
+      for (const { op, line } of lineDiff(from.body, to.body)) console.log(op + line);
+      return;
+    }
+    throw new Error(`unknown prompts command ${sub}`);
+  }],
 };
 
 if (!cmd || cmd === "help" || !commands[cmd]) {

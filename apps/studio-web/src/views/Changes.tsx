@@ -13,6 +13,19 @@ function Diff({ text }: { text: string }) {
   })}</pre>;
 }
 
+/** The task brief the agent received, as TASK.md had it, and the prompt revisions that produced it. Loaded when opened. */
+function BriefEvidence({ brief }: { brief: { ref: string; promptRefs: { id: string; revision: number; digest: string }[] } }) {
+  const [text, setText] = useState<string | null>(null);
+  const load = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
+    if (e.currentTarget.open && text === null) api<string>(`/artifacts/${hexOf(brief.ref)}`).then(t => setText(typeof t === "string" ? t : JSON.stringify(t, null, 2)), () => setText("(brief unavailable)"));
+  };
+  const used = brief.promptRefs.find(r => r.id === "dispatch.task-brief");
+  return <details className="disclosure" onToggle={load}><summary>Task brief the agent received{used ? ` (brief ${used.revision ? `revision ${used.revision}` : "default"})` : ""}</summary>
+    <div className="row gap wrap">{brief.promptRefs.map(r => <span key={r.id} className="chip" title={r.digest}>{r.id} · {r.revision ? `revision ${r.revision}` : "default"}</span>)}</div>
+    {text === null ? <Empty>Loading the brief…</Empty> : <pre className="code" style={{ maxHeight: 360 }}>{text}</pre>}
+  </details>;
+}
+
 /** One step's change: the checks that decide whether it can ship, then the files and diff. */
 function StepChange({ exec, title, repository, startOpen }: { exec: any; title: string; repository?: string; startOpen: boolean }) {
   const [open, setOpen] = useState(startOpen);
@@ -48,6 +61,7 @@ function StepChange({ exec, title, repository, startOpen }: { exec: any; title: 
       </> : <p className="dim">This step produced no accepted change set{d.execution.error ? `: ${d.execution.error}` : ""}.</p>}
       {ev && <Disclosure summary="Details">
         <KV items={[["Baseline", <span className="mono">{short(ev.sourceBaseline, 12)}</span>], ["Result commit", <span className="mono">{short(ev.resultCommit, 12)}</span>], ["Environment", <span className="mono">{short(ev.environmentDigest, 16)}</span>], ["Context", <span className="mono">{short(ev.contextDigest, 16)}</span>], ["Agent", ev.harnessVersion], ["Policy", ev.policyDecisionRef], ["Resources", `${ev.resourceUsage.wallSeconds}s wall · ${ev.resourceUsage.cpu} vCPU · ${ev.resourceUsage.memoryGB} GB`]]} />
+        {ev.brief && <BriefEvidence brief={ev.brief} />}
         <h4>Evidence bundle (raw)</h4>
         <pre className="code" style={{ maxHeight: 320 }}>{JSON.stringify(ev, null, 2)}</pre>
       </Disclosure>}
