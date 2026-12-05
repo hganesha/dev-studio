@@ -1,11 +1,46 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
-import { homedir, tmpdir, userInfo } from "node:os";
+import os, { homedir, release, tmpdir } from "node:os";
 import type { HarnessId, RuntimeHandle } from "../../packages/contracts/index.ts";
 import { run } from "../../packages/common/fsutil.ts";
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
 import { scrubSecrets } from "../../packages/persistence/secrets.ts";
+
+export const credentialVariables = {
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  claude: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY"],
+  pi: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
+  opencode: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+};
+
+function isDistro(env: NodeJS.ProcessEnv) {
+  return Boolean(env.WSL_DISTRO_NAME) || (process.platform === "linux" && /microsoft/i.test(release()));
+}
+export function runnerCredentialHome(env: NodeJS.ProcessEnv, accountHome = os.userInfo().homedir) {
+  return isDistro(env) ? accountHome : env.HOME ?? homedir();
+}
+const selectionFile = ".config/devstudio/harness-credentials.json";
+function readLocalSelection(home: string, harness: HarnessId) {
+  let fd: number;
+  try { fd = openSync(join(home, selectionFile), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return; throw err; }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 8192) throw Error();
+    const entries: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw Error();
+    for (const [id, value] of Object.entries(entries)) {
+      if (!Object.hasOwn(credentialVariables, id) || typeof value !== "string") throw Error();
+      const variables = credentialVariables[id as keyof typeof credentialVariables];
+      const allowed = value === "login" || (value.startsWith("env:") && variables.includes(value.slice(4))) ||
+        (["pi", "opencode"].includes(id) && /^login:[a-z0-9][a-z0-9-]{0,63}$/.test(value)) ||
+        (id === "claude" && value === "login:keychain");
+      if (!allowed) throw Error();
+    }
+    return (entries as Record<string, string>)[harness];
+  } finally { closeSync(fd); }
+}
 
 interface Sources { id: HarnessId; credentialEnv: string[]; credentialFiles: string[] }
 type Choice = { ok: false; detail: string } | {
@@ -74,11 +109,16 @@ export async function discoverHarnessCommand(command: string, args: string[]) {
 }
 
 /** Read only the selected runner-owned credential. The selection itself can never name a path or command. */
-export function selectCredential(cfg: Sources, runtime?: RuntimeHandle, env = process.env, userHome = process.env.WSL_DISTRO_NAME ? userInfo().homedir : homedir()): Choice {
-  const option = env[`DEVSTUDIO_${cfg.id.toUpperCase()}_CREDENTIAL`];
+export function selectCredential(cfg: Sources, runtime?: RuntimeHandle, env = process.env, userHome = runnerCredentialHome(env)): Choice {
+  let option = env[`DEVSTUDIO_${cfg.id.toUpperCase()}_CREDENTIAL`];
   const kind = runtime?.executionRuntime ?? runtime?.runtime ?? "native";
   const label = `${cfg.id} on ${kind}`;
   if (runtime?.runtime === "remote") return absent(`${label}: query credentials on the executing runner`);
+  if (option === undefined && kind === "native") {
+    try { option = readLocalSelection(userHome, cfg.id); }
+    catch { return absent(`${label}: invalid credential selection file at ~/${selectionFile}`); }
+  }
+  if (option === "") return absent(`${label}: invalid credential selection`);
   const configured = option?.startsWith("env:") ? option.slice(4) : !option ? cfg.credentialEnv.find(n => env[n] && !(cfg.id === "claude" && n === "OPENROUTER_API_KEY")) : undefined;
   if (configured !== undefined) return environmentCredential(cfg, configured, kind, env, label);
   return nativeCredential(cfg, option, kind, userHome, label);
@@ -114,7 +154,7 @@ function nativeCredential(cfg: Sources, option: string | undefined, kind: string
   if (!keychain && (!name || !existsSync(join(userHome, name)))) return absent(`${label}: selected native login is missing`);
   let data: Record<string, any>;
   try {
-    const text = keychain ? execFileSync("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials", "-a", userInfo().username, "-w"],
+    const text = keychain ? execFileSync("/usr/bin/security", ["find-generic-password", "-s", "Claude Code-credentials", "-a", os.userInfo().username, "-w"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }) : readFileSync(join(userHome, name), "utf8");
     data = asObject(JSON.parse(text));
   } catch { return absent(`${label}: native login cannot be read`); }
