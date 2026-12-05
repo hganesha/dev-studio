@@ -1,4 +1,5 @@
 import { createHarnessHome, harnessHome, harnessRedactor, releaseHarnessCredentials } from "../harness-common/credentials.ts";
+import { nativePlatform } from "../../packages/common/platform.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync, mkdirSync } from "node:fs";
@@ -22,9 +23,11 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   constructor(private artifacts: ArtifactStore) {}
 
   async discover(): Promise<RuntimeCapabilities> {
-    return { runtime: "native", available: true, isolation: ["process", "workspace-directory", "constructed-environment"], platform: { os: process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux", architecture: process.arch === "arm64" ? "arm64" : "amd64" } };
+    return { runtime: "native", available: true, isolation: ["process", "workspace-directory", "constructed-environment"], platform: nativePlatform() };
   }
-  async provision(_plan: PhysicalRuntimePlan, workspacePath: string, options?: { readOnlySource?: boolean }): Promise<RuntimeHandle> {
+  async provision(plan: PhysicalRuntimePlan, workspacePath: string, options?: { readOnlySource?: boolean }): Promise<RuntimeHandle> {
+    const platform = nativePlatform();
+    if (plan.platform && (platform.os !== plan.platform.os || platform.architecture !== plan.platform.architecture)) throw new Error("Native worker platform differs from the approved target");
     const home = join(workspacePath, ".devstudio", "home"); mkdirSync(home, { recursive: true });
     const env: Record<string, string> = { HOME: home, DEVSTUDIO_WORKSPACE: workspacePath, TMPDIR: join(workspacePath, ".devstudio", "tmp"), CI: "1", GIT_TERMINAL_PROMPT: "0" };
     mkdirSync(env.TMPDIR, { recursive: true });

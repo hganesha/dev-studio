@@ -367,7 +367,10 @@ export interface RehearsalInventory {
   records: RehearsalInventoryRecord[];
 }
 
+export interface ExecutionTarget { runnerId: string; runtime: RuntimeKind; platform: Platform }
+
 export interface ExecutionPlan {
+  executionTarget?: ExecutionTarget;
   id: string;
   initiativeId: string;
   revision: number;
@@ -598,6 +601,7 @@ export interface RuntimeService extends ServiceRecipe {
 }
 
 export interface PhysicalRuntimePlan {
+  platform?: Platform;
   id: string;
   environmentDigest: string;
   runtime: RuntimeKind;
@@ -958,6 +962,7 @@ export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: num
 
 /** §39 */
 export interface ExecutionEvidence {
+  executionTarget?: ExecutionTarget;
   executionId: string;
   sourceBaseline: string;
   resultCommit?: string;

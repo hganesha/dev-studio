@@ -1,0 +1,9 @@
+# Desktop execution targets
+
+In a desktop initiative’s Run settings, choose a runner before approving. The options show the worker’s OS, architecture and runtime. Automatic desktop approval selects a local target that can run every step with the chosen harness and network policy. The plan digest includes the target, and retries, independent verification and evidence use its runner, platform and runtime. A different target needs a new plan revision. Existing approved plans retain their original scheduling behavior.
+
+From the Studio CLI, use `runners` to list workers and `approve PLAN --runner ID` to select one. Optional `--runtime`, `--harness` and `--network` arguments let approval check the intended execution settings. Pass the harness and network overrides again when dispatching. Use `show PLAN --json` for the approval receipt. Source and shared controllers also support explicit pins and retain automatic scheduling for unpinned plans.
+
+`POST /api/environments/compile` accepts `repositoryId`, `runnerId`, `platform`, `requiredRuntime`, `harness`, `network` and `requireLive`. An incompatible live target returns a blocked result with reasons. Runner inventory and compile requests refresh Docker availability. A Windows desktop running the WSL backend reports the distro’s Linux native worker and, when available, its Linux Docker engine.
+
+Run `DEVSTUDIO_TEST_DOCKER=1 DEVSTUDIO_DOCKER_POSTGRES_IMAGE=postgres:16.6 node --import tsx --test tests/desktop-target.test.ts tests/docker-services.test.ts` inside the backend environment. This checks native and Docker approval, execution, evidence, cancellation, Docker disconnection/reconnection, and fresh PostgreSQL and Redis services during verification. On Windows, run it inside the selected WSL2 distro with Linux Docker integration enabled.

@@ -48,7 +48,7 @@ import { environmentFor } from "../../../packages/environment-factory/run-enviro
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
-export async function createPlatform(opts: { desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
+export async function createPlatform(opts: { desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
@@ -76,18 +76,36 @@ export async function createPlatform(opts: { desktopGitHub?: boolean; dataDir?: 
   const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts,
     // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
     ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
-  if (dockerCaps.available) runtimes.docker = docker;
+  runtimes.docker = docker;
 
   // runner daemon registration (in-process for the local edition) + declared enterprise pools
-  const local = await discoverLocalRunner(registry, { dockerAvailable: false });
-  const dockerInfo = dockerCaps.available ? await run("docker", ["info", "--format", "{{.NCPU}} {{.MemTotal}}"]) : undefined;
-  const [dockerCpu, dockerMemory] = (dockerInfo?.stdout ?? "").trim().split(" ").map(Number);
-  const localDocker: RunnerRegistration | undefined = dockerCaps.available ? {
-    ...local, runnerId: local.runnerId + "-docker", platform: dockerCaps.platform, runtimes: ["docker"], installedComponents: [], integrationProbes: undefined,
-    capacity: { cpu: dockerCpu || local.capacity.cpu, memoryGB: Math.floor(dockerMemory / 1024 ** 3) || local.capacity.memoryGB, diskGB: local.capacity.diskGB },
-    networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"],
-  } : undefined;
-  const localIds = new Set([local.runnerId, localDocker?.runnerId]);
+  const local = await discoverLocalRunner(registry);
+  const dockerId = local.runnerId + "-docker";
+  async function discoverDockerRunner(caps: typeof dockerCaps): Promise<RunnerRegistration | undefined> {
+    if (!caps.available) return;
+    const details = await run("docker", ["info", "--format", "{{.NCPU}} {{.MemTotal}}"], { timeoutMs: 5000 });
+    if (details.code) return;
+    const [cpu, bytes] = details.stdout.trim().split(" ").map(Number);
+    return { ...local, runnerId: dockerId, platform: caps.platform, runtimes: ["docker"], installedComponents: [], integrationProbes: undefined,
+      capacity: { cpu, memoryGB: Math.floor(bytes / 1024 ** 3), diskGB: local.capacity.diskGB },
+      networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"] };
+  }
+  const localDocker = await discoverDockerRunner(dockerCaps);
+  const localIds = new Set([local.runnerId, dockerId]);
+  let refreshing: Promise<void> | undefined;
+  function refreshDocker() {
+    return refreshing ??= (async () => {
+      const caps = await docker.discover();
+      Object.assign(dockerCaps, caps);
+      const previous = store.state.runners[dockerId];
+      if (!caps.available) {
+        if (previous && previous.status !== "offline") store.mutate(() => { previous.status = "offline"; });
+      } else if (!previous || previous.status === "offline" || previous.platform.architecture !== caps.platform.architecture) {
+        const next = await discoverDockerRunner(caps);
+        if (next) store.mutate(s => { s.runners[dockerId] = next; });
+      }
+    })().finally(() => { refreshing = undefined; });
+  }
   store.mutate((s) => {
     for (const id of Object.keys(s.runners)) if (s.runners[id].declaredOnly || s.runners[id].poolId === "local") delete s.runners[id];
     s.runners[local.runnerId] = local;
@@ -410,14 +428,44 @@ export async function createPlatform(opts: { desktopGitHub?: boolean; dataDir?: 
     return publishPlan(ini, { initiativeId, planner: base.planner, packages,
       solutionDesign: { ...base.solutionDesign, summary, scannerEvidence: { knowledge, steps } } }, by);
   }
-  function approvePlan(planId: string, by = "studio-user") {
+  function approvePlan(planId: string, by = "studio-user", requested?: { runnerId?: string; runtime?: RuntimeKind; platform?: RunnerRegistration["platform"]; harness?: HarnessId; network?: string }) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
-    const digest = approvedPlanDigest(plan);
+    let target = plan.executionTarget;
+    if (requested?.runnerId || requested?.runtime || (opts.desktopTargets && !plan.approved)) {
+      const inventory = runnerInventory().filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable);
+      const candidates = inventory.filter(r => requested?.runnerId ? r.runnerId === requested.runnerId : localIds.has(r.runnerId));
+      const reasons = new Set<string>();
+      target = undefined;
+      for (const runner of candidates) {
+        if (requested?.platform && (requested.platform.os !== runner.platform.os || requested.platform.architecture !== runner.platform.architecture)) {
+          throw new Error("Selected worker platform changed before approval");
+        }
+        for (const runtime of runner.runtimes.filter(k => !requested?.runtime || requested.runtime === k)) {
+          if (opts.desktopTargets && !plan.approved) {
+            const compatible = plan.packages.every(workPackage => {
+              const source = workPackage.spec.repositories[0];
+              const harness = requested?.harness ?? workPackage.spec.execution.preferredHarness;
+              const network = requested?.network ?? workPackage.spec.execution.network ?? (harness === "fixture" ? "approved-registry" : undefined);
+              const result = factory.compile({ repositoryId: source.id, commit: source.baseline, profile: store.state.profiles[source.id],
+                workPackage, harness, network, runnerId: runner.runnerId, requiredRuntime: runtime, requireLive: true });
+              for (const reason of result.blockedReasons) reasons.add(reason);
+              return result.status === "compiled";
+            });
+            if (!compatible) continue;
+          }
+          target = { runnerId: runner.runnerId, runtime, platform: { ...runner.platform } };
+          break;
+        }
+        if (target) break;
+      }
+      if (!target) throw new Error(["No eligible execution target", ...reasons].join(". "));
+    }
+    const digest = approvedPlanDigest({ ...plan, executionTarget: target });
     if (plan.approvedDigest === digest && plan.approved) return plan;
     if (plan.approvedDigest && plan.approvedDigest !== digest) throw new Error("plan changed after approval; create a new revision");
-    store.mutate(s => { plan.approved = true; plan.approvedBy = by; plan.approvedDigest = digest;
+    store.mutate(s => { if (target) plan.executionTarget = target; plan.approved = true; plan.approvedBy = by; plan.approvedDigest = digest;
       if (s.initiatives[plan.initiativeId].planId === planId) s.initiatives[plan.initiativeId].status = "approved"; });
-    ledger.emitEvent({ eventType: "plan.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, revision: plan.revision, digest } });
+    ledger.emitEvent({ eventType: "plan.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, revision: plan.revision, digest, ...(target && { executionTarget: target }) } });
     return plan;
   }
 
@@ -607,7 +655,7 @@ export async function createPlatform(opts: { desktopGitHub?: boolean; dataDir?: 
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => clearInterval(hb), githubSettings, selectGitHub,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
