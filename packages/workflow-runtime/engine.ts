@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import type {
   ExecutionAttempt, ExecutionPlan, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
   RuntimeAdapter, CodingHarnessAdapter, EnvironmentLease, PortableCheckpoint, ChangeSet, ExecutionEvidence, ExecutionRequest, RuntimeKind, AgentEvent,
-  AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile, Repository,
+  AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile, Repository, ComplexityLevel,
 } from "../contracts/index.ts";
 import { newId, nowIso, digestOf } from "../common/canonical.ts";
 import type { OperationalStore } from "../persistence/store.ts";
@@ -29,6 +29,7 @@ import type { VerifyTree } from "../verification-engine/runtime.ts";
 import { isContractGate, requiredContracts } from "../dependency-scheduler/contracts.ts";
 import { evaluateReadiness } from "../dependency-scheduler/scheduler.ts";
 import { approvedPlanDigest, type PiSupervisor } from "../planning-engine/supervisor.ts";
+import { effectiveTierTable, isComplexity, resolveTier, retryDecision } from "../planning-engine/model-tiers.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 
 interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
@@ -79,7 +80,9 @@ export class WorkflowEngine {
   }
 
   // ───────── dispatch ─────────
-  async dispatch(planId: string, wpId: string, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string; force?: boolean } = {}): Promise<ExecutionAttempt> {
+  async dispatch(planId: string, wpId: string, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string; force?: boolean;
+    /** model tier for this attempt; defaults to the package's complexity. Set by the engine when it retries one tier up. */
+    tier?: ComplexityLevel; escalated?: boolean } = {}): Promise<ExecutionAttempt> {
     const plan = this.d.store.state.plans[planId];
     if (!plan) throw new Error(`unknown plan ${planId}`);
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
@@ -101,7 +104,8 @@ export class WorkflowEngine {
     if (cur !== "Planned" && !wpTransitionAllowed(cur, "Provisioning")) throw new Error(`cannot dispatch from ${cur}`);
     const executionId = this.d.store.state.idempotency[idem] ?? newId("EXEC");
     const ex: ExecutionAttempt = { executionId, attempt, workPackageId: wpId, planId, initiativeId: plan.initiativeId, harness, state: "Requested", idempotencyKey: idem, startedAt: nowIso(), steering: [], checkpointRef: opts.checkpointId, queuedSteering: prior.at(-1)?.queuedSteering?.slice(),
-      dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network } };
+      dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network, ...(opts.tier && { tier: opts.tier }) } };
+    if (opts.tier && !isComplexity(opts.tier)) throw new Error(`unknown model tier ${opts.tier}`);
     this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
     if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
     this.wpTo(planId, wpId, "Provisioning", `attempt ${attempt} (${harness})`);
@@ -257,13 +261,31 @@ export class WorkflowEngine {
     };
   }
 
-  private async runAttempt(ex: ExecutionAttempt, wp: WorkPackage, plan: ExecutionPlan, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string }) {
+  /**
+   * The model tier this attempt runs on, resolved for its harness from the tier table in Settings. Returns a copy of the
+   * package with `execution.model` / `effort` filled in, which is what the adapter reads; the approved plan is not touched.
+   */
+  private withModelTier(ex: ExecutionAttempt, wp: WorkPackage, opts: { tier?: ComplexityLevel; escalated?: boolean }): WorkPackage {
+    const tier = opts.tier ?? wp.spec.complexity?.level ?? "medium";
+    const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
+    const choice = resolveTier(effectiveTierTable(this.d.store.state.settings?.modelTiers), ex.harness, tier, pinned);
+    this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),
+      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }) }; });
+    const copy = structuredClone(wp);
+    delete copy.spec.execution.model; delete copy.spec.execution.effort;
+    if (choice.model) copy.spec.execution.model = choice.model;
+    if (choice.effort) copy.spec.execution.effort = choice.effort;
+    return copy;
+  }
+
+  private async runAttempt(ex: ExecutionAttempt, wp: WorkPackage, plan: ExecutionPlan, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string; tier?: ComplexityLevel; escalated?: boolean }) {
     const live = this.live.get(ex.executionId)!;
     const s = this.d.store.state;
     let repo = s.repositories[wp.spec.repositories[0].id];
     for (const { digest, ...skill } of wp.spec.skillLock ?? []) {
       if (digestOf(skill) !== digest) throw new Error(`approved skill digest mismatch: ${skill.id}`);
     }
+    wp = this.withModelTier(ex, wp, opts);
     let { snapshot, dependencyInputs, checkpoint, members } = await this.executionSource(wp, plan, opts.checkpointId);
     // several repositories, or upstream code to build against: one shared workspace, treated as a single tree from here on
     const sharedMembers = members;
@@ -423,8 +445,11 @@ export class WorkflowEngine {
     live.session = session;
     if (bundle.steering?.length) this.d.store.mutate(() => { ex.queuedSteering = ex.queuedSteering?.slice(bundle.steering!.length); });
     this.exTo(ex, "Running", { sessionId: session.sessionId, interactive: session.interactive, pid: session.pid });
-    this.wpTo(plan.id, wp.metadata.id, "Running", `${ex.harness} session ${session.sessionId}`);
-    this.emit("agent.execution.started", ex, { harness: ex.harness, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
+    const tierNote = ex.modelTier ? ` · ${ex.modelTier.tier} tier, model ${ex.modelTier.model ?? "default"}${ex.modelTier.effort ? `, effort ${ex.modelTier.effort}` : ""}` : "";
+    this.wpTo(plan.id, wp.metadata.id, "Running", `${ex.harness} session ${session.sessionId}${tierNote}`);
+    this.emit("agent.execution.started", ex, { harness: ex.harness, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt,
+      ...(ex.modelTier && { tier: ex.modelTier.tier, model: ex.modelTier.model ?? null, effort: ex.modelTier.effort ?? null, escalated: !!ex.modelTier.escalated,
+        ...(ex.modelTier.ignored && { tierIgnored: ex.modelTier.ignored }) }) }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
     const agentTimer = setTimeout(() => {
       this.emit("agent.execution.interrupted", ex, { reason: "timeout budget exceeded" });
       live.cancelled = true;
@@ -553,10 +578,14 @@ export class WorkflowEngine {
     this.emit("agent.execution.completed", ex, { outcome: "failed", classification: cls }, { actor: { type: "agent", identity: "pi-supervisor" } });
     this.live.delete(ex.executionId);
     if (cls.retry && ex.attempt < wp.spec.execution.maxAttempts) {
-      const chain = [wp.spec.execution.preferredHarness, ...wp.spec.execution.fallbackHarnesses];
-      const next = cls.switchHarness ? chain[(chain.indexOf(ex.harness) + 1) % chain.length] ?? ex.harness : ex.harness;
-      this.wpForce(plan.id, wp.metadata.id, "RepairRequired", `retrying on ${next} from ${ckpt.checkpointId}`);
-      await this.dispatch(plan.id, wp.metadata.id, { harness: next, checkpointId: ckpt.checkpointId, approvals: opts.approvals, network: opts.network, runnerId: opts.runnerId, force: true });
+      // a failed verification first retries once on this harness one tier up; a harness switch needs fresh network consent
+      const escalatedBefore = Object.values(this.d.store.state.executions).some(e => e.planId === plan.id && e.workPackageId === wp.metadata.id && e.modelTier?.escalated);
+      const next = retryDecision({ harness: ex.harness, chain: [wp.spec.execution.preferredHarness, ...wp.spec.execution.fallbackHarnesses], switchHarness: cls.switchHarness,
+        verificationFailed: cls.kind === "implementation" && !acc.result.passed, tier: ex.modelTier?.tier ?? wp.spec.complexity?.level ?? "medium", escalatedBefore,
+        network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId, approvals: opts.approvals });
+      this.wpForce(plan.id, wp.metadata.id, "RepairRequired", `${next.note} from ${ckpt.checkpointId}`);
+      await this.dispatch(plan.id, wp.metadata.id, { harness: next.harness, checkpointId: ckpt.checkpointId, approvals: next.approvals, network: next.network, runnerId: next.runnerId,
+        tier: next.tier, escalated: next.escalated, force: true });
     } else this.wpForce(plan.id, wp.metadata.id, acc.result.passed ? "Failed" : "RepairRequired", cls.rationale);
   }
 

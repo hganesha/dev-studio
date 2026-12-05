@@ -18,6 +18,10 @@ const checkSteer = () => {
 };
 process.on("SIGTERM", () => { emit({ type: "message", text: "cancellation acknowledged" }); process.exit(143); });
 
+// argv: [node, agent.mjs, <launch prompt>, ...flags]; the model tier flags come after the prompt
+const flag = (name) => { const i = process.argv.indexOf(name, 3); return i > 0 ? process.argv[i + 1] : undefined; };
+const model = flag("--model"), effort = flag("--effort");
+emit({ type: "message", text: `fixture session (model ${model ?? "default"}${effort ? `, effort ${effort}` : ""})` });
 emit({ type: "message", text: `fixture agent starting ${wp.metadata.id}: ${wp.spec.title}` });
 await sleep(delay);
 emit({ type: "tool.started", tool: "read", text: "AGENTS.md / repository layout" });

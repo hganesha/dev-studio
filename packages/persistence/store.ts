@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
 import type {
   Repository, RepositoryProfile, RepositorySnapshot, RepositoryKnowledge, Initiative, ExecutionPlan, ExecutionAttempt, EnvironmentRecord,
-  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint,
+  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint, ModelTierTable,
 } from "../contracts/index.ts";
 
 /**
@@ -30,12 +30,14 @@ export interface OperationalState {
   deliveries: Record<string, DeliveryRecord>;
   deliveryGroups: Record<string, DeliveryGroup>;
   idempotency: Record<string, string>;
+  /** Server-side settings a person changes in Settings. `modelTiers` holds only what differs from the default table. */
+  settings: { modelTiers?: ModelTierTable };
   meta: { createdAt: string; restarts: number; lastStart?: string };
 }
 
 const empty = (): OperationalState => ({
   repositories: {}, profiles: {}, snapshots: {}, repositoryKnowledge: {}, initiatives: {}, plans: {}, packageStates: {}, executions: {}, environments: {},
-  leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, deliveryGroups: {}, idempotency: {},
+  leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, deliveryGroups: {}, idempotency: {}, settings: {},
   meta: { createdAt: new Date().toISOString(), restarts: 0 },
 });
 

@@ -8,6 +8,7 @@ import { ROOT } from "../common/fsutil.ts";
 import type { ComponentRegistry } from "../environment-factory/component-registry.ts";
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
 import { canonicalCriterion } from "../verification-engine/verify.ts";
+import { DEFAULT_COMPLEXITY } from "./model-tiers.ts";
 
 /**
  * Pi supervisory intelligence boundary (§3.1): reasoning, planning and adaptation — never durable state.
@@ -33,6 +34,7 @@ function wp(id: string, initiativeId: string, baseline: string, repoId: string, 
       dependencies: s.dependencies ?? [], scope: s.scope ?? { writable: ["**"], protected: [] },
       skills: s.skills ?? agent.skills, capabilities: s.capabilities ?? agent.capabilities,
       acceptance: s.acceptance ?? ["tests_pass", "no_scope_violations", "no_secrets_added"],
+      complexity: s.complexity ?? { ...DEFAULT_COMPLEXITY },
       execution: { preferredHarness: agent.harness, fallbackHarnesses: [], maxAttempts: 3, timeoutMinutes: 60, ...(s.execution ?? {}) } as WorkPackage["spec"]["execution"],
       delivery: s.delivery ?? { strategy: "integration-queue", approvalRequired: true },
       verifyCommand: s.verifyCommand,

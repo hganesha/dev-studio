@@ -40,7 +40,8 @@ export function plainEvent(e: any): Activity | null {
   const p = e.payload ?? {};
   const row = (text: string, tone?: Activity["tone"]): Activity => ({ id: e.eventId, at: e.timestamp, text, tone });
   switch (e.eventType) {
-    case "agent.execution.started": return row(`Agent started working${p.attempt > 1 ? ` (attempt ${p.attempt})` : ""}`);
+    case "agent.execution.started": return row(`Agent started working${p.attempt > 1 ? ` (attempt ${p.attempt})` : ""}${p.tier
+      ? ` · ${p.escalated ? "one tier up, " : ""}${p.tier} tier, ${p.tierIgnored ? "own default model" : `model ${p.model ?? "default"}${p.effort ? `, effort ${p.effort}` : ""}`}` : ""}`);
     case "environment.provisioned": return row("Prepared a workspace");
     case "environment.revised": return row("Added a tool the agent asked for");
     case "environment.expansion.denied": case "environment.expansion.failed": return row("A requested tool could not be added", "attention");

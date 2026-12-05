@@ -8,6 +8,8 @@ const LABELS: Record<string, string> = {
   "plan.revised": "Plan revised",
   "plan.approved": "Plan approved",
   "plan.package.publishing": "Package publishing set up",
+  "plan.package.complexity": "Step model tier changed",
+  "settings.model_tiers.updated": "Model tiers changed",
   "contract.approved": "Contract approved",
   "environment.requirements.extracted": "Workspace needs worked out",
   "environment.compiled": "Workspace recipe prepared",
