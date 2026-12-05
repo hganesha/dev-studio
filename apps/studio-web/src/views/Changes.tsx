@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
-import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, plural, short, Verdict } from "../ui";
+import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, plural, Verdict } from "../ui";
+import { provenanceRows } from "../provenance";
 import type { PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
+import type { ExecutionAttempt, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
 
@@ -24,6 +26,19 @@ function BriefEvidence({ brief }: { brief: { ref: string; promptRefs: { id: stri
     <div className="row gap wrap">{brief.promptRefs.map(r => <span key={r.id} className="chip" title={r.digest}>{r.id} · {r.revision ? `revision ${r.revision}` : "default"}</span>)}</div>
     {text === null ? <Empty>Loading the brief…</Empty> : <pre className="code" style={{ maxHeight: 360 }}>{text}</pre>}
   </details>;
+}
+
+/** One disclosure for what went into the attempt and where it came from. Gaps say "Not recorded" rather than disappearing. */
+function Provenance({ attempt, environment, ev }: { attempt?: ExecutionAttempt; environment?: any; ev: ExecutionEvidence }) {
+  const rows = provenanceRows(attempt, ev, environment);
+  const gaps = rows.filter(([, value]) => value === undefined).map(([label]) => label);
+  return <Disclosure summary={<>Execution inputs and provenance{gaps.length ? <span className="dim"> · {plural(gaps.length, "gap")}</span> : null}</>}>
+    {gaps.length > 0 && <div className="note" style={{ marginBottom: 10 }}><b>Not recorded for this attempt:</b> {gaps.join(", ")}. Treat these as unknown, not as defaults.</div>}
+    <KV items={rows.map(([label, value]) => [label, value === undefined ? <span className="dim">Not recorded</span> : <span className={/commit|Environment|Image|Context/.test(label) ? "mono" : undefined}>{value}</span>])} />
+    {ev.brief && <BriefEvidence brief={ev.brief} />}
+    <h4>Evidence bundle (raw)</h4>
+    <pre className="code" style={{ maxHeight: 320 }}>{JSON.stringify(ev, null, 2)}</pre>
+  </Disclosure>;
 }
 
 /** One step's change: the checks that decide whether it can ship, then the files and diff. */
@@ -59,12 +74,7 @@ function StepChange({ exec, title, repository, startOpen }: { exec: any; title: 
         <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
         {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}
       </> : <p className="dim">This step produced no accepted change set{d.execution.error ? `: ${d.execution.error}` : ""}.</p>}
-      {ev && <Disclosure summary="Details">
-        <KV items={[["Baseline", <span className="mono">{short(ev.sourceBaseline, 12)}</span>], ["Result commit", <span className="mono">{short(ev.resultCommit, 12)}</span>], ["Environment", <span className="mono">{short(ev.environmentDigest, 16)}</span>], ["Context", <span className="mono">{short(ev.contextDigest, 16)}</span>], ["Agent", ev.harnessVersion], ["Policy", ev.policyDecisionRef], ["Resources", `${ev.resourceUsage.wallSeconds}s wall · ${ev.resourceUsage.cpu} vCPU · ${ev.resourceUsage.memoryGB} GB`]]} />
-        {ev.brief && <BriefEvidence brief={ev.brief} />}
-        <h4>Evidence bundle (raw)</h4>
-        <pre className="code" style={{ maxHeight: 320 }}>{JSON.stringify(ev, null, 2)}</pre>
-      </Disclosure>}
+      {ev && <Provenance attempt={d.execution} environment={d.environment} ev={ev} />}
     </div>)}
   </details>;
 }

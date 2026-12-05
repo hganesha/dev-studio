@@ -117,7 +117,7 @@ test("edit the task brief in Settings → Prompts, use it, and find it in the ne
 
   await t.test("the Review tab shows which brief the agent received, with the wording", async () => {
     await page.goto(`${base}/#/work/${task!.id}/review`);
-    await page.locator(".step-change").first().getByText("Details", { exact: true }).click();
+    await page.locator(".step-change").first().getByText("Execution inputs and provenance").click();
     const brief = page.getByText("Task brief the agent received (brief revision 1)");
     await see(brief);
     await brief.click();

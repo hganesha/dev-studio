@@ -250,7 +250,10 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
         </Disclosure>
 
         <div className="row between wrap" style={{ marginTop: 20 }}>
-          <ReadyLine ov={ov} />
+          {/* with no repository there is nothing to run in: the footer names that next step instead of "Ready to run" */}
+          {repos && !available.length
+            ? <Btn kind="ghost" onClick={() => setFolderPicker("source")}><span className="dot warn" aria-hidden /> Add a repository to run</Btn>
+            : <ReadyLine ov={ov} />}
           <Btn kind="primary" disabled={!canCreate} busy={busy === "Make a plan"} onClick={create}>Make a plan</Btn>
         </div>
       </Card>

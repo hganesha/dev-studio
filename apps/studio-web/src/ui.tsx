@@ -159,16 +159,37 @@ export function StageBadge({ summary: s }: { summary: { stage: string; headline:
   return <Badge tone={tone}>{label}</Badge>;
 }
 
-/** Side panel for one item's detail; Escape or the backdrop closes it. */
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, iframe, [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Side panel for one item's detail: a modal dialog named by its heading. Opening it moves focus into it, Tab stays inside it,
+ * and Escape, the backdrop or Close shut it and return focus to whatever opened it.
+ */
 export function Drawer({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
+  const panel = React.useRef<HTMLElement>(null);
+  const headingId = React.useId();
+  const close = React.useRef(onClose);
+  close.current = onClose;
   React.useEffect(() => {
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    document.addEventListener("keydown", key); return () => document.removeEventListener("keydown", key);
-  }, [onClose]);
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panel.current?.focus();
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); close.current(); return; }
+      if (e.key !== "Tab" || !panel.current) return;
+      const items = [...panel.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(el => el.offsetParent !== null || el === document.activeElement);
+      if (!items.length) { e.preventDefault(); return; }
+      const [first, last] = [items[0], items[items.length - 1]];
+      const at = document.activeElement;
+      if (e.shiftKey && (at === first || at === panel.current)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (at === last || !panel.current.contains(at))) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("keydown", key); if (opener?.isConnected) opener.focus(); };
+  }, []);
   return <div className="drawer-wrap">
     <div className="drawer-back" onClick={onClose} />
-    <aside className="drawer" role="dialog" aria-label="Step details">
-      <header className="drawer-head"><h2>{title}</h2><button className="btn sm ghost" onClick={onClose} aria-label="Close details">Close</button></header>
+    <aside className="drawer" role="dialog" aria-modal="true" aria-labelledby={headingId} tabIndex={-1} ref={panel}>
+      <header className="drawer-head"><h2 id={headingId}>{title}</h2><button className="btn sm ghost" onClick={onClose} aria-label="Close details">Close</button></header>
       <div className="drawer-body">{children}</div>
     </aside>
   </div>;
@@ -180,7 +201,7 @@ export function Disclosure({ summary, children, open }: { summary: React.ReactNo
 }
 
 const CHECK_LABEL: Record<string, string> = {
-  tests_pass: "Tests pass", new_tests_pass: "Tests pass", tests_added: "Tests added", no_secrets_added: "No secrets added", no_new_critical_findings: "No secrets added",
+  tests_pass: "Tests pass", new_tests_pass: "Tests pass", tests_added: "Tests added", no_secrets_added: "No known secret patterns found", no_new_critical_findings: "No known secret patterns found",
   contracts_untouched: "Contracts untouched", api_contract_conformance: "Contracts untouched", no_scope_violations: "Stayed in scope", build_passes: "Build passes", version_raised: "Version raised",
 };
 /** Plain-language name for a verification criterion; unknown names pass through. */
