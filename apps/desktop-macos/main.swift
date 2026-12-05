@@ -169,7 +169,9 @@ final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        window?.makeKeyAndOrderFront(nil); return true
+        window?.makeKeyAndOrderFront(nil)
+        if let origin = localOrigin { checkLocal(origin, reopen: true) }
+        return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let child = localProcess, child.isRunning else { return .terminateNow }
