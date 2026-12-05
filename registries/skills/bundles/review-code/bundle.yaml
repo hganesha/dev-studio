@@ -1,0 +1,17 @@
+# Studio manifest for the review.code pilot bundle (docs/workchunk-b-scope-and-skills.md B4.1). SKILL.md and the files
+# under references are the bundle; this manifest is covered by the bundle digest but is not staged.
+skill: review.code
+origin: studio-authored
+sourceRevision: devstudio/wave1-b4
+license: Apache-2.0
+references: [references/examples.md]
+scripts: []
+bindingPolicy: brief-fallback-allowed
+# Codex App Server review/start (native-workflow) is wave 2: it needs App Server changes in chunk A's files.
+bindings:
+  - { harness: claude, integrationId: claude.cli, kind: skill-file, invocation: discovery, requiredTools: [Read, Grep, Glob] }
+  - { harness: fixture, integrationId: fixture.cli, kind: skill-file, invocation: discovery }
+  - { harness: codex, integrationId: codex.app-server, kind: task-brief }
+  - { harness: codex, integrationId: codex.exec, kind: task-brief }
+  - { harness: opencode, integrationId: opencode.cli, kind: task-brief }
+  - { harness: pi, integrationId: pi.cli, kind: task-brief }
