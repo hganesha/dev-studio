@@ -19,7 +19,7 @@ const NATIVE_EXEMPT = new Set(["os", "service", "security", "external"]);
  */
 export function bindRuntime(a: {
   logicalPlan: EnvironmentPlan; lock: EnvironmentLock; graph: DependencyGraph; policy: Policy; registry: ComponentRegistry;
-  runnerInventory: RunnerRegistration[]; requireLive?: boolean; imageIndex?: ImageIndex; preferRuntime?: RuntimeKind;
+  runnerInventory: RunnerRegistration[]; requireLive?: boolean; imageIndex?: ImageIndex; preferRuntime?: RuntimeKind; requiredRuntime?: RuntimeKind;
 }): PhysicalRuntimePlan {
   const { logicalPlan: plan, lock, graph, registry } = a;
   const { imageKey, dependencyCacheKey } = cacheKeys(lock);
@@ -41,6 +41,7 @@ export function bindRuntime(a: {
   for (const r of a.runnerInventory) {
     for (const runtime of r.runtimes) {
       const rej: string[] = [];
+      if (a.requiredRuntime && runtime !== a.requiredRuntime) rej.push("approved runtime requires " + a.requiredRuntime);
       if (r.platform.os !== plan.platform.os || r.platform.architecture !== plan.platform.architecture) rej.push(`platform ${r.platform.os}-${r.platform.architecture} ≠ ${plan.platform.os}-${plan.platform.architecture}`);
       if (!allowedRuntimes.includes(runtime)) rej.push(`runtime ${runtime} not permitted for isolation profile '${plan.security.profile}'`);
       if (runtime === "native" && r.poolId === "local" && !a.policy.trustedLocalNative) rej.push("native local execution not trusted by policy");
@@ -99,7 +100,7 @@ export function bindRuntime(a: {
   const devcontainer = graph.nodes.some((n) => n.componentId === "environment.devcontainer");
   return {
     id: newId("PRP"),
-    environmentDigest: lock.environmentDigest,
+    environmentDigest: lock.environmentDigest, platform: plan.platform,
     runtime, runnerId: best?.runnerId ?? "unbound", poolId: runner?.poolId ?? "-",
     imageKey, dependencyCacheKey, cacheStatus,
     reuseStrategy: runtime === "native" ? "native-toolchain" : cacheStatus === "hit" ? "exact-image" : devcontainer ? "repository-environment" : "component-composition",

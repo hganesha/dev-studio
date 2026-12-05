@@ -1,5 +1,5 @@
-import { copyFileSync, chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { credentialVariables } from "../harness-common/credentials.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CliHarnessAdapter, tryJson, type CliHarnessConfig } from "../harness-common/base.ts";
 import { CodexAppSession } from "./app-server.ts";
@@ -84,6 +84,8 @@ class CodexCliAdapter extends CliHarnessAdapter {
     return preflight;
   }
 
+  protected get needsCredential() { return !this.options.mockProviderUrl; }
+
   authStatus(runtime?: RuntimeHandle) {
     return this.options.mockProviderUrl ? { ok: true, detail: "disposable loopback mock provider" } : super.authStatus(runtime);
   }
@@ -97,16 +99,9 @@ class CodexCliAdapter extends CliHarnessAdapter {
       ? this.options.integrationId === "codex.app-server"
       : runtime.runtime === "docker" || (await this.discover()).supportsUserReplies;
     const launch = await super.prepare(context, runtime);
-    if (mockProviderUrl) launch.env = {};
     if (runtime.runtime === "native") {
-      const home = join(runtime.env.HOME, ".codex");
+      const home = join(launch.env.HOME ?? runtime.env.HOME, ".codex");
       mkdirSync(home, { recursive: true, mode: 0o700 });
-      const login = join(homedir(), ".codex", "auth.json");
-      if (!mockProviderUrl && !Object.keys(launch.env).length && existsSync(login)) {
-        const copy = join(home, "auth.json");
-        copyFileSync(login, copy);
-        chmodSync(copy, 0o600);
-      }
       launch.env.CODEX_HOME = home;
     }
     if (!interactive) {
@@ -211,7 +206,7 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     modelSelection: "Supported OpenAI models", customTools: "Supported integrations (MCP)",
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: ["OPENAI_API_KEY", "CODEX_API_KEY"], credentialFiles: [".codex/auth.json"],
+  credentialEnv: credentialVariables.codex, credentialFiles: [".codex/auth.json"],
   buildArgs: (prompt, cwd, runtime, context) => {
     const report = runtime?.readOnlySource;
     // Native read-only execution already applies an OS sandbox to the entire CLI process tree.

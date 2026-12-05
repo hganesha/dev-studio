@@ -24,6 +24,7 @@ export interface EnvironmentRequest {
   extra?: Requirement[];
   requireLive?: boolean;
   preferRuntime?: RuntimeKind;
+  requiredRuntime?: RuntimeKind;
   revision?: number;
   environmentId?: string;
 }
@@ -43,7 +44,9 @@ export class EnvironmentFactory {
       skills: req.skills ?? req.workPackage?.spec.skills ?? [], capabilities: req.capabilities ?? [],
       policy: this.policy, isolation, network, approvals: req.approvals, extra: req.extra,
     }, this.registry);
-    const graph = resolveDependencies(requirements, this.registry, { platform: req.platform, approvals: req.approvals });
+    const runners = this.runners().filter(runner => !req.runnerId || runner.runnerId === req.runnerId);
+    const selectedPlatform = req.platform ?? (req.runnerId ? runners[0]?.platform : undefined);
+    const graph = resolveDependencies(requirements, this.registry, { platform: selectedPlatform, approvals: req.approvals });
     const policy = evaluatePolicy(graph, this.policy, this.registry, { approvals: req.approvals });
     const base: CompiledEnvironment = { requirements, graph, policy, status: "blocked", blockedReasons: [], compiledAt: nowIso() };
     if (!policy.allowed) {
@@ -52,7 +55,6 @@ export class EnvironmentFactory {
     }
     const lockfiles = (req.profile?.facts ?? []).filter((f) => f.classification === "observed" && /lock|\.sum$/.test(f.source.path)).map((f) => digestOf({ path: f.source.path, commit: f.source.commitSha }));
     const verificationPlanRef = digestOf(graph.nodes.map((n) => this.registry.get(n.componentId)!.spec.verification));
-    const runners = this.runners().filter(runner => !req.runnerId || runner.runnerId === req.runnerId);
     const id = req.environmentId ?? newId("ENV");
     const pin = (inventory: RunnerRegistration[]) => {
       const lock = this.registry.pin(graph, { applicationLockfileDigests: [...new Set(lockfiles)], verificationPlanRef, policyDecisionRef: policy.id });
@@ -61,7 +63,7 @@ export class EnvironmentFactory {
         repository: req.repositoryId, commit: req.commit, workPackage: req.workPackage, isolation, network,
       });
       const physicalPlan = bindRuntime({ logicalPlan, lock, graph, policy: this.policy, registry: this.registry, runnerInventory: inventory,
-        requireLive: req.requireLive, imageIndex: this.images, preferRuntime: req.preferRuntime });
+        requireLive: req.requireLive, imageIndex: this.images, preferRuntime: req.preferRuntime, requiredRuntime: req.requiredRuntime });
       return { lock, logicalPlan, physicalPlan };
     };
     let { lock, logicalPlan, physicalPlan } = pin(runners);
@@ -78,7 +80,7 @@ export class EnvironmentFactory {
     }
     const unbound = physicalPlan.runnerId === "unbound";
     const remedy = unbound ? this.networkRemedy(physicalPlan.candidates, runners, network) : undefined;
-    return { ...base, lock, logicalPlan, physicalPlan, status: unbound && req.requireLive ? "blocked" : "compiled", blockedReasons: unbound ? ["no eligible runner satisfies the mandatory constraints (see candidate rejections)"] : [], remedy };
+    return { ...base, lock, logicalPlan, physicalPlan, status: unbound && req.requireLive ? "blocked" : "compiled", blockedReasons: unbound ? [...new Set(physicalPlan.candidates.flatMap(c => c.rejections.map(reason => c.runnerId + ": " + reason)))].concat(runners.length ? [] : ["No runner registered for " + (req.runnerId ?? "this target")]) : [], remedy };
   }
 
   /** The profile a person may consent to instead of `wanted`, when `runner` supports it and policy permits it. */

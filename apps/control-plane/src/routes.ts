@@ -46,6 +46,9 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerEnvironmentRoutes(app, p);
 
+  app.get("/api/settings/personal-github", async () => p.githubSettings());
+  app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
+
   // ── overview ──
   app.get("/api/overview", wrap(async () => {
     const s = S();
@@ -125,7 +128,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
       executions: Object.values(S().executions).filter((e) => e.planId === id), modelTiers: p.plannedTiers(id) };
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
-  app.post("/api/plans/:id/approve", wrap(async (req) => { p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by); return planView(req.params.id); }));
+  app.post("/api/plans/:id/approve", wrap(async (req) => { await p.refreshDocker(); p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by, req.body?.executionTarget); return planView(req.params.id); }));
   // publishing a step's repository as a package: chosen before approval, never carries a credential value
   app.get("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.publishing(req.params.id, req.params.pkg)));
   app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
@@ -155,10 +158,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
       spec: { title: "Environment preview", type: b.wpType ?? "implementation", repositories: [{ id: repo.id, baseline: profile?.commitSha ?? "HEAD" }], objective: "preview", dependencies: [], scope: { writable: b.scope ?? ["**"], protected: [] },
         skills: b.skills ?? [], capabilities: b.capabilities ?? ["git.local", "studio.capabilities"], acceptance: [], execution: { preferredHarness: b.harness ?? "codex", fallbackHarnesses: [], maxAttempts: 1, timeoutMinutes: 60 }, delivery: { strategy: "integration-queue", approvalRequired: true } },
     };
-    return { repositoryId: repo.id, profile, commit: profile?.commitSha ?? "HEAD", workPackage: wp, harness: (b.harness ?? wp.spec.execution.preferredHarness) as HarnessId, isolation: b.isolation, network: b.network, approvals: b.approvals, platform: b.platform as Plat | undefined, requireLive: !!b.requireLive, preferRuntime: b.preferRuntime, extra: b.extra };
+    return { repositoryId: repo.id, profile, commit: profile?.commitSha ?? "HEAD", workPackage: wp, harness: (b.harness ?? wp.spec.execution.preferredHarness) as HarnessId, isolation: b.isolation, network: b.network, approvals: b.approvals, runnerId: b.runnerId, requiredRuntime: b.requiredRuntime, platform: b.platform as Plat | undefined, requireLive: !!b.requireLive, preferRuntime: b.preferRuntime, extra: b.extra };
   };
-  app.post("/api/environments/compile", wrap(async (req) => p.factory.compile(compileReq(req.body)))); // compile & inspect without provisioning (§42)
-  app.post("/api/environments/resolve", wrap(async (req) => { const c = p.factory.compile(compileReq(req.body)); return { status: c.status, blockedReasons: c.blockedReasons, physicalPlan: c.physicalPlan }; }));
+  app.post("/api/environments/compile", wrap(async (req) => { await p.refreshDocker(); return p.factory.compile(compileReq(req.body)); })); // compile & inspect without provisioning (§42)
+  app.post("/api/environments/resolve", wrap(async (req) => { await p.refreshDocker(); const c = p.factory.compile(compileReq(req.body)); return { status: c.status, blockedReasons: c.blockedReasons, physicalPlan: c.physicalPlan }; }));
   app.post("/api/environments/provision", wrap(async (req) => p.engine.dispatch(req.body.planId, req.body.workPackageId, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
   app.get("/api/environments", async () => Object.values(S().environments).reverse().map((e) => ({ environmentId: e.environmentId, state: e.state, revision: e.revision, workPackageId: e.workPackageId, executionId: e.executionId, digest: e.compiled?.lock?.environmentDigest, runtime: e.compiled?.physicalPlan?.runtime, runner: e.compiled?.physicalPlan?.runnerId, history: e.history, revisions: e.revisions })));
   app.get("/api/environments/:id", wrap(async (req) => S().environments[req.params.id] ?? Promise.reject(new Error("unknown environment"))));
@@ -251,7 +254,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/deliveries", async () => Object.values(S().deliveries).reverse());
 
   // ── runners, capacity, registry, governance ──
-  app.get("/api/runners", async () => ({ runners: p.runnerInventory(), leases: Object.values(S().leases).reverse().slice(0, 50), profiles: WORKLOAD_PROFILES }));
+  app.get("/api/runners", async () => { await p.refreshDocker(); return { runners: p.runnerInventory(), leases: Object.values(S().leases).reverse().slice(0, 50), profiles: WORKLOAD_PROFILES }; });
   // runner daemon protocol (§19): register → heartbeat → drain → offline
   app.post("/api/runners/register", wrap(async (req) => {
     const r = req.body as RunnerRegistration;

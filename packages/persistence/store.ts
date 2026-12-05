@@ -36,7 +36,7 @@ export interface OperationalState {
    * defaults, kept here because a runner's registration is replaced each time its daemon registers. Secrets are never here:
    * they live encrypted in `secrets.json` (packages/persistence/secrets.ts).
    */
-  settings: { modelTiers?: ModelTierTable; environments?: Record<string, RunEnvironment>; runnerModelTiers?: Record<string, ModelTierTable> };
+  settings: { personalGitHubAccount?: string; modelTiers?: ModelTierTable; environments?: Record<string, RunEnvironment>; runnerModelTiers?: Record<string, ModelTierTable> };
   meta: { createdAt: string; restarts: number; lastStart?: string };
 }
 

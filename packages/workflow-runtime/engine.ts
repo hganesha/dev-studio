@@ -1,3 +1,4 @@
+import { credentialGuard } from "../../adapters/harness-common/credentials.ts";
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
 import { resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
 import { probeHarnessIntegrations } from "../runner-transport/integration-probes.ts";
@@ -94,6 +95,10 @@ export class WorkflowEngine {
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
     if (!wp) throw new Error(`unknown work package ${wpId}`);
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
+    if (plan.executionTarget) {
+      if (opts.runnerId && opts.runnerId !== plan.executionTarget.runnerId) throw new Error("Dispatch runner differs from approved target");
+      opts = { ...opts, runnerId: plan.executionTarget.runnerId };
+    }
     const r = this.readiness(planId).find((x) => x.packageId === wpId)!;
     if (!plan.approved || r.blockedBy.length || !r.ready && !opts.force) throw new Error(`work package not dispatchable: ${r.reasons.join("; ")}`);
     for (const source of wp.spec.repositories) {
@@ -327,7 +332,7 @@ export class WorkflowEngine {
     const profile: RepositoryProfile | undefined = (sharedMembers || snapshot.commitSha !== wp.spec.repositories[0].baseline) && snapshot.sourcePath
       ? await scanRepository(repo.id, snapshot.sourcePath)
       : snapshot.profile ?? s.profiles[repo.id];
-    live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), environmentId, profile };
+    live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), ...(plan.executionTarget && { platform: plan.executionTarget.platform, requiredRuntime: plan.executionTarget.runtime }), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
     // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
     if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
@@ -542,6 +547,8 @@ export class WorkflowEngine {
     if (remote) await remote.sync(runtime, ws.baseline, wp.spec.output === "report" && reportOutput === undefined);
     const commitMessage = wp.spec.output === "report" ? undefined : `${wp.metadata.id}: ${wp.spec.title}\n\nExecution: ${ex.executionId}\nHarness: ${ex.harness}`;
     const changes = await this.d.workspaces.captureChanges(ws, ws.baseline, commitMessage);
+    const checkOutput = credentialGuard(runtime);
+    checkOutput(changes.diff);
     const diffRef = this.d.artifacts.put(changes.diff, "text/x-diff");
     const cs: ChangeSet = { id: newId("CS"), executionId: ex.executionId, workPackageId: wp.metadata.id, baseline: ws.baseline, commit: changes.commit, changedFiles: changes.files, diffRef: diffRef.uri, createdAt: nowIso() };
     const ckpt = this.makeCheckpoint(ex, wp, ws.baseline, changes.diff, compiled.lock!.environmentDigest, lastError);
@@ -562,7 +569,7 @@ export class WorkflowEngine {
     }
     const verifiedEnvironment = env.compiled;
     const verification: VerifyContext = {
-      source: ws.path, baseline: ws.baseline, candidate: changes.commit, artifacts: this.d.artifacts,
+      source: ws.path, baseline: ws.baseline, candidate: changes.commit, artifacts: this.d.artifacts, checkReport: checkOutput,
       run: (commit, command, overlay) => this.d.verifyTree(ws.path, commit, env, command, overlay),
     };
     const acc = await verifyAcceptance(wp, { ...verification, diff: changes.diff, scope, reportOutput });
@@ -571,6 +578,7 @@ export class WorkflowEngine {
     const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
     const version = integration.binaryVersion ?? runnerPreflight?.version;
     const evidence: ExecutionEvidence = {
+      executionTarget: { runnerId: pp.runnerId, runtime: pp.runtime, platform: compiled.graph.platform },
       executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
       contextDigest: descriptor.contextDigest, environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
@@ -670,6 +678,7 @@ export class WorkflowEngine {
     try {
       if (env.state === "Running") this.envTo(env, "Checkpointing", reason);
       const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio")).stdout }; })();
+      if (live.runtime) credentialGuard(live.runtime)(diff);
       const ck = this.makeCheckpoint(ex, wp, ws.baseline, diff, env.compiled.lock?.environmentDigest ?? "", reason);
       this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });
       this.emit("agent.checkpoint.created", ex, { checkpointId: ck.checkpointId, reason });

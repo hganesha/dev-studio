@@ -102,7 +102,7 @@
   versions: ["1.9.8"]
   requires: [{ capability: system.libraries }]
   platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
-  docker: { layer: utility, run: ["curl -fsSL https://releases.hashicorp.com/terraform/{{version}}/terraform_{{version}}_linux_amd64.zip -o /tmp/tf.zip && unzip /tmp/tf.zip -d /usr/local/bin && rm /tmp/tf.zip"] }
+  docker: { layer: utility, run: ["curl -fsSL https://releases.hashicorp.com/terraform/{{version}}/terraform_{{version}}_linux_$(dpkg --print-architecture).zip -o /tmp/tf.zip && unzip /tmp/tf.zip -d /usr/local/bin && rm /tmp/tf.zip"] }
   native: { probe: "terraform version", versionRegex: "v(\\d+\\.\\d+\\.\\d+)" }
   verification: [{ probe: terraform.version, command: "terraform version" }]
 - id: tool.helm
@@ -111,7 +111,7 @@
   versions: ["3.16.3"]
   requires: [{ capability: system.libraries }]
   platforms: [linux-amd64, linux-arm64, darwin-arm64]
-  docker: { layer: utility, run: ["curl -fsSL https://get.helm.sh/helm-v{{version}}-linux-amd64.tar.gz | tar -xz -C /tmp && mv /tmp/linux-amd64/helm /usr/local/bin/"] }
+  docker: { layer: utility, run: ["curl -fsSL https://get.helm.sh/helm-v{{version}}-linux-$(dpkg --print-architecture).tar.gz | tar -xz -C /tmp && mv /tmp/linux-$(dpkg --print-architecture)/helm /usr/local/bin/"] }
   verification: [{ probe: helm.version, command: "helm version" }]
 - id: environment.devcontainer
   category: external
