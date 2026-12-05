@@ -6,6 +6,7 @@ import { Governance } from "./Governance";
 import { ModelTiers } from "./ModelTiers";
 import { Environments } from "./Environments";
 import { Prompts } from "./Prompts";
+import { Connections } from "./Connections";
 
 const TABS = [
   { id: "repositories", label: "Repositories" },
@@ -14,6 +15,7 @@ const TABS = [
   { id: "environments", label: "Environments" },
   { id: "prompts", label: "Prompts" },
   { id: "governance", label: "Governance" },
+  { id: "connections", label: "Connections" }, // wave1-B5; track B2 regroups Settings and keeps a Connections section
 ];
 
 /**
@@ -35,6 +37,7 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
         {tab === "environments" && <Environments />}
         {tab === "prompts" && <Prompts q={q} go={go} />}
         {tab === "governance" && <Governance />}
+        {tab === "connections" && <Connections />}
       </EmbeddedPage.Provider></div>
     </div>
   );
