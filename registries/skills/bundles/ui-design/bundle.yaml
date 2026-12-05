@@ -1,0 +1,16 @@
+# Studio manifest for the ui.design pilot bundle (docs/workchunk-b-scope-and-skills.md B4.2). Written for Studio; it does
+# not copy an upstream skill. SKILL.md is the bundle; this manifest is covered by the bundle digest but is not staged.
+skill: ui.design
+origin: studio-authored
+sourceRevision: devstudio/wave1-b4
+license: Apache-2.0
+references: []
+scripts: []
+bindingPolicy: brief-fallback-allowed
+bindings:
+  - { harness: claude, integrationId: claude.cli, kind: skill-file, invocation: discovery, requiredTools: [Read, Edit, Write, Bash] }
+  - { harness: fixture, integrationId: fixture.cli, kind: skill-file, invocation: discovery }
+  - { harness: codex, integrationId: codex.app-server, kind: task-brief }
+  - { harness: codex, integrationId: codex.exec, kind: task-brief }
+  - { harness: opencode, integrationId: opencode.cli, kind: task-brief }
+  - { harness: pi, integrationId: pi.cli, kind: task-brief }

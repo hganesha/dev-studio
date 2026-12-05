@@ -535,6 +535,11 @@ export interface SkillSpec {
    * `name`. Absent for skills that exist only as brief text, which is every skill a plan locked before bundles existed.
    */
   bundle?: string;
+  /**
+   * For a domain skill: the workflows whose plans lock it after their workflow skill (wave 1 B4, e.g. review.code for
+   * review). The workflow skill's own entry and digest are unchanged; the domain skill is an additional lock entry.
+   */
+  workflows?: Workflow[];
 }
 
 // ───────── Skill bundles, bindings and evidence (wave 1 B3; docs/skill-acp-alignment-plan.md §2) ─────────

@@ -111,3 +111,26 @@
   bundle: fixture-skill-staging
   requires: []
   procedure: [Read the staged skill before changing files., Keep every change inside the approved scope.]
+# Pilot bundles (docs/workchunk-b-scope-and-skills.md B4; catalog §6), Studio-authored. `workflows` lists the workflows
+# whose plans lock a domain skill after their workflow skill; the workflow skill itself, and its digest, are unchanged.
+- id: review.code
+  version: 1.0.0
+  description: Read-only review of approved source or an approved comparison, returning source-cited findings or an explicit empty report.
+  bundle: review-code
+  workflows: [review]
+  requires: []
+  procedure:
+    - Review only the approved scope and leave every source file unchanged.
+    - Cite each finding with its path, one-based line and exact evidence copied from that line.
+    - List every reviewed file and submit an empty findings array when nothing meets the bar.
+  verifier: findings@1
+# Not linked to a workflow: no wave-1 workflow is UI-only, and feature or bootstrap plans would otherwise all require screenshot capture.
+- id: ui.design
+  version: 1.0.0
+  description: Design a user interface flow and its requested states with the project's tokens and components, evidenced by screenshots.
+  bundle: ui-design
+  requires: [{ capability: screenshot.capture }]
+  procedure:
+    - Frame the primary task and list the requested states.
+    - Build the primary flow and every requested state for mobile and desktop with existing tokens and components.
+    - Capture screenshots of each flow step and state from the built UI, and fill the UI preview when the brief sets one.

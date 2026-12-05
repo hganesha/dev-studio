@@ -65,7 +65,7 @@ export class ComponentRegistry {
     this.audit = overlay.audit;
     raws.push(JSON.stringify(overlay));
     const skillsText = readFileSync(resolve(this.dir, "skills/skills.yaml"), "utf8"); raws.push(skillsText);
-    for (const s of YAML.parse(skillsText) ?? []) this.skills.set(s.id, { id: s.id, version: s.version, description: s.description, procedure: s.procedure ?? [s.description], verifier: s.verifier, workflow: s.workflow, inputs: s.inputs, output: s.output, bundle: s.bundle, requires: (s.requires ?? []).map((r: any) => ({ capability: r.capability, versionConstraint: r.version })) });
+    for (const s of YAML.parse(skillsText) ?? []) this.skills.set(s.id, { id: s.id, version: s.version, description: s.description, procedure: s.procedure ?? [s.description], verifier: s.verifier, workflow: s.workflow, inputs: s.inputs, output: s.output, bundle: s.bundle, workflows: s.workflows, requires: (s.requires ?? []).map((r: any) => ({ capability: r.capability, versionConstraint: r.version })) });
     this.aliases = YAML.parse(readFileSync(resolve(this.dir, "capabilities/aliases.yaml"), "utf8")) ?? {};
     this.revision = `reg-${sha256(raws.join("\n")).slice(0, 16)}`;
   }
