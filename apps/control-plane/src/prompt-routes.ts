@@ -1,8 +1,10 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { Platform } from "./platform.ts";
 import type { AgentContextBundle, ExecutionPlan } from "../../../packages/contracts/index.ts";
+import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
+import { plannerTimeoutMs } from "../../../packages/planning-engine/model-supervisor.ts";
 import {
-  assertPromptId, PROMPT_VIEWS, PromptPermissionError, PromptValidationError, refOf, renderTemplate, samplesFor, taskBriefView,
+  assertPromptId, planningView, PROMPT_VIEWS, PromptPermissionError, PromptValidationError, refOf, renderTemplate, samplesFor, taskBriefView,
   templateProblems, validateTemplate, type PromptActor,
 } from "../../../packages/prompts/index.ts";
 
@@ -34,7 +36,11 @@ export function registerPromptRoutes(app: FastifyInstance, p: Platform) {
   const optionalRevision = (value: unknown) => value === undefined || value === null || value === "" ? undefined : Number(value);
 
   app.get("/api/prompts", wrap(async () => p.prompts.list()));
-  app.get("/api/prompts/:id", wrap(async (req) => p.prompts.detail(id(req))));
+  app.get("/api/prompts/:id", wrap(async (req) => {
+    const promptId = id(req);
+    // the planning prompt can be tried on a task; the Studio warns how long a trial may take
+    return { ...p.prompts.detail(promptId), ...(promptId === "planning.decompose" && { trial: { timeoutMs: plannerTimeoutMs() } }) };
+  }));
 
   /**
    * Renders a template against a sample context or a stored execution, without saving anything and without a model call.
@@ -53,7 +59,11 @@ export function registerPromptRoutes(app: FastifyInstance, p: Platform) {
     const parseProblems = templateProblems(body, PROMPT_VIEWS[promptId], partials);
     if (parseProblems.some(problem => problem.startsWith("does not parse"))) return { text: null, problems: parseProblems };
     let view: object, context: string;
-    if (b.executionId !== undefined) {
+    if (b.initiativeId !== undefined) {
+      if (promptId !== "planning.decompose") throw new Error("only the planning prompt renders against a task; use a sample for this prompt");
+      view = planningView(await p.planningInputFor(String(b.initiativeId)), params);
+      context = `task ${b.initiativeId}`;
+    } else if (b.executionId !== undefined) {
       if (promptId !== "dispatch.task-brief") throw new Error("only the task brief renders against an execution; use a sample for this prompt");
       const bundle = storedContext(p, String(b.executionId));
       view = taskBriefView(bundle, { reportDelivery: "file" });
@@ -66,7 +76,7 @@ export function registerPromptRoutes(app: FastifyInstance, p: Platform) {
       context = `sample ${sample.name}`;
     }
     const text = renderTemplate(body, view, partials);
-    return { text, bytes: Buffer.byteLength(text), context, ...(picked && { promptRef: refOf(picked) }), problems };
+    return { text, bytes: Buffer.byteLength(text), context, view, ...(picked && { promptRef: refOf(picked) }), problems };
   }));
 
   app.post("/api/prompts/:id/revisions", wrap(async (req, reply) => {
@@ -92,6 +102,50 @@ export function registerPromptRoutes(app: FastifyInstance, p: Platform) {
     const variants = p.prompts.setVariant(promptId, req.params.name, req.body?.revision ?? null, by);
     record("prompt.variant.named", by, { promptId, variant: req.params.name, revision: variants[req.params.name] ?? null });
     return { variants };
+  }));
+
+  /**
+   * A planning trial (docs/prompt-plan.md §4.3): runs the planner once on a task with a draft ({ body, params }), a saved
+   * revision ({ revision }) or a variant ({ variant }), the active revision by default. It returns the rendered prompt, the
+   * raw reply, the validation result and the packages and layers; it makes no plan. It uses model tokens and can take up to
+   * the planner timeout, so the Studio asks before it runs.
+   */
+  app.post("/api/prompts/:id/trial", wrap(async (req) => {
+    const promptId = id(req);
+    if (promptId !== "planning.decompose") throw new Error("only the planning prompt can be tried on a task");
+    const b = req.body ?? {};
+    if (typeof b.initiativeId !== "string" || !p.store.state.initiatives[b.initiativeId]) throw new Error("choose a task to try the prompt on");
+    const prompt = typeof b.body === "string" ? p.prompts.draft(promptId, b.body, b.params)
+      : p.prompts.pick(promptId, typeof b.variant === "string" && b.variant ? b.variant : optionalRevision(b.revision));
+    const harness = typeof b.harness === "string" && b.harness ? b.harness : undefined;
+    const trial = await p.trialPlanning(b.initiativeId, prompt, harness);
+    p.ledger.emitEvent({ eventType: "prompt.trial.ran", initiativeId: b.initiativeId, actor: { type: "human", identity: req.studioIdentity?.id ?? "studio-user" },
+      payload: { promptId, revision: prompt.revision, digest: prompt.digest, ...(typeof b.variant === "string" && b.variant && { variant: b.variant }),
+        ok: trial.ok, failure: trial.failure, via: trial.via, packages: trial.packages.length, durationMs: trial.durationMs } });
+    return { ...trial, revision: prompt.revision };
+  }));
+
+  /**
+   * "Export as seed": writes a saved revision to registries/prompts/<id>.md with its seed version raised, for a pull
+   * request. DEVSTUDIO_PROMPT_EXPORT_DIR writes somewhere else (tests, or a checkout other than the running one).
+   */
+  app.post("/api/prompts/:id/export", wrap(async (req) => {
+    const promptId = id(req);
+    const by = actor(req);
+    const written = p.prompts.exportAsSeed(promptId, req.body?.revision, by, process.env.DEVSTUDIO_PROMPT_EXPORT_DIR || undefined);
+    record("prompt.seed.exported", by, { promptId, revision: req.body?.revision, version: written.version, file: written.file });
+    return written;
+  }));
+
+  /** Every plan revision of a task with the prompt it was made from, to compare plans made with different variants. */
+  app.get("/api/initiatives/:id/plan-revisions", wrap(async (req, reply) => {
+    if (!p.store.state.initiatives[req.params.id]) return reply.code(404).send({ error: "unknown initiative" });
+    return Object.values(p.store.state.plans).filter(plan => plan.initiativeId === req.params.id).sort((a, b) => a.revision - b.revision).map(plan => ({
+      id: plan.id, revision: plan.revision, createdAt: plan.createdAt, planner: plan.planner, approved: plan.approved,
+      promptRefs: plan.promptRefs ?? [], promptVariant: plan.promptVariant ?? null,
+      packages: plan.packages.map(w => ({ id: w.metadata.id, title: w.spec.title, writable: w.spec.scope.writable, dependsOn: w.spec.dependencies.map(d => d.package) })),
+      layers: layerPlan(plan.packages).length,
+    }));
   }));
 
   /** Plans and executions that used each revision, so revisions can be compared on real work. */

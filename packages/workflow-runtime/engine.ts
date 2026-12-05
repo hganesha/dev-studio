@@ -83,7 +83,9 @@ export class WorkflowEngine {
   // ───────── dispatch ─────────
   async dispatch(planId: string, wpId: string, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string; force?: boolean;
     /** model tier for this attempt; defaults to the package's complexity. Set by the engine when it retries one tier up. */
-    tier?: ComplexityLevel; escalated?: boolean } = {}): Promise<ExecutionAttempt> {
+    tier?: ComplexityLevel; escalated?: boolean;
+    /** a task-brief revision chosen for this dispatch (a named variant, resolved by the caller); the active one otherwise */
+    brief?: { revision: number; variant?: string } } = {}): Promise<ExecutionAttempt> {
     const plan = this.d.store.state.plans[planId];
     if (!plan) throw new Error(`unknown plan ${planId}`);
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
@@ -105,7 +107,8 @@ export class WorkflowEngine {
     if (cur !== "Planned" && !wpTransitionAllowed(cur, "Provisioning")) throw new Error(`cannot dispatch from ${cur}`);
     const executionId = this.d.store.state.idempotency[idem] ?? newId("EXEC");
     const ex: ExecutionAttempt = { executionId, attempt, workPackageId: wpId, planId, initiativeId: plan.initiativeId, harness, state: "Requested", idempotencyKey: idem, startedAt: nowIso(), steering: [], checkpointRef: opts.checkpointId, queuedSteering: prior.at(-1)?.queuedSteering?.slice(),
-      dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network, ...(opts.tier && { tier: opts.tier }) } };
+      dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network, ...(opts.tier && { tier: opts.tier }),
+        ...(opts.brief && { briefRevision: opts.brief.revision, ...(opts.brief.variant && { briefVariant: opts.brief.variant }) }) } };
     if (opts.tier && !isComplexity(opts.tier)) throw new Error(`unknown model tier ${opts.tier}`);
     this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
     if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
@@ -389,9 +392,11 @@ export class WorkflowEngine {
     const compiledContext = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
     const contextRef = compiledContext.ref;
     // The brief is rendered once, here (docs/prompt-plan.md §3.4). A retry or a resume continues an earlier attempt, so it
-    // keeps that attempt's prompt revisions; only a fresh dispatch takes the active ones.
+    // keeps that attempt's prompt revisions; a fresh dispatch takes the brief variant chosen for it, or the active revisions.
     const continues = checkpoint ? s.executions[checkpoint.executionId] : undefined;
-    const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins: continues?.promptRefs,
+    const chosen = ex.dispatchOptions?.briefRevision;
+    const pins = continues?.promptRefs ?? (chosen !== undefined ? [{ id: "dispatch.task-brief", revision: chosen }] : undefined);
+    const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins,
       bindings: runtime.bindings, retry: this.retryNote(continues) });
     const bundle = { ...compiledContext.bundle, renderedBrief };
     const briefRef = this.d.artifacts.put(renderedBrief.text, "text/markdown").uri;
@@ -547,7 +552,7 @@ export class WorkflowEngine {
       scopeValidation: scope, acceptanceValidation: acc.result,
       resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
       eventLedgerRef: `ledger://${ex.executionId}`,
-      brief: { ref: briefRef, promptRefs: renderedBrief.promptRefs },
+      brief: { ref: briefRef, promptRefs: renderedBrief.promptRefs, ...(ex.dispatchOptions?.briefVariant && { variant: ex.dispatchOptions.briefVariant }) },
     };
     const evRef = this.d.artifacts.putJson(evidence);
     this.d.store.mutate(() => { ex.evidenceRef = evRef.uri; });
@@ -700,7 +705,9 @@ export class WorkflowEngine {
     const ex = this.d.store.state.executions[executionId];
     if (!ex) throw new Error("unknown execution");
     if (!EXEC_TERMINAL.includes(ex.state)) throw new Error("execution still active");
-    return this.dispatch(ex.planId, ex.workPackageId, { ...ex.dispatchOptions, harness: harness ?? ex.harness, checkpointId: ex.checkpointRef, force: true });
+    const { briefRevision, briefVariant, ...options } = ex.dispatchOptions ?? {};
+    return this.dispatch(ex.planId, ex.workPackageId, { ...options, harness: harness ?? ex.harness, checkpointId: ex.checkpointRef, force: true,
+      ...(briefRevision !== undefined && { brief: { revision: briefRevision, variant: briefVariant } }) });
   }
 
   private async handleAgentExpansion(ex: ExecutionAttempt, e: AgentEvent, wsPath: string) {

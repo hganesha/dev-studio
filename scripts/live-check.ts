@@ -4,6 +4,7 @@
  *   npm run live-check -- --harness claude            # plan only (fast, read-only)
  *   npm run live-check -- --harness pi --run          # also let that agent execute the shared step
  *   npm run live-check -- --harness codex --run --keep
+ *   npm run live-check -- --harness claude --prompt-variant terse   # plan (and --run) with a named prompt variant
  *
  * What it does, in a throwaway data directory and throwaway repositories (your own repositories are never touched):
  *   1. Plans a feature that spans a service and its client: expects ordered steps, one per repository, linked by a dependency.
@@ -12,18 +13,38 @@
  *
  * `--harness` pins the planner (DEVSTUDIO_PLANNER_HARNESS) and, with --run, the agent. The harness has to be installed and
  * signed in on this machine; the script says so and stops if it is not. Exit code 0 means every check passed.
+ *
+ * `--prompt-variant <name>` compares wording without the Studio: it copies the prompt overlay (prompts.json) from your
+ * Studio data directory (DEVSTUDIO_DATA, or .devstudio-data; `--prompts-from <dir>` picks another) into the throwaway one,
+ * then plans with that variant of the planning prompt and, with --run, starts the step with that variant of the task brief.
+ * Either prompt may lack the variant; at least one must have it. The plan and the run record the revision they used.
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parseArgs } from "node:util";
 
-const { values } = parseArgs({ options: { harness: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" } } });
+const { values } = parseArgs({ options: { harness: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" },
+  "prompt-variant": { type: "string" }, "prompts-from": { type: "string" } } });
 const harness = values.harness as "claude" | "pi" | "codex" | undefined;
-if (!harness || !["claude", "pi", "codex"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex> [--run] [--keep] [--timeout-min N]"); process.exit(2); }
+if (!harness || !["claude", "pi", "codex"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex> [--run] [--keep] [--timeout-min N] [--prompt-variant name [--prompts-from dataDir]]"); process.exit(2); }
 
+// the prompt overlay with the named variant comes from the Studio's own data directory, read before it is replaced below
+const variant = values["prompt-variant"]?.trim() || undefined;
+const overlay = resolve(values["prompts-from"] ?? process.env.DEVSTUDIO_DATA ?? join(import.meta.dirname, "..", ".devstudio-data"), "prompts.json");
+const variants = (id: string): Record<string, number> => existsSync(overlay) ? JSON.parse(readFileSync(overlay, "utf8")).variants?.[id] ?? {} : {};
+const planningVariant = variant && variant in variants("planning.decompose") ? variant : undefined;
+const briefVariant = variant && variant in variants("dispatch.task-brief") ? variant : undefined;
+if (variant && !planningVariant && !briefVariant) {
+  console.error(`neither the planning prompt nor the task brief has a variant named "${variant}" in ${overlay}. Name one in Settings → Prompts first.`);
+  process.exit(2);
+}
 const data = mkdtempSync(join(tmpdir(), "devstudio-live-"));
+if (variant) {
+  copyFileSync(overlay, join(data, "prompts.json"));
+  console.log(`prompt variant "${variant}": planning ${planningVariant ? `revision ${variants("planning.decompose")[variant]}` : "uses the active revision"}, brief ${briefVariant ? `revision ${variants("dispatch.task-brief")[variant]}` : "uses the active revision"}`);
+}
 process.env.DEVSTUDIO_DATA = data;
 process.env.DEVSTUDIO_PLANNER_HARNESS = harness;
 const { createPlatform } = await import("../apps/control-plane/src/platform.ts");
@@ -68,10 +89,11 @@ const plannedBy = (plan: any) => String(plan.planner ?? "");
 {
   const ini = await studio.createInitiative("Invoice paging", "Add paging to the invoices list: the billing API accepts ?page and ?size and returns that slice, and the web client gets a listInvoices(base, page, size) that uses them. Add tests on both sides.", [api.id, web.id], "feature", undefined, undefined, undefined, undefined, true);
   const started = Date.now();
-  const plan = await studio.planInitiative(ini.id);
+  const plan = await studio.planInitiative(ini.id, undefined, { planningVariant });
   console.log(`\nFEATURE PLAN (${Math.round((Date.now() - started) / 1000)} s, planner: ${plannedBy(plan)})`);
   for (const w of plan.packages) console.log("  " + describe(w));
   for (const d of plan.solutionDesign.decisions) console.log("  note: " + d.slice(0, 300));
+  if (planningVariant) check(`feature: planned with the "${planningVariant}" variant`, plan.promptVariant === planningVariant && plan.promptRefs?.[0]?.revision === variants("planning.decompose")[planningVariant]);
   check("feature: the model planner made the plan, through the chosen agent", plannedBy(plan).startsWith("model-supervisor") && plannedBy(plan).includes(harness!), plannedBy(plan) + (plannedBy(plan).startsWith("model-supervisor") ? "" : " (it fell back to the built-in planner; see the notes above)"));
   const repos = new Set(plan.packages.flatMap((w: any) => w.spec.repositories.map((r: any) => r.id)));
   check("feature: both repositories are covered", repos.has(api.id) && repos.has(web.id));
@@ -83,7 +105,7 @@ const plannedBy = (plan: any) => String(plan.planner ?? "");
 // 2 ── an atomic rename: one step over both repositories
 const rename = await studio.createInitiative("Invoice totals", "Rename the invoice field total to amountCents in the billing API response and in the web client in one atomic change, so the contract never breaks in between. The API and the client cannot be changed or tested apart, so change them together as a single package. Update the tests on both sides.", [api.id, web.id], "feature", undefined, undefined, undefined, undefined, true);
 const started = Date.now();
-const plan = await studio.planInitiative(rename.id);
+const plan = await studio.planInitiative(rename.id, undefined, { planningVariant });
 console.log(`\nRENAME PLAN (${Math.round((Date.now() - started) / 1000)} s, planner: ${plannedBy(plan)})`);
 for (const w of plan.packages) console.log("  " + describe(w) + `\n    check: ${w.spec.verifyCommand}`);
 const shared = plan.packages.find((w: any) => w.spec.repositories.length > 1);
@@ -100,7 +122,7 @@ if (values.run && shared) {
   studio.approvePlan(plan.id);
   const minutes = Number(values["timeout-min"]) || 10;
   console.log(`\nRUNNING ${shared.metadata.id} with ${harness} (up to ${minutes} min)…`);
-  const ex = await studio.engine.dispatch(plan.id, shared.metadata.id, { harness, network: "approved-registry" });
+  const ex = await studio.engine.dispatch(plan.id, shared.metadata.id, { harness, network: "approved-registry", brief: studio.briefChoice(briefVariant) });
   const t0 = Date.now();
   while (Date.now() - t0 < minutes * 60_000) {
     if (["Succeeded", "Failed", "Cancelled", "Interrupted"].includes(studio.store.state.executions[ex.executionId].state)) break;
@@ -114,6 +136,7 @@ if (values.run && shared) {
     for (const c of evidence.acceptanceValidation.checks) console.log(`  ${c.passed ? "ok  " : "FAIL"} ${c.name}${c.level ? " (" + c.level + ")" : ""}: ${c.detail}`);
   }
   check("run: the step succeeded", done.state === "Succeeded", done.error ?? "");
+  if (briefVariant) check(`run: the brief was the "${briefVariant}" variant`, done.promptRefs?.find((r: any) => r.id === "dispatch.task-brief")?.revision === variants("dispatch.task-brief")[briefVariant]);
   check("run: the agent stayed inside its scope", Boolean(evidence?.scopeValidation.passed));
   check("run: the tests passed on a clean checkout", Boolean(evidence?.acceptanceValidation.checks.find((c: any) => c.name === "tests_pass")?.passed));
   const parts = Object.values(studio.store.state.changeSets).filter((c: any) => c.executionId === ex.executionId && c.derivedFrom) as any[];

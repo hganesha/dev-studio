@@ -20,6 +20,7 @@ import { PullRuntimeAdapter } from "../adapters/runtime-remote/transport.ts";
 import { RunnerWorker } from "../apps/runner-daemon/src/worker.ts";
 import { ArtifactStore } from "../packages/artifact-store/cas.ts";
 import type { PhysicalRuntimePlan } from "../packages/contracts/index.ts";
+import type { PlanProposer, PlanProposerInput } from "../packages/planning-engine/plan-proposer.ts";
 
 // Remediation item 7.4: per-environment and per-runner secrets. Every value below is a synthetic sentinel; the tests assert
 // that it appears in no API response, ledger event, artifact, task brief, context bundle or state file, on error paths too.
@@ -232,14 +233,18 @@ async function deliverOnce(p: Platform, call: Awaited<ReturnType<typeof securedA
     b.state === "validated" && b.steps.some(step => step.step === "publish" && !step.ok)), 120_000)
     .catch(e => { throw new Error(`${e.message}: ${JSON.stringify(batches().map(b => ({ state: b.state, steps: b.steps })))} ${JSON.stringify(Object.values(p.store.state.deliveryGroups).filter(g => g.initiativeId === ini.id))}`); });
   for (const url of [`/api/initiatives/${ini.id}/summary`, `/api/executions/${ex.executionId}`, "/api/integration/batches", "/api/deliveries", `/api/events?initiativeId=${ini.id}`]) await call("GET", url);
-  return { ex: p.store.state.executions[ex.executionId], batch: batches()[0] };
+  return { ex: p.store.state.executions[ex.executionId], batch: batches()[0], initiativeId: ini.id };
 }
 
 test("delivery publishes with the environment's token at the point of use, and the value reaches no event, artifact, brief or response", { timeout: 300_000 }, async () => {
   const right = sentinel("registry"), wrong = sentinel("wrong");
   const registry = await startRegistry(right);
   const dataDir = join(DATA, "publish");
-  const p = await createPlatform({ dataDir, reconcile: false, secretsKeyFile: keyFile() });
+  // a stand-in planner that keeps every prompt it is sent, for the prompt trial below
+  const sentToPlanner: string[] = [];
+  const planProposer: PlanProposer = { propose: async (input: PlanProposerInput) => { sentToPlanner.push(input.prompt);
+    return { raw: JSON.stringify({ rationale: "one step", packages: [{ id: "WP-01", title: "Ship", objective: "Ship it.", writable: ["src/index.js"], dependsOn: [] }] }), via: "fixture-proposer" }; } };
+  const p = await createPlatform({ dataDir, reconcile: false, secretsKeyFile: keyFile(), planProposer });
   const { app, call, responses } = await securedApp(p, "unused-runner");
   const repos = mkdtempSync(join(DATA, "publish-repos-"));
   try {
@@ -264,12 +269,32 @@ test("delivery publishes with the environment's token at the point of use, and t
     const brief = readFileSync(join(dataDir, "workspaces", shipped.ex.workspaceId!, ".devstudio", "TASK.md"), "utf8");
     assert.ok(brief.length > 0);
 
+    // Settings → Prompts: rendering the brief of a run whose environment holds a token, rendering the planning prompt for its
+    // task, and a planning trial. The response hook would hide a leak, so the bodies must not even carry the "[secret]" marker,
+    // and what the planner itself was sent (which no hook touches) must not carry the value.
+    const prompted: string[] = [];
+    for (const [url, payload] of [
+      ["/api/prompts/dispatch.task-brief/render", { executionId: shipped.ex.executionId }],
+      ["/api/prompts/dispatch.task-brief/render", { executionId: refused.ex.executionId }],
+      ["/api/prompts/planning.decompose/render", { initiativeId: shipped.initiativeId }],
+      ["/api/prompts/planning.decompose/trial", { initiativeId: shipped.initiativeId }],
+      ["/api/prompts/dispatch.task-brief/render", { executionId: "EX-missing" }],
+    ] as const) {
+      const res = await call("POST", url, payload);
+      prompted.push(res.body);
+      if (!payload.executionId?.startsWith("EX-missing")) assert.equal(res.statusCode, 200, `${url}: ${res.body}`);
+    }
+    assert.ok(sentToPlanner.length > 0, "the trial reached the planner");
+    assert.ok(JSON.parse(prompted[0]).text.length > 0, "the brief rendered");
+    for (const body of prompted) assert.equal(body.includes("[secret]"), false, "no render or trial ever held a value to scrub");
+
     for (const value of [right, wrong]) {
       assert.deepEqual(responses.filter(body => body.includes(value)), [], "no API response carries a value");
       assert.deepEqual(filesContaining(dataDir, value), [], "no state, ledger, artifact, context bundle, brief or workspace file holds a value");
       assert.deepEqual(filesContaining(repos, value), [], "nor the repositories");
     }
     assert.equal(JSON.stringify(p.ledger.query({})).includes(right), false);
+    for (const value of [right, wrong]) assert.equal(sentToPlanner.some(prompt => prompt.includes(value)), false, "nor what the planner was sent");
   } finally { await registry.close(); await app.close(); }
 });
 

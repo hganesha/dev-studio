@@ -13,6 +13,13 @@ export function writeJsonAtomic(path: string, value: unknown) {
   writeFileSync(tmp, JSON.stringify(value, null, 2));
   renameSync(tmp, path);
 }
+/** Writes text through a temporary file and a rename, so a reader never sees half a file. */
+export function writeFileAtomic(path: string, text: string) {
+  ensureDir(dirname(path));
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, path);
+}
 export function readJson<T>(path: string, fallback: T): T {
   if (!existsSync(path)) return fallback;
   try { return JSON.parse(readFileSync(path, "utf8")) as T; } catch { return fallback; }

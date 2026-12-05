@@ -5,8 +5,9 @@ import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, Field, KV, Segmented, Table, time } from "../ui";
 import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
+import { PlanRevisions } from "./PromptVariants";
 
-export interface Overrides { network?: string; runnerId?: string; harness?: string }
+export interface Overrides { network?: string; runnerId?: string; harness?: string; briefVariant?: string }
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
 
 /** Badge tone for a package state, matching the three-tone rule. */
@@ -27,7 +28,8 @@ function PlannerPrompt({ plan }: { plan: ExecutionPlan }) {
   };
   const revision = (ref: PromptRef) => ref.revision ? `revision ${ref.revision}` : "default";
   return <details className="disclosure" onToggle={load} style={{ marginBottom: 12 }}><summary>Planner prompt</summary>
-    <div className="row gap wrap">{plan.promptRefs.map(ref => <span className="chip" key={ref.id} title={ref.digest}>{ref.id} · {revision(ref)}</span>)}</div>
+    <div className="row gap wrap">{plan.promptRefs.map(ref => <span className="chip" key={ref.id} title={ref.digest}>{ref.id} · {revision(ref)}</span>)}
+      {plan.promptVariant && <span className="chip">variant “{plan.promptVariant}”</span>}</div>
     {error && <p className="dim">{error}</p>}
     {data && <>
       <h4>Prompt sent to the planner</h4>
@@ -147,7 +149,7 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
           <option value="">Planned agent</option>{HARNESSES.map((h) => <option key={h}>{h}</option>)}
         </select>
         <Btn disabled={!plan?.approved || !ready?.ready || running} busy={busy === "Run this step"}
-          onClick={() => run("Run this step", () => api(`/packages/${pkg.id}/dispatch`, { planId, harness: harness || overrides.harness || undefined, network: overrides.network || undefined, runnerId: overrides.runnerId || undefined }), () => { reload(); go(`work/${summaryId}/run`); })}>Run this step now</Btn>
+          onClick={() => run("Run this step", () => api(`/packages/${pkg.id}/dispatch`, { planId, harness: harness || overrides.harness || undefined, network: overrides.network || undefined, runnerId: overrides.runnerId || undefined, briefVariant: overrides.briefVariant }), () => { reload(); go(`work/${summaryId}/run`); })}>Run this step now</Btn>
         {wp && <Btn onClick={() => go(`environments?repo=${wp.spec.repositories[0]?.id}&plan=${planId}&wp=${pkg.id}`)}>Preview environment</Btn>}
       </section>
       {wp && <Disclosure summary="Details">
@@ -259,6 +261,8 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
           {plan.approved && <span className="chip">Approved{plan.approvedBy ? ` by ${plan.approvedBy}` : ""}</span>}
         </div>
         <PlannerPrompt plan={plan} />
+        {plan.promptRefs?.length > 0 && <PlanRevisions initiativeId={summary.initiativeId} planId={plan.id} reload={reload}
+          canReplan={!plan.approved && !(plan.executions ?? []).length} />}
         <pre className="code" style={{ maxHeight: 420 }}>{JSON.stringify(plan.packages, null, 2)}</pre>
       </Disclosure>
     </Card>

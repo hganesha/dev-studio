@@ -14,6 +14,7 @@ export { PromptStore, PromptPermissionError, PromptValidationError, validateTemp
 export { VIEW_VARIABLES, templateProblems, type PromptVariable } from "./variables.ts";
 export { samplesFor, PLANNING_SAMPLES, BRIEF_SAMPLES, SERVICE_SAMPLE, RETRY_SAMPLES, type PromptSample } from "./samples.ts";
 export { lineDiff } from "./diff.ts";
+export { exportSeed, seedFileFor } from "./export.ts";
 export type { PlanningInput, PromptRepository, PlanningView, TaskBriefView, RetryNoteInput } from "./views.ts";
 export { taskBriefView, planningView, retryNoteView } from "./views.ts";
 

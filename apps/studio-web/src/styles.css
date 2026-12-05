@@ -282,3 +282,18 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 .pill-btn:hover { background: var(--raise); } .pill-btn.on { border-color: var(--accent); background: var(--accent-soft); }
 .stage-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; color: var(--dim); font-size: 13px; }
 .stage-line .now { color: var(--text); font-weight: 650; }
+
+/* ---------- Settings → Prompts ---------- */
+.prompt-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.prompt-text { font: 12.5px/1.6 var(--mono); min-height: 560px; white-space: pre-wrap; tab-size: 2; }
+.prompt-preview { max-height: 640px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.prompt-name { display: block; color: var(--text); font-size: 18px; margin-bottom: 4px; }
+.prompt-side .tabs { margin-bottom: 14px; }
+.prompt-rev { align-items: flex-start; gap: 12px; }
+.prompt-rev input[type="checkbox"] { width: auto; margin-top: 4px; }
+.locked-part > summary { cursor: pointer; list-style: none; }
+.locked-part > summary::-webkit-details-marker { display: none; }
+.locked-part[open] { flex-basis: 100%; }
+.card-lite { background: var(--panel2); border-radius: var(--r-sm); padding: 12px 14px; }
+.card-lite .disclosure { margin-top: 8px; }
+@media (max-width: 1180px) { .prompt-layout { grid-template-columns: minmax(0, 1fr); } }

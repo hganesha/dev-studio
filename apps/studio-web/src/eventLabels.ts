@@ -65,6 +65,8 @@ const LABELS: Record<string, string> = {
   "prompt.revision.saved": "Prompt revision saved",
   "prompt.activated": "Prompt revision activated",
   "prompt.variant.named": "Prompt variant named",
+  "prompt.trial.ran": "Planning prompt tried",
+  "prompt.seed.exported": "Prompt exported as the default",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */
