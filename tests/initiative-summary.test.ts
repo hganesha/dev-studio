@@ -4,15 +4,15 @@ import assert from "node:assert/strict";
 import { packageKey } from "../packages/persistence/store.ts";
 import { attentionList, summarizeInitiative, type SummaryDeps } from "../packages/workflow-runtime/summary.ts";
 
-const wp = (id: string, deps: string[] = [], maxAttempts = 2): any => ({
+const wp = (id: string, deps: string[] = [], maxAttempts = 2, repo = "R1"): any => ({
   metadata: { id, initiativeId: "I1", revision: 1 },
-  spec: { title: `Step ${id}`, dependencies: deps.map((package_) => ({ package: package_, condition: "integrated" })), execution: { maxAttempts } },
+  spec: { title: `Step ${id}`, repositories: [{ id: repo }], dependencies: deps.map((package_) => ({ package: package_, condition: "integrated" })), execution: { maxAttempts } },
 });
-const make = (opts: { approved?: boolean; states?: Record<string, string>; executions?: any[]; batches?: any[]; deliveries?: any[]; status?: string; plan?: boolean; interactions?: Record<string, any[]>; ready?: string[] } = {}) => {
+const make = (opts: { repos?: [string, string]; approved?: boolean; states?: Record<string, string>; executions?: any[]; batches?: any[]; deliveries?: any[]; status?: string; plan?: boolean; interactions?: Record<string, any[]>; ready?: string[] } = {}) => {
   const ini: any = { id: "I1", title: "Add greeting", status: opts.status ?? "approved", planId: opts.plan === false ? undefined : "P1" };
-  const plan: any = { id: "P1", initiativeId: "I1", approved: opts.approved ?? true, packages: [wp("WP-01"), wp("WP-02", ["WP-01"])] };
+  const plan: any = { id: "P1", initiativeId: "I1", approved: opts.approved ?? true, packages: [wp("WP-01", [], 2, opts.repos?.[0]), wp("WP-02", ["WP-01"], 2, opts.repos?.[1])] };
   const packageStates = Object.fromEntries(Object.entries(opts.states ?? {}).map(([id, state]) => [packageKey("P1", id), { state, planId: "P1", history: [] }]));
-  const state: any = { initiatives: { I1: ini }, plans: { P1: plan }, packageStates, executions: Object.fromEntries((opts.executions ?? []).map((e) => [e.executionId, e])),
+  const state: any = { repositories: { R1: { id: "R1", name: "api" }, R2: { id: "R2", name: "web" } }, initiatives: { I1: ini }, plans: { P1: plan }, packageStates, executions: Object.fromEntries((opts.executions ?? []).map((e) => [e.executionId, e])),
     batches: Object.fromEntries((opts.batches ?? []).map((b) => [b.id, b])), deliveries: Object.fromEntries((opts.deliveries ?? []).map((d) => [d.id, d])) };
   const deps: SummaryDeps = { state, readiness: () => (opts.ready ?? []).map((packageId) => ({ packageId, ready: true })), interactions: (id) => opts.interactions?.[id] ?? [] };
   return { ini, deps, summary: () => summarizeInitiative(ini, deps) };
@@ -121,4 +121,11 @@ test("the attention inbox ranks questions and failures above routine approvals a
   assert.deepEqual(attentionList(done.deps), []);
   const mixed = make({ states: { "WP-01": "Running" }, executions: [exec("E1", "WP-01", "Running")], interactions: { E1: [{ id: "q", kind: "question", questions: [] }] } });
   assert.equal(attentionList(mixed.deps)[0].kind, "question");
+});
+
+test("steps name their repository only when the task spans more than one", () => {
+  assert.deepEqual(make({ repos: ["R1", "R1"] }).summary().packages.map((p) => p.repository), [undefined, undefined]);
+  const across = make({ repos: ["R1", "R2"], ready: ["WP-01"] }).summary();
+  assert.deepEqual(across.packages.map((p) => p.repository), ["api", "web"]);
+  assert.equal(across.packages[1].label, "Waiting", "a step in another repository waits for its dependency like any other");
 });

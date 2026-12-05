@@ -745,7 +745,9 @@ export interface ExecutionAttempt {
   changeSetId?: string;
   reportRef?: string;
   sourceBaseline?: string;
-  dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string }[];
+  dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string;
+    /** Set when the upstream package belongs to a different repository: what it changed there, which this checkout does not contain. */
+    upstream?: { repository: string; title: string; changedFiles: string[] } }[];
   steering: string[];
   queuedSteering?: string[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string };

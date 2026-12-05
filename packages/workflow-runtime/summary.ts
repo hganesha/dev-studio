@@ -11,7 +11,8 @@ export type Stage = "plan" | "run" | "review" | "deliver" | "done";
 export interface NextAction { label: string; method: "POST"; endpoint: string; body: Record<string, unknown> }
 export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed";
 export interface AttentionItem { kind: AttentionKind; text: string; link: string; initiativeId: string; initiativeTitle: string; packageId?: string }
-export interface PackageSummary { id: string; title: string; state: WorkPackageState; label: string; attempts: number }
+/** `repository` is set only when the task spans more than one repository, so single-repository tasks stay uncluttered. */
+export interface PackageSummary { id: string; title: string; state: WorkPackageState; label: string; attempts: number; repository?: string }
 
 export interface InitiativeSummary {
   initiativeId: string;
@@ -65,9 +66,11 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   const stateOf = (id: string): WorkPackageState => state.packageStates[packageKey(plan.id, id)]?.state ?? "Planned";
   const executions = Object.values(state.executions).filter((e) => e.planId === plan.id);
   const attemptsOf = (id: string) => executions.filter((e) => e.workPackageId === id);
+  const spansRepositories = new Set(plan.packages.map((w) => w.spec.repositories?.[0]?.id)).size > 1;
   const packages: PackageSummary[] = plan.packages.map((w) => {
     const st = stateOf(w.metadata.id);
-    return { id: w.metadata.id, title: w.spec.title, state: st, label: PACKAGE_LABEL[st], attempts: attemptsOf(w.metadata.id).length };
+    const repository = spansRepositories ? state.repositories[w.spec.repositories?.[0]?.id ?? ""]?.name : undefined;
+    return { id: w.metadata.id, title: w.spec.title, state: st, label: PACKAGE_LABEL[st], attempts: attemptsOf(w.metadata.id).length, ...(repository && { repository }) };
   });
   const count = (states: WorkPackageState[]) => packages.filter((p) => states.includes(p.state)).length;
   const progress = {

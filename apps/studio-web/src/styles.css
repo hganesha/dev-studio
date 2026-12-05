@@ -120,6 +120,7 @@ textarea { resize: vertical; min-height: 80px; }
 .badge.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulse 1.6s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .badge.live::before { animation: none; } .spin { animation-duration: 2s; } }
+.chip.repo-chip { margin-left: 8px; padding: 1px 8px; font-size: 12px; font-weight: 500; vertical-align: 1px; color: var(--muted); }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 8px; background: var(--panel2); font-size: 13px; }
 
 /* ---------- Tables ---------- */

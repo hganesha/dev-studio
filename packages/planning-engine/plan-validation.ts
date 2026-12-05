@@ -18,6 +18,8 @@ const MAX_NEW_SEGMENTS = 2;
 
 export interface ProposedPackage {
   id: string;
+  /** Repository id. Set only for a multi-repository proposal; a single-repository proposal leaves it unset. */
+  repositoryId?: string;
   title: string;
   objective: string;
   writable: string[];
@@ -99,14 +101,25 @@ function checkGlobList(value: unknown, what: string, paths: string[] | undefined
   return { globs: [...new Set(globs)] };
 }
 
-/** Validates the raw proposal. `paths` is every file path in the pinned snapshot (repository-relative, forward slashes). */
-export function validateProposal(raw: unknown, ctx: { paths: string[] }): ProposalCheck {
+/** One repository of a multi-repository proposal: its id, its display name and every file path in its pinned snapshot. */
+export interface ProposalRepository { id: string; name: string; paths: string[] }
+
+/**
+ * Validates the raw proposal. For one repository, `paths` is every file path in the pinned snapshot (repository-relative,
+ * forward slashes). For several, pass `repositories`: each package must name its repository (by name or id) and its scope
+ * is checked against that repository's files only; every selected repository must receive at least one package, and a
+ * package may depend on a package in another repository.
+ */
+export function validateProposal(raw: unknown, ctx: { paths: string[] } | { repositories: ProposalRepository[] }): ProposalCheck {
   const fail = (reason: string): ProposalCheck => ({ ok: false, reason });
   if (!isRecord(raw)) return fail("the proposal is not a JSON object");
   const list = raw.packages;
   if (!Array.isArray(list) || !list.length) return fail("the proposal has no packages");
   if (list.length > MAX_PACKAGES) return fail(`the proposal has ${list.length} packages; the limit is ${MAX_PACKAGES}`);
-  const dirs = directoriesOf(ctx.paths);
+  const repositories = "repositories" in ctx && ctx.repositories.length > 1 ? ctx.repositories : undefined;
+  const single = "repositories" in ctx ? ctx.repositories[0]?.paths ?? [] : ctx.paths;
+  const dirsByRepo = new Map((repositories ?? []).map(repo => [repo.id, directoriesOf(repo.paths)]));
+  const dirs = directoriesOf(single);
   const packages: ProposedPackage[] = [];
   const ids = new Set<string>();
   for (const [index, item] of list.entries()) {
@@ -117,7 +130,16 @@ export function validateProposal(raw: unknown, ctx: { paths: string[] }): Propos
     ids.add(item.id);
     if (!text(item.title)) return fail(`${item.id} has no title`);
     if (!text(item.objective)) return fail(`${item.id} has no objective`);
-    const writable = checkGlobList(item.writable, `${item.id} writable scope`, ctx.paths, dirs);
+    let repositoryId: string | undefined;
+    let repoPaths = single, repoDirs = dirs;
+    if (repositories) {
+      const named = typeof item.repository === "string" ? item.repository.trim() : "";
+      const matches = repositories.filter(repo => repo.id === named || repo.name === named);
+      if (!named) return fail(`${item.id} does not say which repository it belongs to`);
+      if (matches.length !== 1) return fail(`${item.id} names ${matches.length ? "an ambiguous" : "an unknown"} repository (${JSON.stringify(named.slice(0, 60))})`);
+      repositoryId = matches[0].id; repoPaths = matches[0].paths; repoDirs = dirsByRepo.get(repositoryId)!;
+    }
+    const writable = checkGlobList(item.writable, `${item.id} writable scope`, repoPaths, repoDirs);
     if ("reason" in writable) return fail(writable.reason);
     if (!writable.globs.length) return fail(`${item.id} has an empty writable scope`);
     const prot = item.protected === undefined ? { globs: [] } : checkGlobList(item.protected, `${item.id} protected scope`, undefined, undefined);
@@ -130,12 +152,15 @@ export function validateProposal(raw: unknown, ctx: { paths: string[] }): Propos
       if (!canonical || !(PROPOSABLE_CRITERIA as readonly string[]).includes(canonical)) return fail(`${item.id} names an unknown acceptance criterion (${JSON.stringify(name)})`);
       if (!acceptance.includes(canonical)) acceptance.push(canonical);
     }
-    packages.push({ id: item.id, title: item.title.trim(), objective: item.objective.trim(), writable: writable.globs, protected: prot.globs,
+    packages.push({ id: item.id, repositoryId, title: item.title.trim(), objective: item.objective.trim(), writable: writable.globs, protected: prot.globs,
       dependsOn: [...new Set(deps as string[])], acceptance });
   }
   for (const pkg of packages) for (const dep of pkg.dependsOn) {
     if (dep === pkg.id) return fail(`${pkg.id} depends on itself`);
     if (!ids.has(dep)) return fail(`${pkg.id} depends on unknown package ${dep}`);
+  }
+  for (const repo of repositories ?? []) {
+    if (!packages.some(pkg => pkg.repositoryId === repo.id)) return fail(`no package covers the selected repository ${repo.name}`);
   }
   const cycle = findCycle(packages);
   if (cycle) return fail(`dependency cycle: ${cycle.join(" -> ")}`);

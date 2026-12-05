@@ -166,7 +166,9 @@ export class WorkflowEngine {
       const commit = batch ? batch.acceptedHead : s.changeSets[execution.changeSetId ?? ""]?.commit ?? execution.sourceBaseline;
       const verifierEvidence = edge.kind === "artifact" && execution.evidenceRef
         ? this.d.artifacts.getJson<ExecutionEvidence>(execution.evidenceRef)?.workflowEvidence?.uri : undefined;
-      dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef });
+      const otherRepository = predecessor && predecessor.spec.repositories[0].id !== target.id ? s.repositories[predecessor.spec.repositories[0].id] : undefined;
+      dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef,
+        ...otherRepository && { upstream: { repository: otherRepository.name, title: predecessor!.spec.title, changedFiles: (s.changeSets[execution.changeSetId ?? ""]?.changedFiles ?? []).slice(0, 40) } } });
       if (batch && predecessor?.spec.repositories[0].id === target.id && batch.acceptedHead !== snapshot.commitSha) {
         const containsPrior = await git(batch.candidatePath!, "merge-base", "--is-ancestor", snapshot.commitSha, batch.acceptedHead!);
         if (containsPrior.code === 0) {

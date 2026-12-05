@@ -82,6 +82,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const [all] = useApi<any[]>("/executions", { poll: 3000 });
   const execs = (all ?? []).filter(e => e.planId === planId);
   const title = (id: string) => packages.find(p => p.id === id)?.title ?? "";
+  const repoOf = (id: string) => packages.find(p => p.id === id)?.repository;
   const pkgState = (id: string) => packages.find(p => p.id === id)?.state;
   const [picked, setPicked] = useState<string | null>(q.ex ?? null);
   useEffect(() => { if (q.ex) setPicked(q.ex); }, [q.ex]);
@@ -131,7 +132,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
         <Card title="Steps" pad={false} extra={<span className="dim">{execs.filter(e => LIVE.includes(e.state)).length} running</span>}>
           <div className="list-rows flush">{execs.map(e => (
             <button key={e.executionId} className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} onClick={() => setPicked(e.executionId)}>
-              <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>
+              <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>{repoOf(e.workPackageId) && <span className="chip repo-chip">{repoOf(e.workPackageId)}</span>}
                 <div className="dim">Attempt {e.attempt} · {e.harness} · {ago(e.startedAt)}</div></span>
               <Badge>{e.state}</Badge>
             </button>))}
@@ -139,7 +140,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
         </Card>
 
         {!ex ? <Card><Empty>{detail ? "Select a step." : <Loading />}</Empty></Card> : <div className="stack">
-          <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}</>} extra={<span className="row gap dim"><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Offline"}</span>}>
+          <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}{repoOf(ex.workPackageId) && <span className="chip repo-chip">{repoOf(ex.workPackageId)}</span>}</>} extra={<span className="row gap dim"><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Offline"}</span>}>
             <p className="status-line" role="status">{status}</p>
             {ex.error && <div className="errbox" style={{ marginTop: 12, marginBottom: 0 }}>{ex.error}</div>}
             <div className="row gap" style={{ marginTop: 16 }}>

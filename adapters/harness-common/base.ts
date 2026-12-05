@@ -30,7 +30,11 @@ export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" 
     ...((wp.skillLock ?? []).length ? ["", "## Approved procedures", ...wp.skillLock!.flatMap(skill =>
       [`### ${skill.id}@${skill.version} (${skill.digest})`, ...skill.procedure.map((step, i) => `${i + 1}. ${step}`)])] : []),
     ...(ctx.dependencyInputs?.length ? ["", "## Dependency inputs", ...ctx.dependencyInputs.map(input =>
-      `- ${input.package} (${input.condition})${input.commit ? `: commit ${input.commit}` : ""}${input.contract ? `: ${input.contract} (${input.digest})` : ""}${input.evidenceRef ? ` — .devstudio/dependency-${input.evidenceRef.split("/").at(-1)}.json` : ""}`)] : []),
+      `- ${input.package} (${input.condition})${input.commit ? `: commit ${input.commit}` : ""}${input.contract ? `: ${input.contract} (${input.digest})` : ""}${input.evidenceRef ? ` — .devstudio/dependency-${input.evidenceRef.split("/").at(-1)}.json` : ""}`),
+      ...(ctx.dependencyInputs.some(input => input.upstream) ? ["",
+        "Items below were done in a different repository. They are already merged there and are NOT in your checkout: do not recreate them here; write against the interface the task describes.",
+        ...ctx.dependencyInputs.flatMap(input => input.upstream
+          ? [`- ${input.package} in repository ${input.upstream.repository}: ${input.upstream.title}${input.upstream.changedFiles.length ? `; changed ${input.upstream.changedFiles.join(", ")}` : ""}`] : [])] : [])] : []),
     ...(ctx.codingStandards.length ? ["", "## Repository instructions", ...ctx.codingStandards.map(path => `- Read ${path} if applicable to the assigned scope.`)] : []),
     ...(ctx.repositoryKnowledge ? ["", "## Repository knowledge",
       "Read .devstudio/repository-knowledge.json for the pinned RKP inventory and component classifications.",

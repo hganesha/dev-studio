@@ -14,7 +14,7 @@ function Diff({ text }: { text: string }) {
 }
 
 /** One step's change: the checks that decide whether it can ship, then the files and diff. */
-function StepChange({ exec, title, startOpen }: { exec: any; title: string; startOpen: boolean }) {
+function StepChange({ exec, title, repository, startOpen }: { exec: any; title: string; repository?: string; startOpen: boolean }) {
   const [open, setOpen] = useState(startOpen);
   const [d] = useApi<any>(open ? `/executions/${exec.executionId}` : null);
   const [diff, setDiff] = useState("");
@@ -28,7 +28,7 @@ function StepChange({ exec, title, startOpen }: { exec: any; title: string; star
   const failed = checks.filter(c => !c.passed).length;
   return <details className="card step-change" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>
-      <b>{exec.workPackageId} {title}</b>
+      <b>{exec.workPackageId} {title}</b>{repository && <span className="chip repo-chip">{repository}</span>}
       <span className="dim"> · attempt {exec.attempt}</span>
       <span className="grow" />
       {d && <span className="muted">{files.length ? `${files.length} file${files.length > 1 ? "s" : ""} changed` : "No code changes"}</span>}
@@ -63,10 +63,10 @@ export function Changes({ planId, packages, q }: { planId?: string; packages: Pa
   const latest = packages.flatMap(p => {
     const tries = mine.filter(e => e.workPackageId === p.id).sort((a, b) => b.attempt - a.attempt);
     const pick = tries.find(e => e.state === "Succeeded") ?? tries[0];
-    return pick ? [{ exec: pick, title: p.title }] : [];
+    return pick ? [{ exec: pick, title: p.title, repository: p.repository }] : [];
   });
   if (!execs) return <Card><Loading /></Card>;
   if (!latest.length) return <Card><Empty>Nothing to review yet. Finished steps appear here with their changes and checks.</Empty></Card>;
-  return <div className="stack">{latest.map(({ exec, title }, i) =>
-    <StepChange key={exec.executionId} exec={exec} title={title} startOpen={q.ex ? q.ex === exec.executionId : i === 0} />)}</div>;
+  return <div className="stack">{latest.map(({ exec, title, repository }, i) =>
+    <StepChange key={exec.executionId} exec={exec} title={title} repository={repository} startOpen={q.ex ? q.ex === exec.executionId : i === 0} />)}</div>;
 }

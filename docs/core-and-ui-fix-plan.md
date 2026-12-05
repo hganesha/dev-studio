@@ -20,6 +20,7 @@ Goal: a **calm but powerful** Studio. One obvious path for the common job, with 
 | U5 navigation | **Done**; Work, Environments, Runners, Settings; old hash routes redirect; the standalone Planning page is removed and Changes, Integration and Cockpit are tabs |
 | U6 exception-first Cockpit | **Done**; status line, plain activity feed, pinned approvals and network consent, technical details and raw events on request |
 | T1 browser smoke test | **Done**; `tests/ui-flow.test.ts` drives create, approve, run, review, deliver in Chromium (skips if Playwright or Chromium is missing) and checks 1024/1280/1440 in both themes |
+| M1 multiple repositories | **Done**; the model planner splits across repositories (each package names one repository; every repository must be covered; cross-repository `dependsOn` is allowed); a step waits for an integrated step in another repository and its brief says what changed there; steps show a repository chip when a task spans repositories. Still one repository per step, no atomic cross-repository delivery |
 
 ## Decisions (recorded)
 

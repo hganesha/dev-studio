@@ -8,8 +8,7 @@ import { checkedGit, run } from "../common/fsutil.ts";
  * Where a decomposition comes from. The supervisor owns validation and fallback; a proposer only turns a request into
  * raw JSON text (or an already-parsed value). It must never write to the repository or to the snapshot's source checkout.
  */
-export interface PlanProposerInput {
-  initiative: Initiative;
+export interface PlanProposerRepository {
   repository: Repository;
   profile: RepositoryProfile;
   snapshot: RepositorySnapshot;
@@ -17,6 +16,17 @@ export interface PlanProposerInput {
   checkoutPath: string;
   /** every file path in the snapshot */
   paths: string[];
+}
+export interface PlanProposerInput {
+  initiative: Initiative;
+  /** The first (or only) repository. With several, see `repositories`. */
+  repository: Repository;
+  profile: RepositoryProfile;
+  snapshot: RepositorySnapshot;
+  checkoutPath: string;
+  paths: string[];
+  /** Every repository in the task, first one included. More than one means a cross-repository plan. */
+  repositories: PlanProposerRepository[];
   /** installed and authenticated harnesses, in no particular order */
   harnesses: HarnessId[];
   /** the planning prompt, ready to send */
@@ -26,31 +36,45 @@ export interface PlanProposerInput {
 export interface PlanProposal { raw: unknown; via: string }
 export interface PlanProposer { propose(input: PlanProposerInput): Promise<PlanProposal> }
 
-export function planningPrompt(i: Pick<PlanProposerInput, "initiative" | "paths"> & { workflow: string; verifyCommand?: string; maxPackages: number }): string {
-  const listing = i.paths.slice(0, 300);
+export interface PromptRepository { name: string; /** directory in a multi-repository checkout, from `exportNames` */ directory?: string; paths: string[]; verifyCommand?: string }
+
+export function planningPrompt(i: Pick<PlanProposerInput, "initiative"> & { paths?: string[]; workflow: string; verifyCommand?: string; maxPackages: number; repositories?: PromptRepository[] }): string {
+  const many = (i.repositories?.length ?? 0) > 1;
+  const sections = (i.repositories ?? [{ name: "", paths: i.paths ?? [], verifyCommand: i.verifyCommand }]).flatMap(repo => {
+    const listing = repo.paths.slice(0, many ? 150 : 300);
+    return [
+      ...many ? [`Repository "${repo.name}" (directory ${repo.directory ?? repo.name}/ in the checkout)${repo.verifyCommand ? `; each of its packages is accepted only if this passes on a clean checkout: ${repo.verifyCommand}` : ""}`] : [],
+      `Repository files (${repo.paths.length}${repo.paths.length > listing.length ? `, first ${listing.length} shown` : ""}):`,
+      ...listing.map(path => `- ${path}`), "",
+    ];
+  });
   return [
     "You are planning software work. Break the request below into work packages that independent coding agents can carry out.",
-    "You are in a read-only checkout of the repository. Read files to understand its structure, but do not modify anything and do not run commands.",
+    many ? "You are in a read-only checkout that holds one directory per repository. Read files to understand how they fit together, but do not modify anything and do not run commands."
+      : "You are in a read-only checkout of the repository. Read files to understand its structure, but do not modify anything and do not run commands.",
     "",
     `Request title: ${i.initiative.title}`,
     `Request: ${i.initiative.objective}`,
     `Workflow: ${i.workflow}`,
-    ...(i.verifyCommand ? [`Each package is accepted only if this command passes on a clean checkout: ${i.verifyCommand}`] : []),
+    ...(!many && i.verifyCommand ? [`Each package is accepted only if this command passes on a clean checkout: ${i.verifyCommand}`] : []),
     "",
-    `Repository files (${i.paths.length}${i.paths.length > listing.length ? `, first ${listing.length} shown` : ""}):`,
-    ...listing.map(path => `- ${path}`),
-    "",
+    ...sections,
     "Rules:",
     `- Return between 1 and ${i.maxPackages} packages. Use one package when the request is a single cohesive change; split only when parts are separable.`,
     "- Ids are WP-01, WP-02, and so on.",
-    '- "writable" lists the globs a package may change: repository-relative, no leading "/", no "..". Each glob must match existing files or name a new file or directory next to existing ones. Include the tests the package adds.',
+    ...many ? [
+      '- A package changes exactly one repository. Give every package a "repository" field with that repository\'s name, exactly as written above, and cover every repository listed.',
+      '- Scope globs are relative to that repository\'s root: do not include the repository directory name.',
+      '- When one repository\'s change must exist before another repository can use it (a consumer calling an API, a client of a library), make the consumer package depend on the producer package, and say in both objectives what the interface is (names, signatures, shapes), so each side can be written without seeing the other. Packages in different repositories that do not need each other should not depend on each other, so they run in parallel.',
+    ] : [],
+    '- "writable" lists the globs a package may change: repository-relative, no leading "/", no "..". Each glob must match existing files or name a new file or directory next to existing ones. Include the package\'s tests.',
     '- Keep scopes narrow and disjoint. Give shared files (package.json, index files) to one package, or make later packages depend on it.',
-    '- "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel. No cycles.',
+    '- "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel.',
     '- "acceptance" is optional and may only use: no_scope_violations, tests_pass, tests_added, no_secrets_added, contracts_untouched.',
     "- Every package needs a specific title and an objective an engineer could act on without reading the others.",
     "",
     "Reply with only a JSON object, no commentary, in this shape:",
-    '{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01","title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"]}]}',
+    `{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01",${many ? '"repository":"<repository name>",' : ""}"title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"]}]}`,
   ].join("\n");
 }
 
@@ -125,6 +149,18 @@ function harnessCommand(harness: HarnessId, prompt: string, checkout: string, st
   }
 }
 
+/** Directory names repositories get in a multi-repository checkout, in order; the prompt and the export both use them. */
+export function exportNames(names: string[]): string[] {
+  const taken = new Set<string>();
+  return names.map(name => {
+    const base = name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_") || "repo";
+    let candidate = base;
+    for (let n = 2; taken.has(candidate); n++) candidate = `${base}-${n}`;
+    taken.add(candidate);
+    return candidate;
+  });
+}
+
 /**
  * Runs an installed, authenticated coding harness headless over a scratch export of the pinned snapshot. The harness gets
  * a constructed environment (no inherited credentials beyond its own), a scratch HOME, read-only tools, and where the OS
@@ -144,11 +180,17 @@ export class HarnessPlanProposer implements PlanProposer {
     try {
       const checkout = join(root, "checkout"), state = join(root, "state");
       mkdirSync(checkout); mkdirSync(join(state, "home"), { recursive: true }); mkdirSync(join(state, "tmp"));
-      const archive = join(state, "snapshot.tar");
-      await checkedGit(input.checkoutPath, "archive", "--format=tar", "-o", archive, input.snapshot.commitSha);
-      const untar = await run("tar", ["-xf", archive, "-C", checkout]);
-      if (untar.code !== 0) throw new Error("could not export the snapshot: " + untar.stderr.trim().slice(0, 200));
-      rmSync(archive);
+      // one repository: the checkout is that repository; several: one directory per repository, named as the prompt names them
+      const directories = exportNames(input.repositories.map(r => r.repository.name));
+      const exports = input.repositories.length > 1 ? input.repositories.map((from, i) => ({ from, to: join(checkout, directories[i]) })) : [{ to: checkout, from: input }];
+      for (const { to, from } of exports) {
+        mkdirSync(to, { recursive: true });
+        const archive = join(state, "snapshot.tar");
+        await checkedGit(from.checkoutPath, "archive", "--format=tar", "-o", archive, from.snapshot.commitSha);
+        const untar = await run("tar", ["-xf", archive, "-C", to]);
+        if (untar.code !== 0) throw new Error("could not export the snapshot: " + untar.stderr.trim().slice(0, 200));
+        rmSync(archive);
+      }
       const state$ = realpathSync(state);
       const sandbox = await sandboxLauncher(state$);
       const failures: string[] = [];

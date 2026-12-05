@@ -2,7 +2,7 @@ import { DATA } from "./helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -146,13 +146,64 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
 
+  // a task across two repositories: api is changed first, and web waits for it to be integrated
+  const multi = await (async () => {
+    const repoAt = (name: string, files: Record<string, string>) => {
+      const dir = join(DATA, "multi", name); mkdirSync(join(dir, "src"), { recursive: true });
+      for (const [file, content] of Object.entries(files)) writeFileSync(join(dir, file), content);
+      const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t.test", ...args]);
+      git("init", "-q", "-b", "main"); git("add", "-A"); git("commit", "-q", "-m", "init");
+      return dir;
+    };
+    const manifest = (name: string) => JSON.stringify({ name, type: "module", scripts: { test: "node --test" } });
+    const api = await studio.registerRepository(repoAt("api", { "package.json": manifest("api"), "src/version.js": "export const v = 1;\n" }), "api", {});
+    const web = await studio.registerRepository(repoAt("web", { "package.json": manifest("web"), "src/app.js": "export const app = 1;\n" }), "web", {});
+    await studio.inspectRepository(api.id); await studio.inspectRepository(web.id);
+    const task = await studio.createInitiative("Show service health", "Add a health helper to api and show it in web", [api.id, web.id], "feature");
+    const plan = await studio.planInitiative(task.id);
+    const [producer, consumer] = plan.packages;
+    producer.spec.title = "Health helper"; consumer.spec.title = "Status panel";
+    consumer.spec.dependencies = [{ package: producer.metadata.id, kind: "artifact", condition: "integrated" }];
+    for (const [w, path, content] of [[producer, "src/health.js", "export const health = () => 'ok';\n"], [consumer, "src/status.js", "export const status = () => 'up';\n"]] as const) {
+      w.spec.execution.preferredHarness = "fixture"; w.spec.execution.fallbackHarnesses = ["fixture"];
+      w.spec.execution.fixture = { edits: [{ path, content }] }; w.spec.scope = { writable: [path], protected: [] };
+    }
+    return task;
+  })();
+
+  await t.test("a task across two repositories names the repository of each step and runs them in order", async () => {
+    await page.goto(`${base}/#/work/${multi.id}`);
+    await see(button("Approve and start"));
+    await see(page.getByText("Starts after: Health helper"));
+    assert.equal(await page.locator(".repo-chip", { hasText: "api" }).count(), 1, "the api step is labelled");
+    assert.equal(await page.locator(".repo-chip", { hasText: "web" }).count(), 1, "the web step is labelled");
+    await shot("09-two-repos-plan");
+    await button("Approve and start").click();
+    const deliver = button("Deliver changes");
+    const done = page.getByText("Delivered.", { exact: true });
+    let rounds = 0, reviewed = false;
+    for (; rounds < 6; rounds++) {
+      await Promise.race([deliver.waitFor({ state: "visible", timeout: 60_000 }), done.waitFor({ state: "visible", timeout: 60_000 })]);
+      if (await done.isVisible()) break;
+      if (!reviewed) { await see(page.locator(".repo-chip").first()); reviewed = true; await shot("10-two-repos-review"); }
+      await deliver.click();
+      await deliver.waitFor({ state: "hidden", timeout: 15_000 });
+    }
+    await see(done);
+    assert.ok(rounds >= 2, "the dependent step could only start after the first repository's change was integrated");
+    await see(page.getByText("2 of 2 steps done"));
+    await shot("11-two-repos-done");
+    const created = Object.values(studio.store.state.deliveries).filter(d => d.outcome === "created" && studio.store.state.batches[d.batchId ?? ""]?.initiativeId === multi.id);
+    assert.equal(created.length, 2, "each repository received its own delivery");
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
   await fetch(`${base}/api/initiatives/${second.id}/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
   await t.test("pages fit at common widths in both themes with the primary action fully visible", async () => {
-    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], ["settings", ""]] as const;
+    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""]] as const;
     for (const theme of THEMES) for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       for (const [hash, primary] of pages) {

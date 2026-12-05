@@ -102,7 +102,7 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
       {view === "list" ? <div className="list-rows flush">{summary.packages.map(p => {
         const wp = wpById[p.id]; const note = whyWaiting(p);
         return <button key={p.id} className="list-row as-btn" onClick={() => setOpen(p.id)} aria-label={`Open details for ${p.title}`}>
-          <span className="grow"><b>{p.title}</b>
+          <span className="grow"><b>{p.title}</b>{p.repository && <span className="chip repo-chip">{p.repository}</span>}
             <div className="muted">{firstSentence(wp?.spec.objective)}</div>
             {note && <div className="dim">{note}</div>}
           </span>
