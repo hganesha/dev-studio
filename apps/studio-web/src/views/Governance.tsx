@@ -1,3 +1,4 @@
+import { integrationLabels, type HarnessIntegrationId } from "../../../../packages/contracts/index";
 import React, { useState } from "react";
 import { useApi, useEventStream } from "../hooks";
 import { Badge, Card, Disclosure, KV, Page, plural, Tabs } from "../ui";
@@ -26,6 +27,8 @@ const RIGHT: Record<string, { label: string; tone: string }> = {
 };
 const list = (xs?: string[]) => (xs?.length ? xs.join(", ") : "none");
 
+const integrationLabel = (id: HarnessIntegrationId | null) => id ? integrationLabels[id] : undefined;
+
 export function HarnessMatrix({ harnesses }: { harnesses: any[] }) {
   return <Card pad={false}>
     <div className="card-body" style={{ paddingBottom: 4 }}>
@@ -36,14 +39,15 @@ export function HarnessMatrix({ harnesses }: { harnesses: any[] }) {
       <tbody>{harnesses.map((h) => <React.Fragment key={h.harness}>
         <tr>
           <td><b style={{ textTransform: "capitalize" }}>{h.harness}</b> {h.available ? <Badge tone="ok">Available</Badge> : <Badge tone="muted">Not installed</Badge>}
-            <div className="sub">{h.available ? `${h.version ?? ""} · ${h.integration.active ?? h.integration.fallback}` : h.unsupportedReason}</div></td>
-          {CAPABILITIES.map((c) => <td key={c.key} style={{ textAlign: "center" }} title={`${c.label}: ${h.supports?.[c.key] ? "yes" : "no"}`}>
-            {h.supports?.[c.key] ? <span className="check-ok" aria-label="yes">✓</span> : <span className="dim" aria-label="no">—</span>}</td>)}
+            <div className="sub">{h.available ? `${h.version ?? ""} · ${integrationLabel(h.integration.active ?? h.integration.preferred)}` : h.unsupportedReason}</div></td>
+          {CAPABILITIES.map((c) => <td key={c.key} style={{ textAlign: "center" }} title={c.hint}>
+            {c.key === "mcp" ? (h.surfaces?.mcp?.declared ? "Upstream supports MCP · not attached by Studio" : "No MCP support declared") :
+              h.supports?.[c.key] ? <span className="check-ok" aria-label="yes">✓</span> : <span className="dim" aria-label="no">—</span>}</td>)}
         </tr>
         <tr><td colSpan={CAPABILITIES.length + 1} style={{ borderTop: 0, paddingTop: 0 }}>
           {h.limitations?.length > 0 && <ul className="limits" aria-label={`${h.harness} limitations`}>{h.limitations.map((l: string) => <li key={l}>{l}</li>)}</ul>}
           <Disclosure summary={<span className="sub">Integration details</span>}>
-            <KV items={[["Preferred", h.integration.preferred], ["Running through", h.integration.active ?? "not available"], ["Fallback", h.integration.fallback ?? "—"],
+            <KV items={[["Preferred", integrationLabel(h.integration.preferred)], ["Running through", integrationLabel(h.integration.active) ?? "not available"], ["Fallback", integrationLabel(h.integration.fallback) ?? "—"],
               ["Session and events", `${h.session} · ${h.eventTransport}`], ["Permissions", h.permissions], ["Instructions", h.context], ["Models", h.modelSelection],
               ["Sign-in", h.auth?.ok ? "OK" : h.auth?.detail ?? "—"]]} />
           </Disclosure>

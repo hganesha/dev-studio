@@ -6,12 +6,14 @@ Local-first developer edition of the specification. The local supervisor analyse
 npm install
 npm start            # builds the Studio UI, then serves UI + API on http://127.0.0.1:8080
 npm test             # unit, integration and end-to-end tests
-npm run conformance  # 14 adapter conformance checks (harness + runtime contracts)
-npm run demo         # drives the node-service scenario through the API
+npm run conformance  # harness and runtime adapter conformance checks
+npm run demo         # runs the node-service scenario on native fixture.acp, including approval and steering
 npm run cli -- help  # CLI over the same API
 ```
 
 Requires Node ≥ 20 and git. Docker, the harness CLIs and cloud runners are optional. When they are missing, the platform tells you so and does not fake success (see *Honest capability gaps*).
+
+Harness components in `registries/components/03-harnesses.yaml` select an integration per harness. The defaults are `integration: auto` and `protocol: cli`. Codex uses App Server when the executing runtime has Codex 0.171 or later and its App Server command is available. To force an integration for live checks, set `DEVSTUDIO_HARNESS_INTEGRATION=codex:exec,claude:cli`. To exercise ACP on the verified fixture, set `DEVSTUDIO_HARNESS_PROTOCOL=fixture:acp`. The standalone demo selects ACP automatically and prints the workspace containing its evidence. Set `B` to an existing Studio API URL to run the demo using that server's settings.
 
 ## Try it in the Studio
 

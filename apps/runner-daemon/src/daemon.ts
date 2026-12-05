@@ -45,6 +45,8 @@ async function main() {
   const reg = {
     ...discovered,
     platform: jobPlatform,
+    // The host inventory says nothing about the binaries inside a job-specific image.
+    integrationProbes: jobRuntime === "docker" ? undefined : discovered.integrationProbes,
     ...(jobRuntime ? { jobTransport: "pull-v1", runtimes: [jobRuntime] } : {}),
     ...(jobRuntime === "docker" ? { capacity: { cpu: Number(dockerCpu) || discovered.capacity.cpu, memoryGB: Math.floor(Number(dockerMem) / 1024 ** 3) || discovered.capacity.memoryGB, diskGB: discovered.capacity.diskGB } } : {}),
     runnerId: flags.id ?? `daemon-${hostname()}`,

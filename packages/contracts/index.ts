@@ -245,7 +245,8 @@ export interface WorkPackage {
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
-      fixture?: { edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
+      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean };
+        edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
         recordPrompt?: { prompt?: string; task?: string } };
     };
@@ -491,6 +492,33 @@ export interface ScopeConflict { a: string; b: string; kind: "path" | "protected
 
 // ───────────────────────── Agent / skill / capability (§4.1) ─────────────────────────
 export type HarnessId = "codex" | "claude" | "opencode" | "pi" | "fixture";
+export const integrationLabels = {
+  "claude.cli": "Streaming CLI (claude -p --output-format stream-json) · Agent SDK planned",
+  "claude.agent-sdk": "Claude Agent SDK (planned)",
+  "claude.acp": "Claude ACP (planned)",
+  "codex.app-server": "App Server (JSON-RPC)",
+  "codex.exec": "Headless CLI (codex exec --json)",
+  "opencode.cli": "Headless CLI (opencode run --format json) · OpenCode server planned",
+  "opencode.acp": "OpenCode ACP (planned)",
+  "pi.cli": "CLI (pi --mode json -p) · Pi RPC planned",
+  "fixture.cli": "Fixture RPC (stdio JSONL)",
+  "fixture.acp": "Scripted ACP fixture (stdio JSON-RPC)",
+} as const;
+export type HarnessIntegrationId = keyof typeof integrationLabels;
+
+export interface HarnessSettings {
+  integration: "auto" | HarnessIntegrationId;
+  protocol: "cli" | "acp" | "auto";
+}
+
+export interface LaunchDescriptor {
+  readonly v: 1;
+  readonly harness: HarnessId;
+  readonly integrationId: HarnessIntegrationId;
+  readonly requirement: "auto" | "required";
+  readonly expectedVersion?: string;
+  readonly contextDigest: string;
+}
 export interface AgentSpec { role: string; harness: HarnessId; model?: string; skills: string[]; capabilities: string[] }
 export interface SkillSpec {
   id: string;
@@ -613,6 +641,7 @@ export interface EnvironmentComponent {
   kind: "EnvironmentComponent";
   metadata: { id: string; version: string; category: ComponentCategory; lifecycle: ComponentLifecycle; provenance: string; description?: string };
   spec: {
+    harnessSettings?: HarnessSettings;
     provides: string[];
     /** concrete versions this component can materialize, newest last not required */
     versions: string[];
@@ -785,6 +814,7 @@ export interface RunnerRegistration {
   poolId: string;
   platform: Platform;
   runtimes: RuntimeKind[];
+  integrationProbes?: Partial<Record<HarnessIntegrationId, { ok: boolean; at: string; detail?: string; version?: string }>>;
   installedComponents: ComponentRef[];
   cachedImages: string[];
   capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number };
@@ -823,7 +853,7 @@ export interface EnvironmentLease {
   status: "active" | "expired" | "released" | "superseded";
 }
 
-export interface ReadinessResult { probe: string; ok: boolean; detail: string; durationMs: number; unsupported?: boolean }
+export interface ReadinessResult { blocking?: boolean; probe: string; ok: boolean; detail: string; durationMs: number; unsupported?: boolean }
 
 // ───────────────────────── Runtime adapter (§19) ─────────────────────────
 export interface RuntimeCapabilities { runtime: RuntimeKind; available: boolean; reason?: string; isolation: string[]; platform: Platform }
@@ -848,7 +878,7 @@ export interface ExecutionPolicy { network: string; allowPaths: string[]; denyPa
 export interface EnforcementReport { enforced: string[]; unsupported: string[]; boundary: string }
 export interface HydrationBundle { contextBundle: AgentContextBundle; instructionFiles: Record<string, string> }
 export interface HydrationResult { files: string[] }
-export interface LaunchSpec { remoteHarness?: { harness: HarnessId; context: AgentContextBundle }; command: string; args: string[]; env: Record<string, string>; cwd: string; stdin?: string; keepStdinOpen?: boolean }
+export interface LaunchSpec { remoteHarness?: { harness: HarnessId; context: AgentContextBundle; launchDescriptor?: LaunchDescriptor }; command: string; args: string[]; env: Record<string, string>; cwd: string; stdin?: string; keepStdinOpen?: boolean }
 export interface ProcessHandle { pid: number; runtimeId: string }
 export interface RuntimeStatus { alive: boolean; detail: string }
 export interface CheckpointRef { checkpointId: string; artifact: ArtifactRef }
@@ -872,7 +902,10 @@ export interface HarnessCapabilities {
   harness: HarnessId;
   available: boolean;
   version?: string;
-  integration: { preferred: string; active: string | null; fallback: string };
+  integration: { preferred: HarnessIntegrationId; active: HarnessIntegrationId | null; fallback: HarnessIntegrationId | null };
+  surfaces: Record<"mcp" | "acp" | "skills" | "subagents", {
+    declared: boolean; attached: boolean; probe?: { ok: boolean; at: string; detail?: string };
+  }>;
   session: string;
   eventTransport: string;
   permissions: string;
@@ -954,7 +987,7 @@ export interface CodingHarnessAdapter {
   events(session: SessionHandle, cursor?: number): AsyncIterable<AgentEvent>;
   inspect(session: SessionHandle): Promise<SessionStatus>;
   respondToApproval(requestId: string, decision: ApprovalDecision): Promise<void>;
-  steer(session: SessionHandle, instruction: string): Promise<void>;
+  steer(session: SessionHandle, instruction: string, interrupt?: boolean): Promise<void>;
   pendingInteractions?(session: SessionHandle): AgentInteraction[];
   respond?(session: SessionHandle, requestId: string, response: AgentInteractionResponse): Promise<void>;
   cancel(session: SessionHandle): Promise<void>;
@@ -964,6 +997,7 @@ export interface CodingHarnessAdapter {
 
 // ───────────────────────── Execution (§26, §29) ─────────────────────────
 export interface ExecutionRequest {
+  readonly launchDescriptor?: LaunchDescriptor;
   executionId: string;
   initiativeId: string;
   workPackageRef: VersionedRef;
@@ -986,6 +1020,10 @@ export interface ExecutionAttempt {
   planId: string;
   initiativeId: string;
   harness: HarnessId;
+  integration?: { id: HarnessIntegrationId; requested: HarnessIntegrationId | "auto"; reason: string; binaryVersion?: string;
+    protocolVersion?: number; agentInfo?: { name: string; version?: string } };
+  /** Latest advertised command list for each ACP session in this attempt, including child sessions. */
+  availableCommands?: Record<string, { name: string; description: string; input?: { hint: string } }[]>;
   state: ExecutionState;
   idempotencyKey: string;
   environmentId?: string;
@@ -1107,6 +1145,11 @@ export interface ExecutionEvidence {
   scopeValidation: VerificationResult;
   acceptanceValidation: VerificationResult;
   resourceUsage: ResourceUsage;
+  /** ACP context occupancy and inclusive cost are snapshots. The root's reported cost covers its entire tree. */
+  acpUsage?: {
+    sessions: { sessionId: string; parentSessionId?: string; used: number; size: number; cost?: { amount: number; currency: string } }[];
+    totalCost?: { amount: number; currency: string };
+  };
   eventLedgerRef: string;
   /** The task brief the agent received and the prompt revisions that produced it. */
   brief?: { ref: string; promptRefs: PromptRef[]; /** the task-brief variant chosen at dispatch */ variant?: string };

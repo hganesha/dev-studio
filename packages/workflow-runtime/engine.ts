@@ -1,3 +1,6 @@
+// wave1-A: resolve integrations against the runtime that will execute the descriptor.
+import { resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
+import { probeHarnessIntegrations } from "../runner-transport/integration-probes.ts";
 import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
 import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
 import { git, STAGE_ALL } from "../common/fsutil.ts";
@@ -39,7 +42,7 @@ interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeH
 
 export interface EngineDeps {
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
-  harnesses: Record<HarnessId, CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }>; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
+  harnesses: HarnessRegistry; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
   verifyTree: VerifyTree;
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
   /** Prompt revisions (the Studio overlay); the seeds in git when absent. */
@@ -397,7 +400,7 @@ export class WorkflowEngine {
       if (staging.staged.length) this.emit("skill.staged", ex, { paths: staging.staged });
       if (this.skillsBlocked(ex, plan, skills, staging.blocked, env)) return;
     }
-    if (ex.harness === "fixture" && pp.runtime !== "native") throw new Error("fixture requires the native host runner");
+
     if (checkpoint?.currentDiff && wp.spec.output !== "report") {
       const r = await this.d.workspaces.applyPatch(ws, checkpoint.currentDiff);
       this.emit("agent.checkpoint.created", ex, { restored: opts.checkpointId, ...r });
@@ -445,8 +448,15 @@ export class WorkflowEngine {
 
     // 3 ── readiness
     this.envTo(env, "Verifying");
-    const harness = live.harness;
-    const runnerPreflight = await remote?.preflight(runtime, ex.harness);
+    // wave1-A: freeze the actual version and rendered context before the worker accepts the job.
+    const probes = remote ? await remote.probeIntegrations(runtime, ex.harness) :
+      await probeHarnessIntegrations(this.d.harnesses, ex.harness, runtime);
+    const settings = this.d.factory.registry.get("harness." + ex.harness)?.spec.harnessSettings;
+    const { descriptor, integration, available } = selectIntegration(ex.harness, settings, probes, digestOf(bundle));
+    this.d.store.mutate(() => { ex.integration = integration; });
+    if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
+    const harness = live.harness = resolveHarnessAdapter(this.d.harnesses, ex.harness, descriptor.integrationId);
+    const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor);
     const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);
     const readiness = await runReadinessProbes({ graph: compiled.graph, registry: this.d.factory.registry, runtime, originalRepoPath: repo.path, harnessAuthenticated: auth });
     const lease0 = { leaseId: "-", executionId: ex.executionId } as EnvironmentLease;
@@ -454,7 +464,7 @@ export class WorkflowEngine {
     const allChecks = [...readiness, ...pre.checks];
     const readinessRef = this.d.artifacts.putJson(allChecks);
     this.d.store.mutate(() => { env.readiness = allChecks; });
-    const failed = allChecks.filter((c) => !c.ok);
+    const failed = allChecks.filter((c) => !c.ok && c.blocking !== false);
     if (failed.length) throw new Error(`readiness probes failed: ${failed.map((f) => `${f.probe} (${f.detail})`).join("; ")}`);
     this.envTo(env, "Ready");
     this.emit("environment.verified", ex, { probes: allChecks.length, unsupported: allChecks.filter((c) => c.unsupported).length }, { artifactRefs: [readinessRef.uri] });
@@ -469,7 +479,9 @@ export class WorkflowEngine {
     live.timers.push(setInterval(() => { try { this.d.leases.renew(lease.leaseId, ex.executionId); } catch { /* surfaced at write time */ } }, 60_000));
 
     // 5 ── launch harness
+    // wave1-A
     const request: ExecutionRequest = {
+      launchDescriptor: descriptor,
       executionId: ex.executionId, initiativeId: plan.initiativeId, workPackageRef: { id: wp.metadata.id, revision: wp.metadata.revision },
       agent: { role: "engineer", harness: ex.harness, skills: (wp.spec.skillLock ?? wp.spec.skills.flatMap(id => {
         const skill = this.d.factory.registry.skill(id);
@@ -480,7 +492,7 @@ export class WorkflowEngine {
       contextBundleRef: contextRef, policyRef, budget: { timeoutMinutes: wp.spec.execution.timeoutMinutes, maxAttempts: wp.spec.execution.maxAttempts }, checkpointRef: opts.checkpointId,
     };
     const launch = remote ? { command: "", args: [], env: {}, cwd: ws.path, keepStdinOpen: runnerPreflight?.interactive,
-      remoteHarness: { harness: ex.harness, context: bundle } } :
+      remoteHarness: { harness: ex.harness, context: bundle, launchDescriptor: descriptor } } :
       await harness.prepare(bundle, runtime);
     if (live.cancelled) throw new Error("execution cancelled before launch");
     this.envTo(env, "Running");
@@ -491,7 +503,7 @@ export class WorkflowEngine {
     this.exTo(ex, "Running", { sessionId: session.sessionId, interactive: session.interactive, pid: session.pid });
     const tierNote = ex.modelTier ? ` · ${ex.modelTier.tier} tier, model ${ex.modelTier.model ?? "default"}${ex.modelTier.effort ? `, effort ${ex.modelTier.effort}` : ""}` : "";
     this.wpTo(plan.id, wp.metadata.id, "Running", `${ex.harness} session ${session.sessionId}${tierNote}`);
-    this.emit("agent.execution.started", ex, { harness: ex.harness, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt,
+    this.emit("agent.execution.started", ex, { harness: ex.harness, integration: descriptor.integrationId, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt,
       ...(ex.modelTier && { tier: ex.modelTier.tier, model: ex.modelTier.model ?? null, effort: ex.modelTier.effort ?? null, escalated: !!ex.modelTier.escalated,
         ...(ex.modelTier.ignored && { tierIgnored: ex.modelTier.ignored }), ...(ex.modelTier.source && { tierSource: ex.modelTier.source }),
         ...(ex.modelTier.sourceId && { tierSourceId: ex.modelTier.sourceId }) }) }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
@@ -502,13 +514,29 @@ export class WorkflowEngine {
     }, wp.spec.execution.timeoutMinutes * 60_000);
     live.timers.push(agentTimer);
 
+    // wave1-A: the ACP adapter normalizes cumulative cost and per-session context occupancy.
+    let acpUsage: ExecutionEvidence["acpUsage"];
     let lastError: string | undefined; let exitText = "";
     const skillObserver = skills?.observer([ws.path, "/workspace"]); // wave1-B3
     for await (const e of harness.events(session)) {
       skillObserver?.see(e); // wave1-B3
       const actor = { type: "agent" as const, identity: ex.executionId, harness: ex.harness };
-      if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text }, { actor });
-      else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text }, { actor });
+      // wave1-A: ACP metadata belongs to this session and carries child attribution through the ledger.
+      const data = e.data as { sessionId?: string; availableCommands?: NonNullable<ExecutionAttempt["availableCommands"]>[string];
+        acpUsage?: ExecutionEvidence["acpUsage"]; agentInfo?: NonNullable<ExecutionAttempt["integration"]>["agentInfo"]; protocolVersion?: number } | undefined;
+      if (descriptor.integrationId === "fixture.acp") {
+        if (data?.acpUsage && (e.type === "completed" || e.type === "error")) acpUsage = data.acpUsage;
+        if (e.type === "session.started") this.d.store.mutate(() => {
+          Object.assign(integration, { protocolVersion: data?.protocolVersion, agentInfo: data?.agentInfo });
+        });
+        if (data?.sessionId && data.availableCommands) {
+          const { sessionId, availableCommands } = data;
+          this.d.store.mutate(() => { ex.availableCommands = { ...ex.availableCommands, [sessionId]: availableCommands }; });
+        }
+      }
+      const metadata = descriptor.integrationId === "fixture.acp" || e.type === "session.started" ? { data: e.data } : {};
+      if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
+      else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "approval.requested") this.emit("agent.approval.requested", ex, e, { actor });
       else if (e.type === "interaction.requested") {
         const request = e.data as AgentInteraction;
@@ -516,13 +544,13 @@ export class WorkflowEngine {
       }
       else if (e.type === "interaction.resolved") this.emit("agent.interaction.resolved", ex, e.data, { actor });
       else if (e.type === "environment.expansion.requested") void this.handleAgentExpansion(ex, e, ws.path);
-      else if (e.type === "error") { lastError = e.text; this.emit("agent.message", ex, { level: "error", text: e.text }, { actor }); }
+      else if (e.type === "error") { lastError = e.text; this.emit("agent.message", ex, { level: "error", text: e.text, ...metadata }, { actor }); }
       else if (e.type === "completed") exitText = e.text ?? "";
-      else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type }, { actor });
+      else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type, ...metadata }, { actor });
     }
     clearTimeout(agentTimer);
     const status = await harness.inspect(session);
-    if (live.cancelled) {
+    if (live.cancelled || status.state === "cancelled") {
       if (remote) await remote.sync(runtime, ws.baseline).catch(() => {});
       await this.checkpointAndRelease(ex, wp, plan, env, ws, live, "cancelled");
       this.exTo(ex, ex.state === "Interrupted" ? "Interrupted" : "Cancelled");
@@ -569,15 +597,17 @@ export class WorkflowEngine {
     const preview = scope.passed && acc.result.passed && status.state === "completed" && !live.cancelled && wp.spec.checks?.preview
       ? await capturePreview(verification, wp.spec.checks.preview) : undefined;
     const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
-    const version = runnerPreflight?.version ?? (await harness.discover()).version;
+    const version = integration.binaryVersion ?? runnerPreflight?.version;
     const evidence: ExecutionEvidence = {
       executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
-      contextDigest: digestOf(bundle), environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
+      contextDigest: descriptor.contextDigest, environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
       policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
       testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
       buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_secrets_added"))],
       scopeValidation: scope, acceptanceValidation: acc.result,
+      // wave1-A
+      ...(acpUsage && { acpUsage }),
       resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
       eventLedgerRef: `ledger://${ex.executionId}`,
       brief: { ref: briefRef, promptRefs: renderedBrief.promptRefs, ...(ex.dispatchOptions?.briefVariant && { variant: ex.dispatchOptions.briefVariant }) },
@@ -710,7 +740,8 @@ export class WorkflowEngine {
   }
 
   // ───────── steering / cancel / resume / expansion ─────────
-  async steer(executionId: string, instruction: string, by = "studio-user") {
+  // wave1-A: an ACP interruption waits for the open turn before sending the steering prompt.
+  async steer(executionId: string, instruction: string, by = "studio-user", interrupt = false) {
     const ex = this.d.store.state.executions[executionId];
     const live = this.live.get(executionId);
     if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
@@ -718,7 +749,7 @@ export class WorkflowEngine {
     const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (await live.harness.discover()).supports.steer);
     if (canSteer) {
       if (!live.session!.interactive && live.runtimeAdapter instanceof PullRuntimeAdapter) await live.runtimeAdapter.steer(live.runtime!, instruction);
-      else await live.harness.steer(live.session!, instruction);
+      else await live.harness.steer(live.session!, instruction, interrupt);
     }
     const delivery = canSteer ? "live" : "next-attempt";
     this.d.store.mutate(() => {

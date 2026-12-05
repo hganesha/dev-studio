@@ -5,12 +5,13 @@ import type { AgentEvent } from "../../packages/contracts/index.ts";
 /** OpenCode adapter (HAR-04). Preferred: server/SDK. Active fallback: headless `opencode run`. */
 export const opencodeAdapter = () => new CliHarnessAdapter({
   id: "opencode", binary: "opencode", versionArgs: ["--version"],
+  declaredSurfaces: ["mcp", "acp", "skills", "subagents"],
   capabilities: {
-    integration: { preferred: "OpenCode server / SDK", fallback: "Headless CLI (opencode run --format json)" },
+    integration: { preferred: "opencode.cli", fallback: null },
     session: "Session", eventTransport: "SDK / event stream", permissions: "Permission rules", context: "Agents / config (AGENTS.md)",
     modelSelection: "Multiple providers", customTools: "Plugins / MCP",
     limitations: [HEADLESS_NOTE],
-    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"], credentialFiles: [".local/share/opencode/auth.json"],
   buildArgs: (prompt) => ["run", "--format", "json", prompt],

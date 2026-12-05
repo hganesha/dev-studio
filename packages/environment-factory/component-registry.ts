@@ -17,6 +17,7 @@ function normalize(raw: any): EnvironmentComponent {
     kind: "EnvironmentComponent",
     metadata: { id: raw.id, version: raw.specVersion ?? "1.0.0", category: raw.category, lifecycle: raw.lifecycle ?? "certified", provenance: raw.provenance ?? "registries/components (seed)", description: raw.description },
     spec: {
+      ...(raw.harnessSettings && { harnessSettings: raw.harnessSettings }),
       provides: raw.provides ?? [raw.id],
       versions: (raw.versions ?? ["1.0.0"]).map(String),
       defaultVersion: raw.defaultVersion,

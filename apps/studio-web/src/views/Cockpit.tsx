@@ -213,7 +213,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
 
           <Card><Disclosure summary="Technical details">
             <div className="grid g2">
-              <KV items={[["Execution", <span className="mono">{ex.executionId}</span>], ["Agent", ex.harness], ["Session", <span className="mono">{ex.sessionId ?? "—"}</span>], ["Started", `${time(ex.startedAt)} (${ago(ex.startedAt)})`], ["Finished", ex.endedAt ? time(ex.endedAt) : "—"], ["Plan", <span className="mono">{ex.planId}</span>]]} />
+              <KV items={[["Execution", <span className="mono">{ex.executionId}</span>], ["Agent", ex.harness], ["Session", <span className="mono">{[ex.sessionId, ex.integration?.id].filter(Boolean).join(" · ") || "—"}</span>], ["Started", `${time(ex.startedAt)} (${ago(ex.startedAt)})`], ["Finished", ex.endedAt ? time(ex.endedAt) : "—"], ["Plan", <span className="mono">{ex.planId}</span>]]} />
               <KV items={[
                 ["Environment", detail.environment ? <>{detail.environment.environmentId} <Badge>{detail.environment.state}</Badge> r{detail.environment.revision}</> : "—"],
                 ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId}${ex.placement?.environmentId ? ` · environment ${ex.placement.environmentId}` : ""}` : "—"],

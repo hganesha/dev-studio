@@ -16,8 +16,9 @@ class FixtureHarnessAdapter extends CliHarnessAdapter {
   constructor() {
     super({
       id: "fixture", binary: process.execPath, versionArgs: ["--version"],
+      declaredSurfaces: ["acp", "subagents"],
       capabilities: {
-        integration: { preferred: "Fixture RPC (stdio JSONL)", fallback: "Fixture RPC (stdio JSONL)" },
+        integration: { preferred: "fixture.cli", fallback: null },
         session: "Session", eventTransport: "JSONL", permissions: "Platform policy only", context: ".devstudio/context.json",
         modelSelection: "None (deterministic script)", customTools: "None",
         supports: { steer: true, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },

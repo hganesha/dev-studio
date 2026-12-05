@@ -6,7 +6,7 @@ import { CodexAppSession } from "./app-server.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import { renderCodexReportPrompt } from "../../packages/prompts/index.ts";
 import type {
-  AgentContextBundle, AgentEvent, AgentInteractionResponse, ApprovalDecision, HarnessExecutionRequest, RuntimeAdapter, RuntimeHandle, SessionHandle,
+  AgentContextBundle, AgentEvent, AgentInteractionResponse, ApprovalDecision, EnvironmentLease, HarnessExecutionRequest, RuntimeAdapter, RuntimeHandle, SessionHandle,
 } from "../../packages/contracts/index.ts";
 
 /**
@@ -18,7 +18,16 @@ export function codexTierArgs(context?: AgentContextBundle): string[] {
   return [...(model ? ["-c", `model=${JSON.stringify(model)}`] : []), ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : [])];
 }
 
+type CodexIntegrationId = "codex.app-server" | "codex.exec";
+
+/** Studio uses App Server from the first supported Codex CLI release. */
+export function codexSupportsAppServer(version?: string) {
+  const parsed = version?.match(/^(\d+)\.(\d+)(?:\.|$)/);
+  return !!parsed && (Number(parsed[1]) > 0 || Number(parsed[2]) >= 171);
+}
+
 interface CodexOptions {
+  integrationId?: CodexIntegrationId;
   mockProviderUrl?: string;
   approvalCommands?: string[];
 }
@@ -37,17 +46,42 @@ class CodexCliAdapter extends CliHarnessAdapter {
     }
   }
 
+  forIntegration(integrationId: CodexIntegrationId): CodexCliAdapter {
+    if (this.options.integrationId === integrationId) return this;
+    return codexAdapter({ ...this.options, integrationId });
+  }
+
   async discover(force = false) {
     const capabilities = await super.discover(force);
-    const [major, minor] = (capabilities.version ?? "").split(".").map(Number);
-    const appServer = capabilities.available && (major > 0 || major === 0 && minor >= 171);
-    if (!appServer) return capabilities;
+    if (!capabilities.available || this.options.integrationId === "codex.exec") return capabilities;
+    if (!codexSupportsAppServer(capabilities.version)) {
+      if (!this.options.integrationId) return capabilities;
+      return {
+        ...capabilities, available: false, integration: { ...capabilities.integration, active: null },
+        unsupportedReason: `codex.app-server requires Codex CLI >= 0.171, observed ${capabilities.version}`,
+      };
+    }
     return {
       ...capabilities,
       integration: { ...capabilities.integration, active: capabilities.integration.preferred },
       supports: { ...capabilities.supports, steer: true, approvals: true },
       supportsUserReplies: true,
     };
+  }
+
+  async preflight(lease: EnvironmentLease, runtime: RuntimeHandle) {
+    const preflight = await super.preflight(lease, runtime);
+    // Base preflight tests binary presence inside Docker. Check that binary's protocol floor too,
+    // independently of anything installed on the controller or worker host.
+    if (runtime.runtime === "docker" && this.options.integrationId === "codex.app-server") {
+      const executable = preflight.checks.find(check => check.probe === "codex.executable");
+      const version = executable?.detail.match(/\d+\.\d+\.\d+/)?.[0];
+      const ok = !!executable?.ok && codexSupportsAppServer(version);
+      preflight.checks.push({ probe: "codex.app-server", ok, durationMs: 0,
+        detail: `requires Codex CLI >= 0.171, observed ${version ?? "unavailable"}` });
+      preflight.ok &&= ok;
+    }
+    return preflight;
   }
 
   authStatus(runtime?: RuntimeHandle) {
@@ -59,7 +93,9 @@ class CodexCliAdapter extends CliHarnessAdapter {
       throw new Error("Codex review requires the native runtime’s read-only sandbox");
     }
     const { mockProviderUrl, approvalCommands } = this.options;
-    const interactive = runtime.runtime === "docker" || (await this.discover()).supportsUserReplies;
+    const interactive = this.options.integrationId
+      ? this.options.integrationId === "codex.app-server"
+      : runtime.runtime === "docker" || (await this.discover()).supportsUserReplies;
     const launch = await super.prepare(context, runtime);
     if (mockProviderUrl) launch.env = {};
     if (runtime.runtime === "native") {
@@ -112,7 +148,13 @@ class CodexCliAdapter extends CliHarnessAdapter {
   }
 
   async start(request: HarnessExecutionRequest, adapter: RuntimeAdapter) {
-    if (!request.launch.keepStdinOpen) {
+    const descriptor = request.execution.launchDescriptor;
+    const interactive = descriptor ? descriptor.integrationId === "codex.app-server" : !!request.launch.keepStdinOpen;
+    if (descriptor && (descriptor.harness !== this.id || descriptor.integrationId !== this.options.integrationId ||
+        interactive !== !!request.launch.keepStdinOpen)) {
+      throw new Error("Codex launch does not match its negotiated integration");
+    }
+    if (!interactive) {
       return { ...await super.start(request, adapter), interactive: false };
     }
     const session = new CodexAppSession(request, adapter);
@@ -162,11 +204,12 @@ class CodexCliAdapter extends CliHarnessAdapter {
 
 export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter({
   id: "codex", binary: "codex", versionArgs: ["--version"],
+  declaredSurfaces: ["mcp", "skills", "subagents"],
   capabilities: {
-    integration: { preferred: "App Server (JSON-RPC)", fallback: "Headless CLI (codex exec --json)" },
+    integration: { preferred: "codex.app-server", fallback: "codex.exec" },
     session: "Thread", eventTransport: "Structured RPC / JSONL", permissions: "Sandbox / approval policy", context: "Instructions / config (AGENTS.md)",
     modelSelection: "Supported OpenAI models", customTools: "Supported integrations (MCP)",
-    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["OPENAI_API_KEY", "CODEX_API_KEY"], credentialFiles: [".codex/auth.json"],
   buildArgs: (prompt, cwd, runtime, context) => {
@@ -193,4 +236,4 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     if (j.type === "turn.completed") return [{ type: "message", at, text: "turn completed", data: j.usage }];
     return [{ type: "raw", at, text: j.type, data: j }];
   },
-}, options);
+}, { ...options, integrationId: options.integrationId ?? (options.mockProviderUrl ? "codex.app-server" : undefined) });

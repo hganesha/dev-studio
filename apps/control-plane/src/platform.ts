@@ -31,7 +31,8 @@ import { scanRepository } from "../../../packages/repository-intelligence/scanne
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
 import { branchName, browseLocalFolders, sourceOptions, taskSelections } from "../../../packages/repository-intelligence/selection.ts";
-import { createHarnessRegistry } from "../../../adapters/harness-common/registry.ts";
+import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
+import { createHarnessRegistry, integrationChoice, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
 import { keepLockedBundles } from "../../../packages/skills/lock.ts";
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
@@ -83,7 +84,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const dockerInfo = dockerCaps.available ? await run("docker", ["info", "--format", "{{.NCPU}} {{.MemTotal}}"]) : undefined;
   const [dockerCpu, dockerMemory] = (dockerInfo?.stdout ?? "").trim().split(" ").map(Number);
   const localDocker: RunnerRegistration | undefined = dockerCaps.available ? {
-    ...local, runnerId: local.runnerId + "-docker", platform: dockerCaps.platform, runtimes: ["docker"], installedComponents: [],
+    ...local, runnerId: local.runnerId + "-docker", platform: dockerCaps.platform, runtimes: ["docker"], installedComponents: [], integrationProbes: undefined,
     capacity: { cpu: dockerCpu || local.capacity.cpu, memoryGB: Math.floor(dockerMemory / 1024 ** 3) || local.capacity.memoryGB, diskGB: local.capacity.diskGB },
     networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"],
   } : undefined;
@@ -135,8 +136,29 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const groupsResumed: Promise<string[]> = opts.reconcile === false ? Promise.resolve([]) : integration.resumeGroups().catch(() => []);
 
   async function harnessAvailability(force = false): Promise<Record<HarnessId, HarnessCapabilities>> {
-    const out: any = {};
-    for (const [id, h] of Object.entries(harnesses)) out[id] = { ...(await (h as any).discover(force)), auth: (h as any).authStatus() };
+    const out = {} as Record<HarnessId, HarnessCapabilities & { auth: { ok: boolean; detail: string } }>;
+    const ids = Object.keys(harnesses) as HarnessId[];
+    if (force || !local.integrationProbes) {
+      const results = await Promise.all(ids.map(id => probeHarnessIntegrations(harnesses, id)));
+      store.mutate(() => { local.integrationProbes = Object.assign({}, ...results); });
+    }
+    const probes = local.integrationProbes!;
+    await Promise.all(ids.map(async id => {
+      const base = harnesses[id];
+      const caps = await base.discover(force);
+      try {
+        const { available, integration } = integrationChoice(id, registry.get("harness." + id)?.spec.harnessSettings, probes);
+        const active = available && caps.integration.active !== integration.id ? resolveHarnessAdapter(harnesses, id, integration.id) : base;
+        const selected = active === base ? caps : await active.discover(force);
+        out[id] = available ? { ...selected, auth: active.authStatus() } : {
+          ...caps, available: false, integration: { ...caps.integration, active: null },
+          unsupportedReason: integration.reason, auth: base.authStatus(),
+        };
+      } catch (error) {
+        out[id] = { ...caps, available: false, integration: { ...caps.integration, active: null },
+          unsupportedReason: error instanceof Error ? error.message : String(error), auth: base.authStatus() };
+      }
+    }));
     return out;
   }
 
