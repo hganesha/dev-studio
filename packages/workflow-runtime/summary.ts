@@ -26,6 +26,8 @@ export interface InitiativeSummary {
   packages: PackageSummary[];
   planId?: string;
   delivery?: { outcome: string; detail: string; ref?: string };
+  /** Packages this task's delivery put on a registry. */
+  published?: { name: string; version: string; registry: string }[];
 }
 
 export interface SummaryDeps {
@@ -84,8 +86,10 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   const latestDelivery = Object.values(state.deliveries)
     .filter((d) => d.outcome !== "rolled-back" && d.batchId && batches.some((b) => b.id === d.batchId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   const delivery = latestDelivery ? { outcome: latestDelivery.outcome, detail: latestDelivery.detail, ref: latestDelivery.ref } : undefined;
+  const published = Object.values(state.deliveries).filter(d => d.package?.state === "published" && d.outcome === "created" && d.batchId && batches.some(b => b.id === d.batchId))
+    .map(d => ({ name: d.package!.name, version: d.package!.version, registry: d.package!.registry }));
   const out = (stage: Stage, headline: string, nextAction: NextAction | null, attention: AttentionItem[]): InitiativeSummary =>
-    ({ ...base, stage, headline, nextAction, attention, progress, packages, planId: plan.id, delivery });
+    ({ ...base, stage, headline, nextAction, attention, progress, packages, planId: plan.id, delivery, ...(published.length && { published }) });
 
   if (!plan.approved) {
     return out("plan", `${packages.length} step${packages.length === 1 ? "" : "s"} planned. Nothing runs until you approve.`,

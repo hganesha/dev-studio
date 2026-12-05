@@ -7,6 +7,8 @@ import { resolve, basename } from "node:path";
 import type { HarnessId, Initiative, PlanEvidenceRevision, PlanEvidenceSource, Repository, RepositoryKnowledge, RepositorySnapshot, RkpOptions, RkpScannerFinding,
   RkpScannerRunIndex, RunnerRegistration, RuntimeKind, RuntimeAdapter, HarnessCapabilities } from "../../../packages/contracts/index.ts";
 import { DATA_DIR, ROOT, ensureDir, checkedGit, git, run } from "../../../packages/common/fsutil.ts";
+import { matchesAny } from "../../../packages/common/glob.ts";
+import { validateTarget } from "../../../packages/integration-engine/registry.ts";
 import { digestOf, newId, nowIso } from "../../../packages/common/canonical.ts";
 import { OperationalStore } from "../../../packages/persistence/store.ts";
 import { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
@@ -319,6 +321,53 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return plan;
   }
 
+  /** The package a repository declares at the commit a step starts from, if any. */
+  async function packageAtBaseline(repositoryId: string, commit: string) {
+    const repo = store.state.repositories[repositoryId];
+    const shown = repo ? await git(repo.path, "show", `${commit}:package.json`) : undefined;
+    if (!shown || shown.code) return undefined;
+    try { const m = JSON.parse(shown.stdout) as { name?: string; version?: string; private?: boolean }; return { name: m.name, version: m.version, private: Boolean(m.private) }; }
+    catch { return undefined; }
+  }
+
+  /**
+   * Choose, before the plan is approved, whether a step's repository is published as a package when it is delivered.
+   * Returns what would be published and whether the credential is available on this server (never its value).
+   */
+  async function setPublishing(planId: string, packageId: string, publish: { registry: string; tokenEnv?: string; tag?: string } | null, by = "studio-user") {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
+    if (plan.approved) throw new Error("Publishing is chosen before the plan is approved. Make a new plan to change it.");
+    if (wp.spec.repositories.length !== 1) throw new Error("Publishing is set on steps that change one repository");
+    const source = wp.spec.repositories[0];
+    if (publish) {
+      validateTarget(publish);
+      const found = await packageAtBaseline(source.id, source.baseline);
+      if (!found?.name) throw new Error("This repository has no package.json with a name at its root, so there is no package to publish");
+      if (found.private) throw new Error("package.json is marked private, so it cannot be published");
+      if (wp.spec.scope.protected.some(glob => glob === "package.json" || glob === "**")) throw new Error("package.json is off limits for this step, but the step has to raise the version");
+    }
+    store.mutate(() => {
+      if (!publish) { delete wp.spec.publish; return; }
+      wp.spec.publish = { registry: publish.registry.replace(/\/+$/, ""), ...(publish.tokenEnv && { tokenEnv: publish.tokenEnv }), ...(publish.tag && { tag: publish.tag }) };
+      // the step has to raise the version, so it may change package.json
+      if (!matchesAny("package.json", wp.spec.scope.writable)) wp.spec.scope.writable.push("package.json");
+    });
+    ledger.emitEvent({ eventType: "plan.package.publishing", initiativeId: plan.initiativeId, workPackageId: packageId, actor: { type: "human", identity: by },
+      payload: { planId, registry: publish?.registry ?? null } });
+    return publishing(planId, packageId);
+  }
+
+  async function publishing(planId: string, packageId: string) {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
+    const source = wp.spec.repositories[0];
+    const found = wp.spec.repositories.length === 1 ? await packageAtBaseline(source.id, source.baseline) : undefined;
+    const tokenEnv = wp.spec.publish?.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
+    return { publish: wp.spec.publish ?? null, eligible: Boolean(found?.name) && !found?.private && wp.spec.repositories.length === 1, editable: !plan.approved,
+      package: found?.name ? { name: found.name, version: found.version } : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]) };
+  }
+
   // ───────── conformance fixtures ─────────
   async function bootstrapFixtures(names = ["node-service", "customer-platform", "python-app", "conflicting-deps", "swift-app", "legacy-dotnet", "empty-repo"]) {
     const root = ensureDir(resolve(dataDir, "repos"));
@@ -410,5 +459,5 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       if (!repo) throw new Error("unknown repository");
       return sourceOptions(repo, branch);
     },
-    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
+    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, setPublishing, publishing, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
 }

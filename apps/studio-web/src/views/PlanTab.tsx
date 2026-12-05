@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
-import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, KV, Segmented, Table, time } from "../ui";
+import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, Field, KV, Segmented, Table, time } from "../ui";
 import type { ExecutionPlan, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
@@ -15,6 +15,39 @@ export const packageTone = (state: string) =>
   : ["Failed", "Blocked", "ApprovalRequired", "Interrupted", "RepairRequired", "IntegrationQueued"].includes(state) ? "attention" : "neutral";
 
 const firstSentence = (s?: string) => (s ?? "").split(/(?<=[.!?])\s/)[0];
+
+interface PublishingView { publish: { registry: string; tokenEnv?: string; tag?: string } | null; eligible: boolean; editable: boolean; package: { name: string; version?: string } | null; tokenEnv: string; tokenSet: boolean }
+
+/** Choose whether this step's repository is published as a package once delivered. Only before the plan is approved. */
+function PublishSection({ planId, pkgId, reload }: { planId: string; pkgId: string; reload: () => void }) {
+  const [info, error, load] = useApi<PublishingView>(`/plans/${planId}/packages/${pkgId}/publishing`);
+  const { busy, run } = useAction();
+  const [registry, setRegistry] = useState(""), [tokenEnv, setTokenEnv] = useState(""), [tag, setTag] = useState("");
+  const [edit, setEdit] = useState(false);
+  if (error || !info) return null;
+  const current = info.publish;
+  if (!info.eligible && !current) return null; // no package.json with a name here, or a step across repositories: nothing to offer
+  const after = () => { setEdit(false); load(); reload(); };
+  return <section><h4 style={{ marginTop: 0 }}>Publish as a package</h4>
+    {current && !edit && <>
+      <p style={{ marginTop: 0 }}>When this is delivered, <b>{info.package?.name}</b> is published to <span className="mono">{current.registry}</span>{current.tag ? <> (tag <span className="mono">{current.tag}</span>)</> : null}. The step raises the version{info.package?.version ? <> (now {info.package.version})</> : null}; it is published after every repository in the task has been delivered, and taken down again if the delivery is undone.</p>
+      {!info.tokenSet && <div className="warnbox">The credential variable <span className="mono">{current.tokenEnv ?? info.tokenEnv}</span> is not set on this server, so delivery will stop before anything is delivered. Set it, then deliver.</div>}
+      {info.editable && <div className="row gap"><Btn small onClick={() => { setRegistry(current.registry); setTokenEnv(current.tokenEnv ?? ""); setTag(current.tag ?? ""); setEdit(true); }}>Change</Btn>
+        <Btn small kind="ghost" busy={busy === "Stop publishing"} onClick={() => run("Stop publishing", () => api(`/plans/${planId}/packages/${pkgId}/publishing`, undefined, "DELETE"), after)}>Don’t publish</Btn></div>}
+    </>}
+    {!current && !edit && <>
+      <p className="muted" style={{ marginTop: 0 }}>Off. {info.package?.name ? <>This repository is the package <b>{info.package.name}</b>{info.package.version ? ` (${info.package.version})` : ""}. </> : null}Publish it so steps that depend on this one can install the new version.</p>
+      {info.editable ? <Btn small onClick={() => setEdit(true)}>Publish this package…</Btn> : <p className="dim">Publishing is chosen before the plan is approved.</p>}
+    </>}
+    {edit && <div className="stack">
+      <Field label="Registry address" hint="An npm-compatible registry you control. Nothing is published anywhere else."><input aria-label="Registry address" value={registry} onChange={e => setRegistry(e.target.value)} placeholder="https://registry.example.com/" /></Field>
+      <Field label="Credential variable" hint={<>The name of the server environment variable that holds the token (the token itself is never entered here). Default <span className="mono">{info.tokenEnv}</span>.</>}><input aria-label="Credential variable" value={tokenEnv} onChange={e => setTokenEnv(e.target.value)} placeholder={info.tokenEnv} /></Field>
+      <Field label="Tag (optional)" hint="Leave empty for latest."><input aria-label="Tag" value={tag} onChange={e => setTag(e.target.value)} /></Field>
+      <div className="row gap"><Btn kind="primary" disabled={!registry.trim()} busy={busy === "Save publishing"} onClick={() => run("Save publishing", () => api(`/plans/${planId}/packages/${pkgId}/publishing`, { registry: registry.trim(), tokenEnv: tokenEnv.trim() || undefined, tag: tag.trim() || undefined }, "PUT"), after)}>Save</Btn>
+        <Btn kind="ghost" onClick={() => setEdit(false)}>Cancel</Btn></div>
+    </div>}
+  </section>;
+}
 
 function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, close }: {
   pkg: PackageSummary; wp?: WorkPackage; plan: any; planId: string; overrides: Overrides; summaryId: string; reload: () => void; go: (to: string) => void; close: () => void;
@@ -40,6 +73,7 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
           <div className="col">{wp.spec.acceptance.map((a: string) => <span key={a}>✓ {checkLabel(a)}</span>)}</div>
         </section>
       </>}
+      {wp && <PublishSection planId={planId} pkgId={pkg.id} reload={reload} />}
       {waitsFor.length > 0 && <p className="muted">Waits for: {waitsFor.join(", ")}</p>}
       {ready && !ready.ready && pkg.state === "Planned" && <div className="warnbox">{ready.reasons.map((r: string) => <div key={r}>{r}</div>)}</div>}
       {attempts.length > 0 && <section><h4 style={{ marginTop: 0 }}>Attempts</h4>

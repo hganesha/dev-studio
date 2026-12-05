@@ -55,6 +55,7 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
       <h2 style={{ margin: 0 }}>Delivered</h2>
       <p style={{ marginTop: 6 }}>{summary.delivery.detail}{summary.delivery.ref && <> · <span className="mono">{summary.delivery.ref.split("@")[0]}</span></>}</p>
     </div>}
+    {summary.published?.length ? <div className="note" role="status" aria-label="Published packages"><b>Published:</b> {summary.published.map(p => <span key={p.name + p.version} className="chip"><span className="mono">{p.name}@{p.version}</span></span>)} <span className="dim">to {[...new Set(summary.published.map(p => p.registry))].join(", ")}</span></div> : null}
     {!mine.length && !currentGroup && summary.stage !== "done" && <Card><Empty>Nothing has been delivered yet. When the steps are reviewed, use “Deliver changes” above.</Empty></Card>}
     {currentGroup && <Card title="Delivering together" extra={<span className="dim">{ago(currentGroup.updatedAt)}</span>}>
       <DeliveryGroupCard group={currentGroup}>

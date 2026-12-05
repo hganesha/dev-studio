@@ -115,6 +115,11 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
   app.post("/api/plans/:id/approve", wrap(async (req) => { p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by); return planView(req.params.id); }));
+  // publishing a step's repository as a package: chosen before approval, never carries a credential value
+  app.get("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.publishing(req.params.id, req.params.pkg)));
+  app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
+    { registry: req.body?.registry, tokenEnv: req.body?.tokenEnv || undefined, tag: req.body?.tag || undefined }, req.studioIdentity?.id)));
+  app.delete("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg, null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
   app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {

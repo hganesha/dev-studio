@@ -29,6 +29,8 @@ export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" 
     ...(ctx.workspaceLayout?.length ? ["", "## Workspace layout",
       "This workspace holds several repositories side by side, one directory each. Run commands from the right directory; the paths in your scope below already include the directory.",
       ...ctx.workspaceLayout.map(item => `- ${item.dir}/ — repository ${item.repository} (${item.access === "write" ? "you may change it" : "read-only: work that is already merged, here so you can build and test against it; do not change it"})`)] : []),
+    ...(wp.publish ? ["", "## Publishing",
+      `After this change is delivered, this repository's package is published to ${wp.publish.registry}. The version in package.json must be one that has not been published: raise it (semantic versioning: patch for fixes, minor for new features, major for breaking changes) as part of this change. Do not publish anything yourself.`] : []),
     "", "## Scope", "Writable:", ...wp.scope.writable.map((g) => `- ${g}`), "Protected (do not modify):", ...wp.scope.protected.map((g) => `- ${g}`),
     ...((wp.skillLock ?? []).length ? ["", "## Approved procedures", ...wp.skillLock!.flatMap(skill =>
       [`### ${skill.id}@${skill.version} (${skill.digest})`, ...skill.procedure.map((step, i) => `${i + 1}. ${step}`)])] : []),

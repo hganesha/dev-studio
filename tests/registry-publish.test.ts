@@ -137,6 +137,8 @@ test("a delivered package reaches the registry, and the next step is told which 
     assert.deepEqual([record.package!.name, record.package!.version, record.package!.state], ["api", "1.0.1", "published"]);
     assert.match(record.detail, /published api@1\.0\.1/);
     assert.equal(JSON.stringify(studio.store.state).includes(TOKEN), false, "the credential is never stored");
+    const summary = (await app.inject({ method: "GET", url: `/api/initiatives/${ini.id}/summary` })).json<any>();
+    assert.deepEqual(summary.published, [{ name: "api", version: "1.0.1", registry: registry.url }], "the task summary says what was published");
 
     const second = await studio.engine.dispatch(plan.id, consumer.metadata.id, { network: "approved-registry" });
     await waitFor(() => finished(studio, second.executionId), 120_000);
