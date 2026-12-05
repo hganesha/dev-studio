@@ -192,9 +192,12 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     const latest = new Map<string, string>();
     for (const e of queued.sort((a, b) => a.attempt - b.attempt)) latest.set(e.workPackageId, e.changeSetId!);
     const groups = new Map<string, string[]>();
+    const add = (repo: string, change: string) => { if (!req.body.repositoryId || req.body.repositoryId === repo) groups.set(repo, [...(groups.get(repo) ?? []), change]); };
     for (const [id, change] of latest) {
-      const repo = plan.packages.find(w => w.metadata.id === id)!.spec.repositories[0].id;
-      if (!req.body.repositoryId || req.body.repositoryId === repo) groups.set(repo, [...(groups.get(repo) ?? []), change]);
+      // a step that ran in a shared workspace is delivered as one change per repository it changed
+      const parts = Object.values(S().changeSets).filter(c => c.derivedFrom === change && c.repositoryId);
+      if (parts.length) for (const part of parts) add(part.repositoryId!, part.id);
+      else add(plan.packages.find(w => w.metadata.id === id)!.spec.repositories[0].id, change);
     }
     if (!groups.size) throw new Error("no verified change sets awaiting integration");
     const batches = [...groups.values()].map(changes => p.integration.enqueue(ini, changes));

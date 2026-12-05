@@ -216,7 +216,11 @@ export class WorkflowEngine {
    * integrated code (a dependency in a different repository). Undefined for the ordinary one-repository step.
    */
   private sharedMembers(wp: WorkPackage, plan: ExecutionPlan, primary: RepositorySnapshot, mounts: Map<string, { commit: string; sourcePath: string }>): CompositeMember[] | undefined {
-    if (wp.spec.repositories.length === 1 && !mounts.size) return undefined;
+    // Workflow-specific checks (migration, conversion, performance, audit…) name files and run commands from the repository root,
+    // which a shared workspace moves into a subdirectory. Those steps keep working one repository at a time.
+    const specialised = Object.keys(wp.spec.checks ?? {}).length > 0;
+    if (wp.spec.repositories.length === 1 && (!mounts.size || specialised)) return undefined;
+    if (specialised) throw new Error("a step that changes several repositories together cannot use workflow-specific checks; split it into one step per repository");
     const s = this.d.store.state;
     const task = s.initiatives[plan.initiativeId];
     const dirs = repositoryDirectories((task?.repositoryIds ?? wp.spec.repositories.map(r => r.id)).map(id => ({ id, name: s.repositories[id]?.name ?? id })));

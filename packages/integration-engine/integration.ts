@@ -12,6 +12,8 @@ import { validateScope } from "../verification-engine/verify.ts";
 import type { PullRequestPublisher, PullRequestTarget } from "./github.ts";
 import { approvedPlanDigest } from "../planning-engine/supervisor.ts";
 import { matchesAny } from "../common/glob.ts";
+import { scopeIn } from "../common/scope.ts";
+import { buildComposite, inSharedWorkspace, type CompositeMember } from "../workspace-manager/composite.ts";
 
 export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-report">;
 
@@ -32,25 +34,81 @@ export class IntegrationEngine {
   private origin(id: string, initiativeId: string) {
     const s = this.store.state;
     const change = s.changeSets[id];
+    // a change that came out of a shared workspace is one repository's share of a larger result; the evidence vouches for the whole
+    const whole = change?.derivedFrom ? s.changeSets[change.derivedFrom] : change;
     const execution = s.executions[change?.executionId];
     const plan = s.plans[execution?.planId];
-    const wp = plan?.packages.find(w => w.metadata.id === change?.workPackageId);
-    if (!wp || !plan.approved || !change.commit || !execution.workspaceId || execution.initiativeId !== initiativeId ||
-        execution.state !== "Succeeded" || !execution.evidenceRef || execution.changeSetId !== id ||
+    const planned = plan?.packages.find(w => w.metadata.id === change?.workPackageId);
+    // the directories the run actually used say where each repository's scope lives, whatever the plan recorded
+    const used = execution?.workspaceMembers;
+    const wp = planned && used && planned.spec.repositories.length > 1
+      ? { ...planned, spec: { ...planned.spec, repositories: planned.spec.repositories.map(r => ({ ...r, dir: used.find(m => m.repositoryId === r.id)?.dir ?? r.dir })) } }
+      : planned;
+    if (!wp || !plan.approved || !change.commit || !whole?.commit || !execution.workspaceId || execution.initiativeId !== initiativeId ||
+        execution.state !== "Succeeded" || !execution.evidenceRef || execution.changeSetId !== whole.id || whole.executionId !== change.executionId ||
         s.packageStates[packageKey(plan.id, wp.metadata.id)]?.state !== "IntegrationQueued") {
       throw new Error("missing queued, verified change set");
     }
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
-    const repo = s.repositories[wp.spec.repositories[0].id];
+    const repo = s.repositories[change.repositoryId ?? wp.spec.repositories[0].id];
+    if (!repo || !wp.spec.repositories.some(r => r.id === repo.id)) throw new Error("the change belongs to a repository that is not part of this step");
     if (repo.readOnly || wp.spec.output === "report") throw new Error("report-only work cannot be integrated");
     const environment = s.environments[execution.environmentId ?? ""];
     const evidence = this.artifacts.getJson<ExecutionEvidence>(execution.evidenceRef);
     if (!evidence?.acceptanceValidation.passed || !evidence.scopeValidation.passed || evidence.executionId !== execution.executionId ||
-        evidence.resultCommit !== change.commit || evidence.sourceBaseline !== change.baseline ||
+        evidence.resultCommit !== whole.commit || evidence.sourceBaseline !== whole.baseline ||
         evidence.environmentDigest !== environment?.compiled?.lock?.environmentDigest ||
         environment?.runtimeImageId && evidence.imageDigest !== environment.runtimeImageId ||
         digestOf(evidence.serviceImageDigests ?? {}) !== digestOf(environment?.runtimeServiceImages ?? {})) throw new Error("change set does not match verified evidence");
-    return { change, execution, wp, repo, environment: environment!, workspace: join(dirname(this.store.path), "workspaces", execution.workspaceId) };
+    const workspaces = join(dirname(this.store.path), "workspaces");
+    const workspace = change.derivedFrom ? join(workspaces, `${execution.workspaceId}.members`, change.memberDir ?? "") : join(workspaces, execution.workspaceId);
+    return { change, whole, execution, wp, repo, environment: environment!, workspace };
+  }
+
+  /** Every repository's share of a shared-workspace step has to be delivered before the step counts as delivered. */
+  private partsDelivered(change: { id: string; derivedFrom?: string }) {
+    if (!change.derivedFrom) return true;
+    const s = this.store.state;
+    return Object.values(s.changeSets).filter(part => part.derivedFrom === change.derivedFrom)
+      .every(part => Object.values(s.batches).some(batch => batch.changeSetIds.includes(part.id) && batch.state === "published"));
+  }
+
+  /** A checkout that contains `commit` of a repository: a snapshot, an integration candidate, or the repository itself. */
+  private async locate(repositoryId: string, commit: string): Promise<string> {
+    const s = this.store.state;
+    const candidates = [
+      ...Object.values(s.snapshots).filter(x => x.repositoryId === repositoryId && x.commitSha === commit && x.sourcePath).map(x => x.sourcePath!),
+      ...Object.values(s.batches).filter(b => b.repositoryId === repositoryId && (b.validatedHead === commit || b.acceptedHead === commit) && b.candidatePath).map(b => b.candidatePath!),
+      ...Object.values(s.batches).filter(b => b.destinationRepositoryId === repositoryId && (b.validatedHead === commit || b.acceptedHead === commit) && b.candidatePath).map(b => b.candidatePath!),
+      s.repositories[repositoryId]?.path,
+    ].filter(Boolean) as string[];
+    for (const path of candidates) if (existsSync(path) && (await git(path, "cat-file", "-e", `${commit}^{commit}`)).code === 0) return path;
+    throw new Error(`the code of ${s.repositories[repositoryId]?.name ?? repositoryId} at ${commit.slice(0, 8)} is no longer available to check against`);
+  }
+
+  /**
+   * How a step is checked on the combined tree. An ordinary step is checked in the repository on its own. A step that built against
+   * another repository's code is checked the same way, in a shared workspace: this repository at the candidate, the step's other
+   * repositories as the step left them, and mounted upstream code as it was integrated.
+   */
+  private async checkOn(item: ReturnType<IntegrationEngine["origin"]>, scratch: string, head: string): Promise<{ source: string; commit: string; command?: string; cleanup?: string }> {
+    const { wp, execution, repo, whole } = item;
+    const recorded = execution.workspaceMembers;
+    if (!recorded?.length) return { source: scratch, commit: head, command: wp.spec.verifyCommand };
+    const s = this.store.state;
+    const parts = Object.values(s.changeSets).filter(part => part.derivedFrom === whole.id);
+    const members: CompositeMember[] = [];
+    for (const member of recorded) {
+      if (member.repositoryId === repo.id) { members.push({ ...member, commit: head, sourcePath: scratch }); continue; }
+      const sibling = member.access === "write" ? parts.find(part => part.repositoryId === member.repositoryId) : undefined;
+      members.push(sibling
+        ? { ...member, commit: sibling.commit!, sourcePath: join(dirname(this.store.path), "workspaces", `${execution.workspaceId}.members`, sibling.memberDir ?? member.dir) }
+        : { ...member, sourcePath: await this.locate(member.repositoryId, member.commit) });
+    }
+    const path = join(ensureDir(join(dirname(this.store.path), "integration")), `check-${newId("CHK")}`);
+    const built = await buildComposite(path, members);
+    const command = inSharedWorkspace(wp, { repositoryId: repo.id, commit: built.commit }, members).spec.verifyCommand;
+    return { source: built.path, commit: built.commit, command, cleanup: path };
   }
 
   /**
@@ -138,32 +196,39 @@ export class IntegrationEngine {
         const changed = await git(scratch, "diff", "--name-only", "--no-renames", "-z", base, head);
         if (changed.code) throw new Error(changed.stderr);
         const paths = changed.stdout.split("\0").filter(Boolean);
-        const scope = { writable: items.flatMap(i => i.wp.spec.scope.writable), protected: [] };
+        const scope = { writable: items.flatMap(i => scopeIn(i.wp, i.repo.id).writable), protected: [] };
         const first = items[0].wp;
         const review = validateScope({ ...first, spec: { ...first.spec, scope } }, paths);
-        const protectedPath = paths.find(path => !items.some(i => matchesAny(path, i.wp.spec.scope.writable) &&
-          !matchesAny(path, i.wp.spec.scope.protected)));
+        const protectedPath = paths.find(path => !items.some(i => matchesAny(path, scopeIn(i.wp, i.repo.id).writable) &&
+          !matchesAny(path, scopeIn(i.wp, i.repo.id).protected)));
         step("review", review.passed && !protectedPath, protectedPath ? `protected path: ${protectedPath}` : "combined path scope");
         if (!review.passed || protectedPath) throw new Error("combined tree failed scope review");
-        for (const { wp, environment, execution, change } of items) {
-          const commands = wp.spec.verifyCommand ? [wp.spec.verifyCommand] : [];
-          const workflows = wp.spec.acceptance.flatMap(id => changeVerifiers.has(id) ? [{ id, verify: changeVerifiers.get(id)! }] : []);
-          if (!commands.length && !workflows.length) throw new Error(`missing aggregate check for ${wp.metadata.id}`);
-          for (const command of commands) {
-            const check = await this.verify(scratch, head, environment, command);
-            const evidence = this.artifacts.putJson({ batchId, head, executionId: execution.executionId, command,
-              environmentDigest: environment.compiled.lock!.environmentDigest, ...check });
-            step("validate", check.code === 0, `${wp.metadata.id}: exit ${check.code} (${evidence.uri})`);
-            if (check.code) { this.store.mutate(() => { batch.state = "failed"; }); return batch; }
-          }
-          for (const workflow of workflows) {
-            const check = await workflow.verify(wp, {
-              source: scratch, baseline: change.baseline, candidate: head, artifacts: this.artifacts,
-              run: (commit, command, overlay) => this.verify(scratch!, commit, environment, command, overlay),
-            });
-            step("validate", check.passed, `${wp.metadata.id} ${workflow.id}: ${check.detail}${check.evidence ? ` (${check.evidence.uri})` : ""}`);
-            if (!check.passed) { this.store.mutate(() => { batch.state = "failed"; }); return batch; }
-          }
+        for (const item of items) {
+          const { environment, execution, change } = item;
+          const mine = scopeIn(item.wp, item.repo.id);
+          // acceptance checks look at this repository's change only, so they see its own scope
+          const wp = item.wp.spec.repositories.length > 1 ? { ...item.wp, spec: { ...item.wp.spec, scope: mine, repositories: item.wp.spec.repositories.filter(r => r.id === item.repo.id) } } : item.wp;
+          const check = await this.checkOn(item, scratch, head);
+          try {
+            const commands = check.command ? [check.command] : [];
+            const workflows = wp.spec.acceptance.flatMap(id => changeVerifiers.has(id) ? [{ id, verify: changeVerifiers.get(id)! }] : []);
+            if (!commands.length && !workflows.length) throw new Error(`missing aggregate check for ${wp.metadata.id}`);
+            for (const command of commands) {
+              const outcome = await this.verify(check.source, check.commit, environment, command);
+              const evidence = this.artifacts.putJson({ batchId, head, executionId: execution.executionId, command,
+                environmentDigest: environment.compiled.lock!.environmentDigest, ...outcome });
+              step("validate", outcome.code === 0, `${wp.metadata.id}: exit ${outcome.code} (${evidence.uri})`);
+              if (outcome.code) { this.store.mutate(() => { batch.state = "failed"; }); return batch; }
+            }
+            for (const workflow of workflows) {
+              const result = await workflow.verify(wp, {
+                source: scratch, baseline: change.baseline, candidate: head, artifacts: this.artifacts,
+                run: (commit, command, overlay) => this.verify(scratch!, commit, environment, command, overlay),
+              });
+              step("validate", result.passed, `${wp.metadata.id} ${workflow.id}: ${result.detail}${result.evidence ? ` (${result.evidence.uri})` : ""}`);
+              if (!result.passed) { this.store.mutate(() => { batch.state = "failed"; }); return batch; }
+            }
+          } finally { if (check.cleanup) rmSync(check.cleanup, { recursive: true, force: true }); }
         }
         const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path) : undefined;
         delivery = await this.prepareDelivery(batch, scratch, head, base, strategy, branch, target);
@@ -207,7 +272,8 @@ export class IntegrationEngine {
         batch.state = "published";
         batch.pendingDelivery = undefined;
         s.deliveries[delivery.id] = delivery;
-        for (const { execution, wp } of items) {
+        for (const { execution, wp, change } of items) {
+          if (!this.partsDelivered(change)) continue; // the step's other repositories are still to be delivered
           this.advancePackage(execution.planId, wp.metadata.id, "Integrated", "integration batch validated");
           this.advancePackage(execution.planId, wp.metadata.id, "Delivered", "delivery recorded");
         }
@@ -475,7 +541,9 @@ export class IntegrationEngine {
 
   private legacyRepository(batch: IntegrationBatch) {
     const s = this.store.state;
-    const execution = s.executions[s.changeSets[batch.changeSetIds[0]]?.executionId];
+    const change = s.changeSets[batch.changeSetIds[0]];
+    if (change?.repositoryId) return change.repositoryId;
+    const execution = s.executions[change?.executionId];
     return s.plans[execution?.planId]?.packages.find(w => w.metadata.id === execution.workPackageId)?.spec.repositories[0]?.id;
   }
 

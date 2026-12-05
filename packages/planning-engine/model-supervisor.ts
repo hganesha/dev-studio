@@ -108,6 +108,7 @@ export class ModelSupervisor implements PiSupervisor {
     // one step over several repositories: each repository keeps its own baseline and check, and the combined check runs each in its directory
     if (spans) {
       const members = item.repositoryIds!.map(id => ({ template: templates[indexOf(id)], dir: dirs[indexOf(id)] }));
+      if (members.some(({ template: t }) => Object.keys(t.spec.checks ?? {}).length)) throw new Error("this kind of work has its own checks per repository, so it cannot be one step across repositories");
       w.spec.repositories = members.map(({ template: t, dir }) => ({ ...structuredClone(t.spec.repositories[0]), dir, ...(t.spec.verifyCommand && { verifyCommand: t.spec.verifyCommand }) }));
       w.spec.verifyCommand = compositeCommand(members.map(({ template: t, dir }) => ({ dir, command: t.spec.verifyCommand })));
     }
