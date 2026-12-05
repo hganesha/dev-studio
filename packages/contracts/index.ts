@@ -259,6 +259,8 @@ export interface WorkflowChecks {
   byRepository?: Record<string, Omit<WorkflowChecks, "byRepository" | "migrationOrder">>;
 }
 export interface Initiative {
+  /** opt in to model-assisted decomposition into several work packages (change-producing workflows only) */
+  decompose?: boolean;
   workflow?: Workflow;
   checks?: WorkflowChecks;
   rkp?: RkpOptions;
@@ -622,7 +624,13 @@ export interface HarnessCapabilities {
   context: string;
   modelSelection: string;
   customTools: string;
+  /**
+   * `resume` means the provider continues its own session from a stored reference. It is false for every adapter that
+   * restores work from the portable checkpoint instead, which is how the engine resumes today.
+   */
   supports: Record<"steer" | "resume" | "approvals" | "cancel" | "structuredEvents" | "mcp", boolean>;
+  /** Plain-language limits of the active integration that a capability flag cannot express. Shown in Governance. */
+  limitations?: string[];
   unsupportedReason?: string;
   supportsUserReplies?: boolean;
 }

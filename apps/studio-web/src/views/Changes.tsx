@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
-import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, short } from "../ui";
+import { Badge, Card, CheckMark, checkLabel, Disclosure, Empty, KV, Loading, plural, short, Verdict } from "../ui";
 import type { PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
@@ -20,7 +20,10 @@ function StepChange({ exec, title, startOpen }: { exec: any; title: string; star
   const [diff, setDiff] = useState("");
   useEffect(() => { setDiff(""); const ref = d?.changeSet?.diffRef; if (ref) api<string>(`/artifacts/${hexOf(ref)}`).then((t) => setDiff(typeof t === "string" ? t : JSON.stringify(t, null, 2))).catch(() => setDiff("(diff unavailable)")); }, [d?.changeSet?.diffRef]);
   const ev = d?.evidence;
-  const checks: any[] = ev ? [...ev.scopeValidation.checks.slice(0, 6), ...ev.acceptanceValidation.checks] : [];
+  // passing per-file scope checks are noise; a failing one is shown with the other checks
+  const scopeChecks: any[] = ev?.scopeValidation.checks ?? [];
+  const scopeBad = scopeChecks.filter((c) => !c.passed);
+  const checks: any[] = ev ? [...ev.acceptanceValidation.checks, ...scopeBad] : [];
   const files: string[] = d?.changeSet?.changedFiles ?? [];
   const failed = checks.filter(c => !c.passed).length;
   return <details className="card step-change" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
@@ -32,7 +35,13 @@ function StepChange({ exec, title, startOpen }: { exec: any; title: string; star
       {ev && <Badge tone={failed ? "attention" : "done"}>{failed ? `${failed} check${failed > 1 ? "s" : ""} failed` : "All checks passed"}</Badge>}
     </summary>
     {open && (!d ? <Loading /> : <div className="stack" style={{ paddingTop: 12 }}>
+      {checks.length > 0 && <Verdict tone={failed ? "attention" : "done"}>{failed
+        ? <><b>{plural(failed, "check")} failed</b> out of {checks.length}. This change should not ship as it is.</>
+        : <><b>All {checks.length} checks passed.</b> The platform ran them itself and did not rely on the agent's report.</>}</Verdict>}
       {checks.length > 0 && <div className="stack" style={{ gap: 6 }}>{checks.map((c: any, i: number) => <div key={i}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b> <span className="dim">{c.detail}</span></div>)}</div>}
+      {scopeChecks.length > scopeBad.length && <Disclosure summary={`${plural(scopeChecks.length - scopeBad.length, "file")} within the allowed scope`}>
+        {scopeChecks.filter((c) => c.passed).map((c, i) => <div key={i} style={{ marginBottom: 4 }}><CheckMark check={c} /> <span className="mono">{c.name}</span></div>)}
+      </Disclosure>}
       {d.changeSet ? <>
         <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
         {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}

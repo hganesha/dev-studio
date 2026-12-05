@@ -48,8 +48,8 @@ const commands: Record<string, [string, () => Promise<void>]> = {
     for (const c of r.graph.conflicts ?? []) console.log(`⚠ ${c.kind}: ${c.message ?? c.capability}`);
     for (const a of r.graph.pendingApprovals ?? []) console.log(`⏸ approval required: ${a.capability} (${a.reason ?? a.classification})`);
   }],
-  initiative: ["initiative <title> --repos id1,id2 [--workflow name] [--checks-file verification.json] [--test command] [--preview-path path --preview-build command] [--probe command --expected-failure text]", async () => out(await call("POST", "/initiatives", {
-    title: pos[0], objective: flags.objective ?? pos[0], repositoryIds: list(flags.repos) ?? [], workflow: flags.workflow,
+  initiative: ["initiative <title> --repos id1,id2 [--workflow name] [--decompose] [--checks-file verification.json] [--test command] [--preview-path path --preview-build command] [--probe command --expected-failure text]", async () => out(await call("POST", "/initiatives", {
+    title: pos[0], objective: flags.objective ?? pos[0], repositoryIds: list(flags.repos) ?? [], workflow: flags.workflow, decompose: flags.decompose && flags.decompose !== "false" ? true : undefined,
     checks: flags["checks-file"] ? JSON.parse(readFileSync(flags["checks-file"], "utf8")) :
       { test: flags.test, probe: flags.probe, expectedFailure: flags["expected-failure"], testFiles: list(flags["test-files"]),
         preview: flags["preview-path"] ? { path: flags["preview-path"], build: flags["preview-build"] } : undefined },

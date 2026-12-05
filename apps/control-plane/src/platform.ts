@@ -22,6 +22,8 @@ import { createTreeVerifier } from "../../../packages/verification-engine/runtim
 import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
+import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
+import { HarnessPlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
 import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
@@ -96,6 +98,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
+  const decomposer = new ModelSupervisor(supervisor, new HarnessPlanProposer());
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id) });
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
@@ -162,9 +165,10 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
 
   // ───────── planning ─────────
   async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
-      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown) {
+      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean) {
     if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
     if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
+    if (decompose !== undefined && typeof decompose !== "boolean") throw new Error("decompose must be true or false");
     validateChecks(checks);
     const rkp = validateRkpOptions(rkpOptions);
     const { sources, target } = taskSelections(requestedSources, requestedTarget, repositoryIds);
@@ -175,7 +179,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
       throw new Error("verification inputs must reference repositories in this initiative");
     }
-    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target,
+    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target, ...decompose ? { decompose } : {},
       repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const };
     store.mutate((s) => { s.initiatives[ini.id] = ini; });
     return ini;
@@ -193,7 +197,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       }
       repos.push({ repo, profile: snapshot.profile ?? profile, snapshot });
     }
-    const proposed = await supervisor.plan({ initiative: ini, repos, availability: await harnessAvailability() });
+    const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability() });
     for (const work of proposed.packages) {
       const source = work.spec.repositories[0];
       const selected = ini.sources?.[source.id];
