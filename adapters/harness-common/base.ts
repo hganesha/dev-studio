@@ -14,6 +14,11 @@ import { newId, nowIso } from "../../packages/common/canonical.ts";
 export const SESSION_RETENTION = 20;
 export const PORTABLE_RESUME_NOTE = "Resume restores work from the portable checkpoint, not the provider's own session.";
 export const HEADLESS_NOTE = "Headless: cannot ask for approval; actions outside the pre-approved set are refused.";
+/**
+ * Failure reason when a harness ends its turn as cancelled or interrupted although Studio did not ask it to. Only a
+ * Studio-requested cancel yields a cancelled session; this one is an ordinary failure that is verified and may be retried.
+ */
+export const AGENT_CANCELLED_TURN = "the agent cancelled its own turn";
 
 interface Session { handle: SessionHandle; runtime: RuntimeHandle; adapter: RuntimeAdapter; events: AgentEvent[]; waiters: (() => void)[]; done: boolean; status: SessionStatus["state"]; log: string[]; collected: boolean; retired: boolean }
 

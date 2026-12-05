@@ -16,7 +16,8 @@ import { pollJobs, RunnerWorker } from "../apps/runner-daemon/src/worker.ts";
 import { checkedGit, run } from "../packages/common/fsutil.ts";
 import { packageKey } from "../packages/persistence/store.ts";
 import { FINDINGS_VERIFIER } from "../packages/verification-engine/workflows.ts";
-import type { AgentInteraction, ExecutionAttempt } from "../packages/contracts/index.ts";
+import { CodexAppSession } from "../adapters/harness-codex/app-server.ts";
+import type { AgentEvent, AgentInteraction, ExecutionAttempt, HarnessExecutionRequest, RuntimeAdapter } from "../packages/contracts/index.ts";
 
 const formatQuestion = { id: "format", header: "Format", question: "Which output format should I use?", options: [
   { label: "Plain text (Recommended)", description: "Use a simple text file." }, { label: "Markdown", description: "Use a Markdown file." },
@@ -59,6 +60,38 @@ test("read-only Codex reviews steer, accept replies and deliver verified finding
 test("isolated Docker Codex reviews steer, accept replies and deliver verified findings", {
   skip: process.env.DEVSTUDIO_TEST_CODEX_DOCKER !== "1", timeout: 300_000,
 }, t => exerciseInteractions(t, "docker", "review"));
+
+// Needs no Codex binary: a scripted App Server peer behind a fake duplex runtime.
+test("Codex App Server fails a turn Codex interrupted on its own; only a Studio cancel is cancelled", async () => {
+  for (const studioCancel of [false, true]) {
+    let line!: (stream: "stdout" | "stderr", text: string) => void;
+    let exit!: (code: number | null) => void;
+    let exited = false;
+    const send = (message: object) => queueMicrotask(() => line("stdout", JSON.stringify(message)));
+    const interrupted = () => send({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "interrupted" } } });
+    const runtime = {
+      launch: async (_rt: unknown, _spec: unknown, onLine: typeof line, onExit: typeof exit) => { line = onLine; exit = onExit; return { pid: 1, runtimeId: "rt" }; },
+      writeInput: async (_rt: unknown, text: string | null) => {
+        if (text === null) { if (!exited) { exited = true; queueMicrotask(() => exit(0)); } return; }
+        const { id, method } = JSON.parse(text);
+        const result = method === "thread/start" ? { thread: { id: "thread-1" } } : method === "turn/start" ? { turn: { id: "turn-1" } } : {};
+        if (id !== undefined) send({ id, result });
+        if (method === "turn/interrupt") interrupted();
+      },
+      terminate: async () => { if (!exited) { exited = true; exit(null); } },
+    } as unknown as RuntimeAdapter;
+    const request = { execution: {}, launch: {}, runtime: { runtime: "native", workspacePath: "/repo" },
+      context: { renderedBrief: { text: "Do the work" } } } as unknown as HarnessExecutionRequest;
+    const session = new CodexAppSession(request, runtime);
+    await session.start();
+    if (studioCancel) await session.cancel();
+    else interrupted();
+    const events: AgentEvent[] = [];
+    for await (const event of session.events(0)) events.push(event);
+    assert.equal(session.inspect().state, studioCancel ? "cancelled" : "failed");
+    assert.equal(events.some(e => e.type === "error" && e.text === "the agent cancelled its own turn"), !studioCancel);
+  }
+});
 
 async function exerciseInteractions(t: import("node:test").TestContext, mode: "native" | "remote" | "docker",
     scenario: "change" | "review" | "incorrect-citation" = "change") {

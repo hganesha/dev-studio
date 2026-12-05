@@ -13,12 +13,15 @@ const chunk = (id, messageId, text) => update(id, { sessionUpdate: "agent_messag
 const child = (parent, sessionId, state) => update(parent, { sessionUpdate: "subagent_update", sessionId, title: sessionId,
   capabilities: { cancel: {} }, state: { state, ...(state === "idle" && { stopReason: "end_turn" }) } });
 const commands = (names, sessionId = root) => update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: names.map(name => ({ name, description: name + " fixture command" })) });
-let counter = 0, turn = 0, active, childrenSupported, initialized = false;
+let counter = 0, turn = 0, active, childrenSupported, initialized = false, ignoreCancel = false;
 const pending = new Map();
+// Sessions that received session/cancel. A client must cancel a turn before answering its pending permissions with
+// `cancelled`; a reply that arrives first reads as one rejected tool call, so the fixture treats it as a protocol error.
+const cancelledSessions = new Set();
 const options = ["allow_always", "reject_always", "allow_once", "reject_once"].map(kind => ({ kind, optionId: "id-" + kind, name: kind }));
 function permission(sessionId, kind, title) {
   const id = ++counter;
-  const result = new Promise(resolve => pending.set(id, resolve));
+  const result = new Promise((resolve, reject) => pending.set(id, { sessionId, resolve, reject }));
   const toolCallId = "tool-" + id;
   update(sessionId, { sessionUpdate: "tool_call", toolCallId, kind, title, status: "pending" });
   send({ id, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId }, options } });
@@ -31,6 +34,7 @@ async function prompt(params, signal) {
   const { spec, metadata } = ctx.workPackage;
   const fx = spec.execution.fixture ?? {};
   const acp = fx.acp ?? {};
+  ignoreCancel = !!acp.ignoreCancel;
   const stepMs = fx.stepDelayMs ?? 100;
   if (++turn > 1) {
     chunk(root, "steer-" + turn, "received steering: " + text);
@@ -84,7 +88,9 @@ async function prompt(params, signal) {
     chunk("research", "progress", "Reviewing source");
     void (async () => {
       await delay(Math.max(stepMs, 20));
-      const outcome = (await permission("review", "other", "Review nested fixture action")).outcome;
+      let outcome;
+      try { outcome = (await permission("review", "other", "Review nested fixture action")).outcome; }
+      catch (error) { chunk("review", "late", error.message); return; }
       update("review", { sessionUpdate: "usage_update", used: 20, size: 256, cost: { amount: 1, currency: "credits" } });
       update(root, { sessionUpdate: "usage_update", used: 100, size: 1024, cost: { amount: 3, currency: "credits" } });
       chunk("review", "late", "Late child result: " + (outcome.optionId ?? outcome.outcome));
@@ -99,7 +105,15 @@ async function prompt(params, signal) {
 
 async function receive(msg) {
   const { id, method, params } = msg;
-  if (!method) { const resolve = pending.get(id); pending.delete(id); resolve?.(msg.result); return; }
+  if (!method) {
+    const entry = pending.get(id);
+    pending.delete(id);
+    if (entry && msg.result?.outcome?.outcome === "cancelled" && !cancelledSessions.has(entry.sessionId)) {
+      process.stderr.write("fixture: permission answered cancelled before session/cancel\n");
+      entry.reject(new Error("protocol violation: permission answered cancelled before session/cancel for " + entry.sessionId));
+    } else entry?.resolve(msg.result);
+    return;
+  }
   let result;
   if (method === "initialize") {
     const caps = params.clientCapabilities;
@@ -112,11 +126,16 @@ async function receive(msg) {
     result = { sessionId: root };
   } else if (method === "session/prompt" && params.sessionId === root) {
     if (active) throw new Error("concurrent prompt");
+    cancelledSessions.delete(root);
     active = new AbortController();
     try { result = { stopReason: await prompt(params, active.signal) }; }
     catch (error) { if (!active.signal.aborted) throw error; result = { stopReason: "cancelled" }; }
     finally { active = undefined; }
-  } else if (method === "session/cancel") { if (params.sessionId === root) active?.abort(); return; }
+  } else if (method === "session/cancel") {
+    cancelledSessions.add(params.sessionId);
+    if (params.sessionId === root && !ignoreCancel) active?.abort();
+    return;
+  }
   else if (method === "session/close") result = {};
   else { send({ id, error: { code: -32601, message: "Unknown method" } }); return; }
   send({ id, result });

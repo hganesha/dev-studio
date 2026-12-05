@@ -245,7 +245,8 @@ export interface WorkPackage {
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
-      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean };
+      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean;
+        /** keep working after session/cancel, so an interrupt is never acknowledged */ ignoreCancel?: boolean };
         edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
         recordPrompt?: { prompt?: string; task?: string } };
