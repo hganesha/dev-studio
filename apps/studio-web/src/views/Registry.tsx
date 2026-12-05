@@ -32,7 +32,7 @@ function EnvironmentComponents() {
 
   return (
     <div className="stack">
-      <p className="muted">Governed components (§10) move from proposal through certification to retirement. Revision <span className="mono">{d?.revision}</span></p>
+      <p className="muted">Components move from proposed to certified to retired. Agents may propose; only people certify. Revision <span className="mono">{d?.revision}</span></p>
       <div className="grid g-side">
         <Card title={`Components (${rows.length})`} extra={<div className="row gap"><input placeholder="filter…" value={filter} onChange={(e) => setFilter(e.target.value)} style={{ width: 160 }} /><select value={cat} onChange={(e) => setCat(e.target.value)} style={{ width: 130 }}>{cats.map((c) => <option key={c}>{c}</option>)}</select></div>} pad={false}>
           <Table rows={rows} cols={[

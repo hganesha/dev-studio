@@ -76,7 +76,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
 
   const harnesses = ov ? Object.values(ov.harnesses) as any[] : [];
   return (
-    <Page title="Launchpad" subtitle="Plan and run work against your registered repositories."
+    <Page title="Launchpad" subtitle="Describe the change you want, and plan it against your repositories."
       actions={<><Btn onClick={bootstrap} busy={busy === "Register conformance fixtures"}>Load conformance fixtures</Btn>
         <Btn onClick={previewFixture} busy={busy === "Run UI preview fixture"}>Run UI preview fixture</Btn>
         <Btn kind="primary" onClick={() => go("environments")}>Open Environment Center</Btn></>}>
@@ -116,7 +116,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               </div>
               <div className="stack">
               <Field label="Source repositories" hint="Select a registered repository or attach a local folder.">
-                <div style={{ maxHeight: 170, overflowY: "auto", border: "1px solid var(--line2)", borderRadius: 8, padding: "6px 10px" }}>
+                <div className="list-box">
                   {!available.length && <span className="dim">No repositories attached.</span>}
                   {available.map((r) => (
                     <label key={r.id} className="chk"><input type="checkbox" checked={sel.includes(r.id)} onChange={(e) => setSel(e.target.checked ? [...sel, r.id] : sel.filter((x) => x !== r.id))} />

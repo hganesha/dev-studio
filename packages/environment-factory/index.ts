@@ -1,4 +1,4 @@
-import type { CompiledEnvironment, HarnessId, Platform, Requirement, RepositoryProfile, RunnerRegistration, RuntimeKind, WorkPackage } from "../contracts/index.ts";
+import type { CompiledEnvironment, HarnessId, NetworkRemedy, Platform, Requirement, RepositoryProfile, RunnerRegistration, RuntimeKind, WorkPackage } from "../contracts/index.ts";
 import { digestOf, newId, nowIso } from "../common/canonical.ts";
 import { ComponentRegistry } from "./component-registry.ts";
 import { collectRequirements } from "./requirement-scanner.ts";
@@ -77,7 +77,42 @@ export class EnvironmentFactory {
       physicalPlan = { ...pinned.physicalPlan, candidates: physicalPlan.candidates };
     }
     const unbound = physicalPlan.runnerId === "unbound";
-    return { ...base, lock, logicalPlan, physicalPlan, status: unbound && req.requireLive ? "blocked" : "compiled", blockedReasons: unbound ? ["no eligible runner satisfies the mandatory constraints (see candidate rejections)"] : [] };
+    const remedy = unbound ? this.networkRemedy(physicalPlan.candidates, runners, network) : undefined;
+    return { ...base, lock, logicalPlan, physicalPlan, status: unbound && req.requireLive ? "blocked" : "compiled", blockedReasons: unbound ? ["no eligible runner satisfies the mandatory constraints (see candidate rejections)"] : [], remedy };
+  }
+
+  /** The profile a person may consent to instead of `wanted`, when `runner` supports it and policy permits it. */
+  private alternativeNetwork(runner: RunnerRegistration, wanted: string): string | undefined {
+    return ["approved-registry"].find(alt => alt !== wanted && runner.networkProfiles.includes(alt) && this.policy.allowedNetworkProfiles.includes(alt));
+  }
+
+  private remedyFor(runner: RunnerRegistration, wanted: string): NetworkRemedy | undefined {
+    const alt = this.alternativeNetwork(runner, wanted);
+    if (!alt) return undefined;
+    const native = runner.runtimes.includes("native") && !runner.runtimes.includes("docker");
+    return { kind: "network", network: alt, runnerId: runner.runnerId, plainText: native
+      ? `This machine can't enforce the '${wanted}' network limit, so the agent can't start under the default policy. You can let it run directly on this machine instead: it will have the same network access you do.`
+      : `Runner ${runner.runnerId} doesn't support the '${wanted}' network profile. '${alt}' is available on it.` };
+  }
+
+  /** Only a near miss qualifies: every rejection of the candidate must be about the network profile. */
+  private networkRemedy(candidates: { runnerId: string; eligible: boolean; rejections: string[] }[], runners: RunnerRegistration[], wanted: string): NetworkRemedy | undefined {
+    for (const c of candidates) {
+      if (c.eligible || !c.rejections.length || !c.rejections.every(r => /^network profile '.*' unsupported$/.test(r))) continue;
+      const runner = runners.find(r => r.runnerId === c.runnerId && !r.declaredOnly && r.status === "ready");
+      const remedy = runner && this.remedyFor(runner, wanted);
+      if (remedy) return remedy;
+    }
+    return undefined;
+  }
+
+  /** Can the default network policy be enforced on a live runner right now? If not, say what consent would unblock it. */
+  networkReadiness(): { profile: string; enforceable: boolean; remedy?: NetworkRemedy } {
+    const profile = this.policy.defaultNetwork;
+    const live = this.runners().filter(r => !r.declaredOnly && r.status === "ready");
+    if (live.some(r => r.networkProfiles.includes(profile))) return { profile, enforceable: true };
+    for (const runner of live) { const remedy = this.remedyFor(runner, profile); if (remedy) return { profile, enforceable: false, remedy }; }
+    return { profile, enforceable: false };
   }
 }
 export { ComponentRegistry };

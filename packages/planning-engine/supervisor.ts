@@ -7,6 +7,7 @@ import { newId, nowIso, digestOf } from "../common/canonical.ts";
 import { ROOT } from "../common/fsutil.ts";
 import type { ComponentRegistry } from "../environment-factory/component-registry.ts";
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
+import { canonicalCriterion } from "../verification-engine/verify.ts";
 
 /**
  * Pi supervisory intelligence boundary (§3.1): reasoning, planning and adaptation — never durable state.
@@ -31,7 +32,7 @@ function wp(id: string, initiativeId: string, baseline: string, repoId: string, 
       title: s.title, type: s.type ?? "implementation", repositories: [{ id: repoId, baseline }], objective: s.objective ?? s.title,
       dependencies: s.dependencies ?? [], scope: s.scope ?? { writable: ["**"], protected: [] },
       skills: s.skills ?? agent.skills, capabilities: s.capabilities ?? agent.capabilities,
-      acceptance: s.acceptance ?? ["new_tests_pass", "no_scope_violations", "no_new_critical_findings"],
+      acceptance: s.acceptance ?? ["tests_pass", "no_scope_violations", "no_secrets_added"],
       execution: { preferredHarness: agent.harness, fallbackHarnesses: [], maxAttempts: 3, timeoutMinutes: 60, ...(s.execution ?? {}) } as WorkPackage["spec"]["execution"],
       delivery: s.delivery ?? { strategy: "integration-queue", approvalRequired: true },
       verifyCommand: s.verifyCommand,
@@ -120,7 +121,7 @@ export class HeuristicSupervisor implements PiSupervisor {
         if (checks[input] === undefined) throw new Error(`${repo.name}: ${workflow} requires checks.${input} before planning`);
       }
       const verifyCommand = report ? undefined : checks.test ?? testCommand(profile) ?? (workflow === "fix" ? checks.probe : undefined);
-      if (!report && !verifyCommand && skill.verifier === "new_tests_pass") {
+      if (!report && !verifyCommand && canonicalCriterion(skill.verifier) === "tests_pass") {
         throw new Error(`${repo.name}: provide checks.test for clean-checkout acceptance`);
       }
       for (const service of checks.services ?? []) {
@@ -135,7 +136,7 @@ export class HeuristicSupervisor implements PiSupervisor {
         skills: [skill.id], capabilities: ["git.local", ...checks.services ?? []],
         dependencies: upstream ? [{ package: upstream.metadata.id, kind: "artifact", condition: "integrated" }] : [],
         scope: { writable: report ? [] : ["**"], protected: report ? ["**"] : [] },
-        acceptance: [...new Set(["no_scope_violations", ...(verifyCommand ? ["new_tests_pass"] : []), ...(report ? [] : ["no_new_critical_findings"]), skill.verifier])],
+        acceptance: [...new Set(["no_scope_violations", ...(verifyCommand ? ["tests_pass"] : []), ...(verifyCommand && ["feature", "fix", "bootstrap"].includes(workflow) ? ["tests_added"] : []), ...(report ? [] : ["no_secrets_added"]), skill.verifier])],
         verifyCommand,
       });
       w.spec.workflow = workflow; w.spec.output = skill.output;

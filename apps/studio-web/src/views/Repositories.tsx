@@ -73,7 +73,7 @@ export function Repositories({ q, go }: { q: Record<string, string>; go: (to: st
   const repo = repos?.find((r) => r.id === selId);
 
   return (
-    <Page title="Repository Explorer" subtitle="Multi-ecosystem scanning (§9): every dependency fact carries provenance and a classification. Inferred facts are never auto-authorised.">
+    <Page title="Repository Explorer" subtitle="What each repository depends on, with the file and line behind every finding. Inferred items need your approval.">
       {err && <div className="errbox">{err}</div>}
       <div className="grid g-side-l">
         <div className="stack">

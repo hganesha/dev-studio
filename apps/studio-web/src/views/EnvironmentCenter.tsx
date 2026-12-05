@@ -58,7 +58,7 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
   const repo = repos?.find((r) => r.id === repoId);
 
   return (
-    <Page title="Environment Center" subtitle="Compile, inspect and copy an agent execution environment — without provisioning anything (§42)."
+    <Page title="Environment Center" subtitle="Preview the environment an agent would run in. Nothing is started."
       actions={<><Btn busy={busy === "Compile environment"} onClick={compile} disabled={!repoId}>Recompile</Btn>{spec && <Copy text={spec} label="Copy proposed environment specification" />}</>}>
       <div className="grid g-side-l">
         <div className="stack">
@@ -139,7 +139,7 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
             </Card>
           </>}
 
-          <Card title="Live environments" extra={<span className="dim">Provisioned per execution attempt · expansion creates a new revision (§16)</span>} pad={false}>
+          <Card title="Live environments" extra={<span className="dim">One per run attempt; adding a tool creates a new revision</span>} pad={false}>
             <Table rows={envs ?? []} empty="No environments provisioned yet — dispatch a work package." cols={[
               { k: "environmentId", h: "Environment", r: (e) => <span className="mono">{e.environmentId}</span> }, { k: "workPackageId", h: "WP" },
               { k: "state", h: "State", r: (e) => <Badge>{e.state}</Badge> }, { k: "revision", h: "Rev", r: (e) => <span title={e.revisions?.map((r: any) => `r${r.revision}: ${r.reason}`).join("\n")}>r{e.revision}</span> },

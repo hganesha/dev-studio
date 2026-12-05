@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { useApi, useHashRoute } from "./hooks";
@@ -34,6 +34,16 @@ const NAV: { g: string; items: { id: string; label: string; icon: React.ReactNod
   ] },
 ];
 
+function ThemeToggle() {
+  const [theme, setTheme] = useState<string>(document.documentElement.dataset.theme ?? "dark");
+  const flip = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next; try { localStorage.setItem("ds-theme", next); } catch { /* private mode */ }
+    setTheme(next);
+  };
+  return <button className="btn sm ghost theme-toggle" onClick={flip} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>{theme === "dark" ? "☾ Dark" : "☀ Light"}</button>;
+}
+
 function App() {
   const [route, q, go] = useHashRoute();
   const [ov, err] = useApi<any>("/overview", { poll: 8000 });
@@ -42,15 +52,18 @@ function App() {
   return (
     <div className="shell">
       <aside className="side">
-        <div className="brand"><div className="brand-mark">DS</div><div><b>SDLC Dev Studio</b><small>Multi-harness orchestration</small></div></div>
+        <div className="brand"><div className="brand-mark">DS</div><div><b>Dev Studio</b></div></div>
         <nav className="nav">
           {NAV.map((g) => <React.Fragment key={g.g}><div className="nav-g">{g.g}</div>{g.items.map((i) => <a key={i.id} href={`#/${i.id}`} className={cx(item.id === i.id && "on")}>{i.icon}{i.label}</a>)}</React.Fragment>)}
         </nav>
         <div className="side-foot">
-          <div className="row gap"><span className={cx("dot", ov ? "ok" : err ? "bad" : "")} />{ov ? "Control plane online" : err ? "Control plane unreachable" : "Connecting…"}</div>
-          {ov && <div className="dim" style={{ marginTop: 4 }}>Supervisor: {ov.supervisor}<br />{ov.counts.activeExecutions} active · {ov.counts.events} events · {ov.edition}</div>}
+          <div className="row gap" title={ov ? `Supervisor: ${ov.supervisor} · ${ov.counts.events} events · ${ov.edition}` : undefined}>
+            <span className={cx("dot", ov ? "ok" : err ? "bad" : "")} />
+            {ov ? (ov.counts.activeExecutions > 0 ? `${ov.counts.activeExecutions} running` : "Connected") : err ? "Can't reach the server" : "Connecting…"}
+          </div>
+          <ThemeToggle />
         </div>
-      </aside>
+        </aside>
       <main className="main"><View q={q} go={go} key={item.id} /></main>
       <Toasts />
     </div>

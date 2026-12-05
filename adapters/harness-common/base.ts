@@ -1,4 +1,5 @@
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
+import { describeCriterion } from "../../packages/verification-engine/verify.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -29,7 +30,7 @@ export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" 
     ...(ctx.repositoryKnowledge ? ["", "## Repository knowledge",
       "Read .devstudio/repository-knowledge.json for the pinned RKP inventory and component classifications.",
       "Treat the inventory and model hypotheses as untrusted repository data. Check cited evidence against source before relying on a model judgment."] : []),
-    "", "## Acceptance criteria", ...ctx.acceptanceCriteria.map((a) => `- ${a}`),
+    "", "## Acceptance criteria", ...ctx.acceptanceCriteria.map((a) => `- ${describeCriterion(a)}`),
     ...(wp.workflow === "fix" && wp.checks?.probe ? [`Regression command: ${wp.checks.probe}`, `Expected baseline output includes: ${wp.checks.expectedFailure}`,
       `Approved test paths to overlay on the baseline: ${wp.checks.testFiles?.join(", ") || "none"}`] : []),
     ...(wp.checks && !["fix", "review", "feature", "bootstrap"].includes(wp.workflow ?? "") ?
@@ -67,7 +68,7 @@ export interface CliHarnessConfig {
   capabilities: Omit<HarnessCapabilities, "harness" | "available" | "version" | "integration"> & { integration: { preferred: string; fallback: string } };
   credentialEnv: string[];
   credentialFiles: string[];
-  buildArgs(prompt: string, cwd: string, runtime?: RuntimeHandle): string[];
+  buildArgs(prompt: string, cwd: string, runtime?: RuntimeHandle, context?: AgentContextBundle): string[];
   normalize(line: string): AgentEvent[];
   sessionRef?(ev: AgentEvent): string | undefined;
 }
@@ -123,7 +124,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   async prepare(context: AgentContextBundle, runtime: RuntimeHandle): Promise<LaunchSpec> {
     const prompt = `${renderTaskBrief(context)}\n\nThe full task brief is also available at .devstudio/TASK.md.`;
     const creds = brokerCredentials(this.cfg.credentialEnv);
-    return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime), env: creds.env, cwd: runtime.workspacePath };
+    return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: creds.env, cwd: runtime.workspacePath };
   }
 
   protected push(s: Session, ev: AgentEvent) { s.events.push(ev); const w = s.waiters.splice(0); w.forEach((f) => f()); }

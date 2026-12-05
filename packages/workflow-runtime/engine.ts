@@ -213,6 +213,10 @@ export class WorkflowEngine {
       : snapshot.profile ?? s.profiles[repo.id];
     live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
+    // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
+    if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
+      this.emit("policy.network.consent", ex, { network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId ?? null });
+    }
     let compiled = this.d.factory.compile(live.envRequest);
     if (compiled.status === "blocked" && !opts.runnerId && !live.envRequest.platform && compiled.graph.platform.os === "linux") {
       for (const runner of this.d.runnerInventory().filter(r => this.d.isLocalRunner(r.runnerId))) {
@@ -225,7 +229,7 @@ export class WorkflowEngine {
     this.emit("environment.requirements.extracted", ex, { count: compiled.requirements.length, sources: [...new Set(compiled.requirements.map((r) => r.source?.kind))] });
     if (compiled.status === "blocked") {
       this.envTo(env, "Blocked", compiled.blockedReasons.join("; "));
-      this.exTo(ex, "Failed", { error: `environment blocked: ${compiled.blockedReasons.join("; ")}` });
+      this.exTo(ex, "Failed", { error: `environment blocked: ${compiled.blockedReasons.join("; ")}`, blocked: { reasons: compiled.blockedReasons, remedy: compiled.remedy } });
       this.wpForce(plan.id, wp.metadata.id, compiled.policy.decisions.some((d) => d.effect === "require-approval" && d.rule !== "inferred.requires-approval") ? "ApprovalRequired" : "Blocked", compiled.blockedReasons.join("; "));
       this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: compiled.blockedReasons });
       this.live.delete(ex.executionId);
@@ -412,7 +416,7 @@ export class WorkflowEngine {
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
       policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
       testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
-      buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_new_critical_findings"))],
+      buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_secrets_added"))],
       scopeValidation: scope, acceptanceValidation: acc.result,
       resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
       eventLedgerRef: `ledger://${ex.executionId}`,

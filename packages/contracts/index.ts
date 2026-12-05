@@ -493,6 +493,12 @@ export interface PhysicalRuntimePlan {
   estimatedProvisioningSeconds: number;
 }
 
+/**
+ * A way to unblock a run whose only obstacle is the network profile. Always an explicit, recorded choice: the default
+ * policy is never loosened silently. `plainText` is written for the person asked to consent.
+ */
+export interface NetworkRemedy { kind: "network"; network: string; runnerId: string; plainText: string }
+
 export interface CompiledEnvironment {
   requirements: Requirement[];
   graph: DependencyGraph;
@@ -502,6 +508,7 @@ export interface CompiledEnvironment {
   physicalPlan?: PhysicalRuntimePlan;
   status: "compiled" | "blocked";
   blockedReasons: string[];
+  remedy?: NetworkRemedy;
   compiledAt: string;
 }
 
@@ -723,6 +730,8 @@ export interface ExecutionAttempt {
   startedAt: string;
   endedAt?: string;
   error?: string;
+  /** Why the environment could not start, and the recorded choice that would unblock it, if there is one. */
+  blocked?: { reasons: string[]; remedy?: NetworkRemedy };
   evidenceRef?: string;
   checkpointRef?: string;
   changeSetId?: string;
@@ -771,7 +780,9 @@ export type EnvironmentState =
 
 export interface ChangeSet { id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string }
 
-export interface VerificationResult { passed: boolean; checks: { name: string; passed: boolean; detail: string }[] }
+/** `level: "warn"` marks an advisory check: it passed, but a person should look (it never fails the result). */
+export interface VerificationCheck { name: string; passed: boolean; detail: string; level?: "warn" }
+export interface VerificationResult { passed: boolean; checks: VerificationCheck[] }
 export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: number }
 
 /** §39 */
@@ -861,7 +872,7 @@ export const EVENT_CATALOG = [
   "environment.requirements.extracted", "environment.compiled", "environment.resolved", "environment.image.cache_hit",
   "environment.image.built", "environment.provisioned", "environment.hydrated", "environment.verified",
   "environment.lease.acquired", "environment.expansion.requested", "environment.revised", "environment.released",
-  "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
+  "policy.network.consent", "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
   "agent.execution.started", "agent.tool.started", "agent.tool.completed", "agent.approval.requested", "agent.user_input.requested", "agent.interaction.resolved", "agent.interaction.responded",
   "agent.execution.interrupted", "agent.checkpoint.created", "agent.execution.completed",
   "verification.completed", "change.scope.violation", "integration.conflict.detected", "integration.completed",

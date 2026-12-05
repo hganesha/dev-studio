@@ -13,7 +13,7 @@ export function Runners() {
   const profile = (p: any) => setInp({ ...inp, cpuPerAgent: p.cpu, memoryPerAgentGB: p.memoryGB });
 
   return (
-    <Page title="Runner Center" subtitle="Runner inventory, explicit lease reservations (not OS utilisation), fencing tokens and the §21 capacity estimator.">
+    <Page title="Runner Center" subtitle="Where agents can run, how much is reserved, and a capacity what-if.">
       <div className="grid g4" style={{ marginBottom: 14 }}>
         <Stat label="Runners" value={runners.length} hint={`${runners.filter((r) => r.status === "ready").length} ready · ${runners.filter((r) => r.status === "offline").length} offline`} />
         <Stat label="Live (daemon / local)" value={runners.filter((r) => !r.declaredOnly).length} hint="others are declared pool members" />
@@ -24,13 +24,11 @@ export function Runners() {
         <div className="stack">
           <Card title="Inventory" pad={false}>
             <Table rows={runners} cols={[
-              { k: "runnerId", h: "Runner", r: (r) => <><b className="nowrap">{r.runnerId}</b><div className="dim nowrap" style={{ fontSize: 11.5 }}>{r.poolId}{r.declaredOnly ? " · declared" : " · live"}</div></> },
+              { k: "runnerId", h: "Runner", r: (r) => <><b className="nowrap">{r.runnerId}</b><div className="dim nowrap" style={{ fontSize: 12.5 }}>{r.declaredOnly ? "declared pool" : `live · seen ${ago(r.lastHeartbeat)}`}{r.costPerHour != null ? ` · ${"$"}${r.costPerHour.toFixed(2)}/h` : ""}</div></> },
               { k: "status", h: "Status", r: (r) => <Badge>{r.status}</Badge> },
-              { k: "rt", h: "Runtime / platform", r: (r) => <>{r.runtimes.join(", ")}<div className="dim" style={{ fontSize: 11.5 }}>{r.platform.os}-{r.platform.architecture}{r.hardwareCapabilities?.length ? " · " + r.hardwareCapabilities.join(",") : ""}</div></> },
-              { k: "cpu", h: "vCPU reserved", w: "150px", r: (r) => <><Bar value={r.reserved?.cpu ?? 0} max={r.capacity.cpu} /><span className="dim" style={{ fontSize: 11.5 }}>{r.reserved?.cpu ?? 0} / {r.capacity.cpu}</span></> },
-              { k: "mem", h: "Memory reserved", w: "150px", r: (r) => <><Bar value={r.reserved?.memoryGB ?? 0} max={r.capacity.memoryGB} tone="ok" /><span className="dim" style={{ fontSize: 11.5 }}>{r.reserved?.memoryGB ?? 0} / {r.capacity.memoryGB} GB</span></> },
-              { k: "sec", h: "Security", r: (r) => <span className="dim">{r.securityProfiles.join(", ")}</span> },
-              { k: "cost", h: "$/h", r: (r) => r.costPerHour?.toFixed(2) ?? "—" }, { k: "hb", h: "Heartbeat", r: (r) => <span className="dim">{r.declaredOnly ? "—" : ago(r.lastHeartbeat)}</span> }]} />
+              { k: "rt", h: "Runs on", r: (r) => <>{r.runtimes.join(", ")}<div className="dim" style={{ fontSize: 12.5 }}>{r.platform.os}-{r.platform.architecture}{r.hardwareCapabilities?.length ? " · " + r.hardwareCapabilities.join(",") : ""} · {r.securityProfiles.join(", ")}</div></> },
+              { k: "cpu", h: "vCPU", w: "120px", r: (r) => <><Bar value={r.reserved?.cpu ?? 0} max={r.capacity.cpu} /><span className="dim" style={{ fontSize: 12.5 }}>{r.reserved?.cpu ?? 0} / {r.capacity.cpu}</span></> },
+              { k: "mem", h: "Memory", w: "120px", r: (r) => <><Bar value={r.reserved?.memoryGB ?? 0} max={r.capacity.memoryGB} tone="ok" /><span className="dim" style={{ fontSize: 12.5 }}>{r.reserved?.memoryGB ?? 0} / {r.capacity.memoryGB} GB</span></> }]} />
           </Card>
           <Card title="Leases" pad={false}>
             <Table rows={d?.leases ?? []} empty="No leases yet." cols={[
@@ -41,7 +39,7 @@ export function Runners() {
           <Card title="Connect a runner daemon"><pre className="code">{`npm run runner -- --api http://<control-plane>:8080/api --pool build-farm --id builder-07\n# discovers platform, toolchains, container runtime & capacity → registers → heartbeats every 10s\n# SIGTERM drains gracefully (ready → draining → offline); missed heartbeats (45s) ⇒ offline`}</pre></Card>
         </div>
         <div className="stack">
-          <Card title="Capacity estimator" extra={<span className="dim">§21.2</span>}>
+          <Card title="Capacity estimator" extra={<span className="dim">what-if</span>}>
             <div className="grid g2" style={{ gap: "0 12px" }}>
               <Field label="Concurrent agents"><input type="number" value={inp.concurrentAgents} onChange={set("concurrentAgents")} /></Field>
               <Field label="Reserved %"><input type="number" value={inp.reservedPct} onChange={set("reservedPct")} /></Field>

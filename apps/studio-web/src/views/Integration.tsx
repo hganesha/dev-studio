@@ -15,10 +15,10 @@ export function Integration() {
   const title = (id: string) => inits?.find((i) => i.id === id)?.title ?? id;
 
   return (
-    <Page title="Integration & Delivery" subtitle="Collect → Verify → Reconcile → Integrate → Validate → Review → Publish → Deliver. Agents never push or open PRs; the platform does, after evidence."
+    <Page title="Integration & Delivery" subtitle="Verified work is combined, re-checked, and delivered. Agents never push; the platform does, after evidence."
       actions={<>
-        <select value={ini} onChange={(e) => setIni(e.target.value)} style={{ width: 220 }}><option value="">Select initiative…</option>{(inits ?? []).map((i) => <option key={i.id} value={i.id}>{i.title}</option>)}</select>
-        <select value={strategy} onChange={(e) => setStrategy(e.target.value)} style={{ width: 150 }}><option value="">Repository default</option><option value="local-commit">Local commit</option><option value="patch-bundle">Patch bundle</option><option value="pull-request">GitHub draft pull request</option></select>
+        <select value={ini} onChange={(e) => setIni(e.target.value)}><option value="">Select initiative…</option>{(inits ?? []).map((i) => <option key={i.id} value={i.id}>{i.title}</option>)}</select>
+        <select value={strategy} onChange={(e) => setStrategy(e.target.value)}><option value="">Repository default</option><option value="local-commit">Local commit</option><option value="patch-bundle">Patch bundle</option><option value="pull-request">GitHub draft pull request</option></select>
         <Btn kind="primary" disabled={!ini} busy={busy === "Enqueue"} onClick={() => run("Enqueue", () => api("/integration/enqueue", { initiativeId: ini, strategy: strategy || undefined }), reload)}>Enqueue integration</Btn>
       </>}>
       <div className="stack">

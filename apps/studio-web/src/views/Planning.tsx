@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
-import { Badge, Btn, Card, Empty, KV, Page, Table, Tabs, time } from "../ui";
+import { Badge, Btn, Card, Empty, Field, KV, Page, Popover, Table, Tabs, humanState, time } from "../ui";
 import type { ExecutionPlan, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
 
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
@@ -18,6 +18,7 @@ export function Planning({ q, go }: { q: Record<string, string>; go: (to: string
   const [runnerId, setRunnerId] = useState("");
   const [inventory] = useApi<{ runners: { runnerId: string; status: string; declaredOnly?: boolean; executionUnavailable?: string }[] }>("/runners", { poll: 8000 });
   const [repositories] = useApi<{ id: string; name: string }[]>("/repositories");
+  const [ov] = useApi<any>("/overview", { poll: 8000 });
   const { busy, run } = useAction();
   const ini = inits?.find((i) => i.planId === planId);
 
@@ -41,18 +42,24 @@ export function Planning({ q, go }: { q: Record<string, string>; go: (to: string
   return (
     <Page title="Design & Planning" subtitle={ini ? <>{ini.title} — <span className="dim">{plan?.solutionDesign.summary ?? ini.objective}</span></> : planId}
       actions={<>
-        <select aria-label="Plan" value={planId} onChange={(e) => { setPlanId(e.target.value); setSel(null); }} style={{ width: 260 }}>
+        <select aria-label="Plan" value={planId} onChange={(e) => { setPlanId(e.target.value); setSel(null); }}>
           {inits.filter((i) => i.planId).map((i) => <option key={i.planId} value={i.planId}>{i.title}</option>)}
         </select>
         {plan && !plan.approved && <Btn kind="primary" busy={busy === "Approve plan"} onClick={() => run("Approve plan", () => api(`/plans/${planId}/approve`, { by: "studio-user" }), reload)}>Approve plan</Btn>}
-        {plan?.approved ? <select aria-label="Execution network policy" value={network} onChange={e => setNetwork(e.target.value)}>
-          <option value="">Default network policy</option><option value="approved-registry">Trusted native or registry access</option><option value="approved-model-endpoints">Isolated model endpoints</option>
-        </select> : null}
-        {plan?.approved && <select aria-label="Execution runner" value={runnerId} onChange={e => setRunnerId(e.target.value)}>
-          <option value="">Automatic runner</option>
-          {(inventory?.runners ?? []).filter(runner => runner.status === "ready" && !runner.declaredOnly && !runner.executionUnavailable)
-            .map(runner => <option key={runner.runnerId}>{runner.runnerId}</option>)}
-        </select>}
+        {plan?.approved && <Popover label={network || runnerId ? "Run settings •" : "Run settings"}>
+          <Field label="Network access" hint="Only change this if a run is blocked or you need model access.">
+            <select aria-label="Execution network policy" value={network} onChange={e => setNetwork(e.target.value)}>
+              <option value="">Default (most restricted)</option><option value="approved-registry">Registry access (not enforced on native runs)</option><option value="approved-model-endpoints">Isolated model endpoints</option>
+            </select>
+          </Field>
+          <Field label="Runner">
+            <select aria-label="Execution runner" value={runnerId} onChange={e => setRunnerId(e.target.value)}>
+              <option value="">Automatic</option>
+              {(inventory?.runners ?? []).filter(runner => runner.status === "ready" && !runner.declaredOnly && !runner.executionUnavailable)
+                .map(runner => <option key={runner.runnerId}>{runner.runnerId}</option>)}
+            </select>
+          </Field>
+        </Popover>}
         {plan?.approved && <Btn kind="primary" disabled={!anyReady} busy={busy === "Dispatch ready packages"} onClick={() => run("Dispatch ready packages", () => api(`/plans/${planId}/dispatch-ready`, { network: network || undefined, runnerId: runnerId || undefined }), reload)}>Dispatch ready</Btn>}
         {queued && <Btn busy={busy === "Enqueue integration"} onClick={() => run("Enqueue integration", () => api("/integration/enqueue", { initiativeId: plan.initiativeId, planId }), () => go("integration"))}>Integrate</Btn>}
       </>}>
@@ -61,10 +68,16 @@ export function Planning({ q, go }: { q: Record<string, string>; go: (to: string
         <div className="row gap wrap" style={{ marginBottom: 14 }}>
           <Badge tone={plan.approved ? "ok" : "warn"}>{plan.approved ? `approved${plan.approvedBy ? " by " + plan.approvedBy : ""}` : "awaiting approval"}</Badge>
           <span className="chip">planner: {plan.planner}</span><span className="chip">revision {plan.revision}</span>
-          <span className="chip">{plan.packages.length} work packages · {plan.layers.length} layers</span>
+          <span className="chip">{plan.packages.length} work package{plan.packages.length === 1 ? "" : "s"} · {plan.layers.length} layer{plan.layers.length === 1 ? "" : "s"}</span>
           {[...knowledge.values()].map(item => <a className="chip" key={item.id} href={`#/repositories?id=${item.repositoryId}&rkp=${item.id}`}>RKP · {item.commitSha.slice(0, 8)}</a>)}
           {plan.conflicts.length > 0 && <Badge tone="warn">{plan.conflicts.length} scope conflicts — serialised</Badge>}
         </div>
+        {ov?.network?.remedy && (network === ov.network.remedy.network
+          ? <div className="note" style={{ marginBottom: 16 }}>Running with trusted local access: no network limit is enforced on this machine. <a href="#" onClick={e => { e.preventDefault(); setNetwork(""); }}>Undo</a></div>
+          : <div className="warnbox row gap between wrap" style={{ marginBottom: 16 }}>
+              <span>{ov.network.remedy.plainText}</span>
+              <Btn kind="primary" onClick={() => setNetwork(ov.network.remedy.network)}>Allow for this plan</Btn>
+            </div>)}
         <Tabs value={tab} onChange={setTab} tabs={[{ id: "canvas", label: "Planning canvas" }, { id: "design", label: "Solution design" }, { id: "conflicts", label: `Conflicts (${plan.conflicts.length})` }, { id: "spec", label: "WorkPackage specs" }]} />
         {tab === "design" && <div className="grid g2">
           <Card title="Summary"><p>{plan.solutionDesign.summary}</p><h4>Components</h4><div className="row gap wrap">{plan.solutionDesign.components.map((c: string) => <span key={c} className="chip">{c}</span>)}</div>
@@ -106,8 +119,8 @@ export function Planning({ q, go }: { q: Record<string, string>; go: (to: string
                       <div className="wp-t">{w.spec.title}</div>
                       <div className="wp-meta"><span className="chip">{w.spec.type}</span><span className="chip">{w.spec.execution.preferredHarness}</span>{w.spec.skills.slice(0, 2).map((s: string) => <span className="chip" key={s}>{s}</span>)}</div>
                       {w.spec.dependencies.length > 0 && <div className="dep">⇠ {w.spec.dependencies.map((d: any) => `${d.package} (${d.condition})`).join(", ")}</div>}
-                      {state(id) === "Planned" && r && !r.ready && <div className="dep" style={{ color: "var(--warn)" }}>⏸ {r.reasons[0]}</div>}
-                      {ex.length > 0 && <div className="dep">{ex.length} attempt{ex.length > 1 ? "s" : ""} · last {ex[ex.length - 1].state}</div>}
+                      {state(id) === "Planned" && r && !r.ready && <div className="dep warn">⏸ {r.reasons[0]}</div>}
+                      {ex.length > 0 && <div className="dep">{ex.length} attempt{ex.length > 1 ? "s" : ""} · last {humanState(ex[ex.length - 1].state).toLowerCase()}</div>}
                     </div>); })}
                 </div>))}
             </div>

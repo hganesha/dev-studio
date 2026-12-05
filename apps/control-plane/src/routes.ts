@@ -40,7 +40,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     return {
       edition: "local-developer", apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
       counts: { repositories: Object.keys(s.repositories).length, initiatives: Object.keys(s.initiatives).length, executions: Object.keys(s.executions).length, activeExecutions: p.engine.activeCount(), environments: Object.keys(s.environments).length, events: p.ledger.size, components: p.registry.list().length },
-      harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name,
+      harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name, network: p.factory.networkReadiness(),
     };
   }));
 

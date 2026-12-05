@@ -13,7 +13,7 @@ export function Governance() {
   const events = [...(hist?.events ?? []), ...liveEvents.filter((e) => (!type || e.eventType === type) && !(hist?.events ?? []).some((h: any) => h.eventId === e.eventId))];
 
   return (
-    <Page title="Governance" subtitle="Policy, harness capability matrix and the append-only engineering event ledger.">
+    <Page title="Governance" subtitle="Policy, what each coding harness supports, and the full event history.">
       <Tabs value={tab} onChange={setTab} tabs={[{ id: "ledger", label: "Event ledger" }, { id: "harness", label: "Harness matrix" }, { id: "policy", label: "Policy" }]} />
       {tab === "ledger" && <Card title={<>Engineering events <span className="dim" style={{ fontWeight: 400 }}>· {events.length} shown</span></>} extra={<div className="row gap"><span className="row gap dim" style={{ fontSize: 12 }}><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "live" : "offline"}</span>
         <select value={type} onChange={(e) => setType(e.target.value)} style={{ width: 280 }}><option value="">All event types</option>{(hist?.catalog ?? []).map((t: string) => <option key={t}>{t}</option>)}</select></div>}>

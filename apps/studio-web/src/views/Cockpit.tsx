@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { toast, useAction, useApi, useEventStream } from "../hooks";
-import { ago, Badge, Btn, Card, Empty, KV, Loading, Page, short, Table, time } from "../ui";
+import { ago, Badge, Btn, Card, CheckMark, checkLabel, Empty, KV, Loading, Page, short, Table, time } from "../ui";
 import { Timeline } from "./timeline";
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 
@@ -89,7 +89,7 @@ export function Cockpit({ q, go }: { q: Record<string, string>; go: (to: string)
     result => { setMsg(""); reload(); toast(result.delivery === "live" ? "Sent to the running harness" : "Queued for the next attempt", "info"); });
 
   return (
-    <Page title="Agent Cockpit" subtitle="Supervise executions, steer active turns, and respond to Codex questions and approval requests.">
+    <Page title="Agent Cockpit" subtitle="Watch runs, send instructions, and answer questions or approval requests.">
       <div className="grid g-side-l">
         <Card title="Executions" pad={false} extra={<span className="dim">{execs?.filter((e) => LIVE.includes(e.state)).length ?? 0} live</span>}>
           <Table rows={execs ?? []} empty="No executions yet." onRow={(e) => setExId(e.executionId)} active={(e) => e.executionId === exId} cols={[
@@ -125,6 +125,12 @@ export function Cockpit({ q, go }: { q: Record<string, string>; go: (to: string)
               <Btn kind="primary" busy={busy === "Resume"} onClick={() => run("Resume", () => api(`/executions/${ex.executionId}/resume`, { harness: harness || undefined }), (n: any) => setExId(n.executionId))}>Resume</Btn>
             </div>}
           </Card>
+          {ex.blocked?.remedy && <Card title="Needs your OK">
+            <p style={{ marginBottom: 14 }}>{ex.blocked.remedy.plainText}</p>
+            <Btn kind="primary" busy={busy === "Run with trusted local access"} onClick={() => run("Run with trusted local access",
+              () => api<{ executionId: string }>(`/packages/${ex.workPackageId}/dispatch`, { planId: ex.planId, network: ex.blocked.remedy.network, runnerId: ex.blocked.remedy.runnerId }),
+              next => setExId(next.executionId))}>Run on this machine</Btn>
+          </Card>}
           {(detail.interactions as AgentInteraction[] | undefined)?.map(request =>
             <InteractionCard key={request.id} request={request} executionId={ex.executionId} reload={reload}
               canRespond={request.kind === "question" ? detail.interactionPermissions?.reply : detail.interactionPermissions?.approve} />)}
@@ -134,7 +140,7 @@ export function Cockpit({ q, go }: { q: Record<string, string>; go: (to: string)
             <Card title="Event stream" extra={<span className="dim">{events.length} events</span>}><Timeline events={events} max={560} /></Card>
             <div className="stack">
               {detail.evidence && <Card title="Independent verification" extra={<a href={`#/changes?ex=${ex.executionId}`} onClick={() => go(`changes?ex=${ex.executionId}`)}>evidence →</a>}>
-                {detail.evidence.acceptanceValidation.checks.map((c: any) => <div key={c.name} style={{ marginBottom: 6 }}><span className={c.passed ? "check-ok" : "check-bad"}>{c.passed ? "✓" : "✗"}</span> <b>{c.name}</b><div className="dim" style={{ fontSize: 12 }}>{c.detail}</div></div>)}
+                {detail.evidence.acceptanceValidation.checks.map((c: any) => <div key={c.name} style={{ marginBottom: 6 }}><CheckMark check={c} /> <b title={c.name}>{checkLabel(c.name)}</b><div className="dim" style={{ fontSize: 12 }}>{c.detail}</div></div>)}
                 <p className="dim" style={{ fontSize: 11.5, marginTop: 8 }}>Agent claims never authorise integration — only these platform checks do.</p>
               </Card>}
               {detail.environment?.revisions?.length > 0 && <Card title="Environment revisions">
