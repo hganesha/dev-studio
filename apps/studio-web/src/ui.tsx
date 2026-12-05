@@ -154,3 +154,23 @@ export function CheckMark({ check }: { check: { passed: boolean; level?: string 
   const warn = check.passed && check.level === "warn";
   return <span className={warn ? "check-warn" : check.passed ? "check-ok" : "check-bad"} aria-label={warn ? "warning" : check.passed ? "passed" : "failed"}>{warn ? "⚠" : check.passed ? "✓" : "✗"}</span>;
 }
+
+/** "3 VMs", "1 VM". */
+export const plural = (n: number, word: string, many = word + "s") => `${n} ${n === 1 ? word : many}`;
+/** 248 → "about 4 min"; short durations stay in seconds. */
+export const approxDuration = (seconds?: number) => (seconds == null ? "" : seconds < 90 ? `about ${Math.round(seconds)}s` : `about ${Math.round(seconds / 60)} min`);
+
+/** A row of at-a-glance numbers, quieter than a row of stat tiles. */
+export function Glance({ items }: { items: { label: React.ReactNode; value: React.ReactNode; title?: string }[] }) {
+  return <div className="glance">{items.map((i, n) => <div key={n} title={i.title}><b>{i.value}</b><span>{i.label}</span></div>)}</div>;
+}
+
+/** One plain-language sentence that answers the question the page is about. */
+export function Verdict({ tone = "done", children }: { tone?: "done" | "attention" | "neutral"; children: React.ReactNode }) {
+  return <div className={cx("verdict", tone)} role="status">{children}</div>;
+}
+
+/** A text-style button for a table cell, so a row can be opened with the keyboard. */
+export function LinkBtn({ children, onClick, title, pressed }: { children: React.ReactNode; onClick: () => void; title?: string; pressed?: boolean }) {
+  return <button type="button" className="linkish" title={title} aria-pressed={pressed} onClick={(e) => { e.stopPropagation(); onClick(); }}>{children}</button>;
+}

@@ -73,31 +73,27 @@ export function ScannerCatalog({ query, go }: { query: Record<string, string>; g
       endpoint={endpoint} runId={runId} scanner={selected} evidence={query.evidence} path={query.path}
       scannerPath={catalogRoute(repo, runId, selected.id)} returnPath={catalogRoute(repo, runId)} /> : <Card title={catalog?.available || trace ? `Scanners (${count})` : "Scanners"} pad={false}
       extra={(catalog?.available || trace) && <div className="row gap wrap">
-        <input type="search" aria-label="Search scanners" placeholder="Search scanners" value={search} onChange={event => setSearch(event.target.value)} />
-        <select aria-label="Scanner family" value={family} onChange={event => setFamily(event.target.value)}>
+        <input type="search" aria-label="Search scanners" placeholder="Search scanners" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 180 }} />
+        <select aria-label="Scanner family" value={family} onChange={event => setFamily(event.target.value)} style={{ width: "auto" }}>
           <option value="">All families</option>
           {families.map(name => <option key={name}>{name}</option>)}
         </select>
-        {trace && <select aria-label="Scanner activity" value={activity} onChange={event => setActivity(event.target.value)}>
+        {trace && <select aria-label="Scanner activity" value={activity} onChange={event => setActivity(event.target.value)} style={{ width: "auto" }}>
           <option value="">All activity</option><option value="ran">Ran</option><option value="not-run">Did not run</option>
         </select>}
       </div>}>
       {catalogError && <ErrorBox error={catalogError} />}
       {!catalog && !trace && !catalogError ? <Loading /> :
-        !catalog?.available && !trace ? <Empty>gh-model scanner catalog is unavailable on this controller.</Empty> :
-          <Table rows={rows} empty={scanners.length ? "No scanners match your filters." : "The configured gh-model engine has no registered scanners."} cols={[
-            { k: "id", h: "Scanner", r: row => <b className="mono">{row.id}</b> },
-            { k: "family", h: "Family" },
-            { k: "version", h: "Version", r: row => <span className="mono">{row.version}</span> },
-            { k: "platformPack", h: "Platform pack", r: row => row.platformPack ?? "—" },
+        !catalog?.available && !trace ? <Empty>The scanner catalog isn’t available on this controller.</Empty> :
+          <div className="tbl-fit"><Table rows={rows} empty={scanners.length ? "No scanners match your filters." : "The configured gh-model engine has no registered scanners."} cols={[
+            { k: "id", h: "Scanner", r: row => <><b className="mono">{row.id}</b><div className="sub">{row.family}{row.platformPack ? ` · ${row.platformPack} pack` : ""} · version <span className="mono">{row.version}</span></div></> },
             ...(trace ? [
               { k: "outcome", h: "Run result", r: (row: { id: string }) => <Badge>{outcome(byId.get(row.id))}</Badge> },
-              { k: "files", h: "Files", r: (row: { id: string }) => byId.get(row.id)?.files ?? "—" },
-              { k: "observations", h: "Observations", r: (row: { id: string }) => byId.get(row.id)?.observations ?? "—" },
-              { k: "evidence", h: "Evidence", r: (row: { id: string }) => byId.has(row.id) &&
+              { k: "found", h: "Found", r: (row: { id: string }) => { const run = byId.get(row.id); return run ? <>{run.observations} in {run.files} files</> : "—"; } },
+              { k: "evidence", h: "", r: (row: { id: string }) => byId.has(row.id) &&
                 <a aria-label={`View evidence for ${row.id}`} href={`#/${catalogRoute(repo, runId, row.id)}`}>View evidence</a> },
             ] : []),
-          ]} />}
+          ]} /></div>}
     </Card>}
   </div>;
 }

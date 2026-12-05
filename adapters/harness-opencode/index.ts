@@ -1,4 +1,4 @@
-import { CliHarnessAdapter, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentEvent } from "../../packages/contracts/index.ts";
 
@@ -9,7 +9,8 @@ export const opencodeAdapter = () => new CliHarnessAdapter({
     integration: { preferred: "OpenCode server / SDK", fallback: "Headless CLI (opencode run --format json)" },
     session: "Session", eventTransport: "SDK / event stream", permissions: "Permission rules", context: "Agents / config (AGENTS.md)",
     modelSelection: "Multiple providers", customTools: "Plugins / MCP",
-    supports: { steer: false, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    limitations: [HEADLESS_NOTE],
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"], credentialFiles: [".local/share/opencode/auth.json"],
   buildArgs: (prompt) => ["run", "--format", "json", prompt],
