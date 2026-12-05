@@ -1,4 +1,4 @@
-import type { AgentInteraction, ExecutionAttempt, Initiative, WorkPackageState } from "../contracts/index.ts";
+import type { AgentInteraction, DeliveryGroup, DeliveryRecord, ExecutionAttempt, Initiative, IntegrationBatch, WorkPackageState } from "../contracts/index.ts";
 import { packageKey, type OperationalState } from "../persistence/store.ts";
 import { EXEC_TERMINAL } from "./state-machines.ts";
 
@@ -10,7 +10,14 @@ export type Stage = "plan" | "run" | "review" | "deliver" | "done";
 
 export interface NextAction { label: string; method: "POST"; endpoint: string; body: Record<string, unknown> }
 export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed";
-export interface AttentionItem { kind: AttentionKind; text: string; link: string; initiativeId: string; initiativeTitle: string; packageId?: string }
+/**
+ * One thing waiting on a person. `link` opens exactly what it is about: the plan revision, the step and attempt, the agent's
+ * request, or the delivery. The ids in the link are repeated as fields so a view can act on them without parsing it.
+ */
+export interface AttentionItem {
+  kind: AttentionKind; text: string; link: string; initiativeId: string; initiativeTitle: string; packageId?: string;
+  planId?: string; planRevision?: number; executionId?: string; interactionId?: string; batchId?: string; groupId?: string;
+}
 /** `repository` is set only when the task spans more than one repository, so single-repository tasks stay uncluttered. */
 export interface PackageSummary { id: string; title: string; state: WorkPackageState; label: string; attempts: number; repository?: string }
 
@@ -47,13 +54,20 @@ const IN_FLIGHT: WorkPackageState[] = ["Provisioning", "Running", "Verifying"];
 const FINISHED: WorkPackageState[] = ["IntegrationQueued", "Integrated", "Delivered"];
 const STUCK: WorkPackageState[] = ["Blocked", "ApprovalRequired", "Interrupted", "RepairRequired", "Failed"];
 
-const link = (ini: Initiative, tab?: string) => `#/work/${ini.id}${tab ? `/${tab}` : ""}`;
+/** Fields of an attention item that pin it to one plan revision, step, attempt, request or delivery. */
+type Pin = Pick<AttentionItem, "packageId" | "planId" | "planRevision" | "executionId" | "interactionId" | "batchId" | "groupId">;
+const QUERY: [keyof Pin, string][] = [["planId", "plan"], ["planRevision", "revision"], ["packageId", "pkg"], ["executionId", "ex"],
+  ["interactionId", "interaction"], ["groupId", "group"], ["batchId", "batch"]];
+const link = (ini: Initiative, tab?: string, pin: Pin = {}) => {
+  const query = new URLSearchParams(QUERY.flatMap(([field, key]) => pin[field] !== undefined ? [[key, String(pin[field])]] : []));
+  return `#/work/${ini.id}${tab ? `/${tab}` : ""}${query.size ? `?${query}` : ""}`;
+};
 
 export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): InitiativeSummary {
   const { state } = deps;
   const base = { initiativeId: ini.id, title: ini.title };
-  const item = (kind: AttentionKind, text: string, tab?: string, packageId?: string): AttentionItem =>
-    ({ kind, text, link: link(ini, tab), initiativeId: ini.id, initiativeTitle: ini.title, packageId });
+  const item = (kind: AttentionKind, text: string, tab?: string, pin: Pin = {}): AttentionItem => ({ kind, text, link: link(ini, tab, pin),
+    initiativeId: ini.id, initiativeTitle: ini.title, ...Object.fromEntries(Object.entries(pin).filter(([, v]) => v !== undefined)) });
   const plan = ini.planId ? state.plans[ini.planId] : undefined;
 
   if (ini.status === "cancelled") {
@@ -94,10 +108,12 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   if (!plan.approved) {
     return out("plan", `${packages.length} step${packages.length === 1 ? "" : "s"} planned. Nothing runs until you approve.`,
       { label: "Approve and start", method: "POST", endpoint: `/api/plans/${plan.id}/approve`, body: {} },
-      [item("plan-approval", "Plan is waiting for your approval")]);
+      [item("plan-approval", "Plan is waiting for your approval", "plan", { planId: plan.id, planRevision: plan.revision })]);
   }
 
-  if (ini.status === "delivered" || packages.every((p) => p.state === "Delivered")) {
+  // A group that has delivered every batch but is still opening pull requests or publishing packages is not finished: it can
+  // still be undone. So the task is only "Delivered" once no delivery is in motion (see deliveryView for the Deliver tab).
+  if (!deliveryInMotion(batches, groups) && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
     return out("done", "Delivered.", null, []);
   }
 
@@ -106,9 +122,10 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   // live questions and approvals from running agents come first: the agent is waiting on a person
   for (const ex of executions.filter((e) => !EXEC_TERMINAL.includes(e.state))) {
     for (const i of deps.interactions(ex.executionId)) {
+      const pin = { packageId: ex.workPackageId, executionId: ex.executionId, interactionId: i.id };
       attention.push(i.kind === "question"
-        ? item("question", `${ex.workPackageId} is asking you a question`, "run", ex.workPackageId)
-        : item("approval", `${ex.workPackageId} wants permission${i.reason ? `: ${i.reason}` : ""}`, "run", ex.workPackageId));
+        ? item("question", `${ex.workPackageId} is asking you a question`, "run", pin)
+        : item("approval", `${ex.workPackageId} wants permission${i.reason ? `: ${i.reason}` : ""}`, "run", pin));
     }
   }
 
@@ -118,16 +135,17 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     const last = attemptsOf(p.id).sort((a, b) => b.attempt - a.attempt)[0] as ExecutionAttempt | undefined;
     const remedy = last?.blocked?.remedy;
     const canRetry = p.attempts < wp.spec.execution.maxAttempts && !!last && EXEC_TERMINAL.includes(last.state);
+    const pin = { packageId: p.id, executionId: last?.executionId };
     if (remedy && p.state !== "ApprovalRequired") {
-      attention.push(item("blocked", `${p.title}: ${remedy.plainText}`, "run", p.id));
+      attention.push(item("blocked", `${p.title}: ${remedy.plainText}`, "run", pin));
       retry ??= { label: `Allow ${remedy.network} access and continue`, method: "POST", endpoint: `/api/packages/${p.id}/dispatch`,
         body: { planId: plan.id, network: remedy.network, runnerId: remedy.runnerId } };
     } else if (p.state === "ApprovalRequired") {
-      attention.push(item("blocked", `${p.title} needs your OK before it can start${last?.blocked?.reasons.length ? ` (${last.blocked.reasons[0]})` : ""}`, "run", p.id));
+      attention.push(item("blocked", `${p.title} needs your OK before it can start${last?.blocked?.reasons.length ? ` (${last.blocked.reasons[0]})` : ""}`, "run", pin));
     } else if (p.state === "Blocked") {
-      attention.push(item("blocked", `${p.title} is blocked${last?.blocked?.reasons.length ? `: ${last.blocked.reasons[0]}` : ""}`, "run", p.id));
+      attention.push(item("blocked", `${p.title} is blocked${last?.blocked?.reasons.length ? `: ${last.blocked.reasons[0]}` : ""}`, "run", pin));
     } else {
-      attention.push(item("failed", `${p.title} ${p.state === "Failed" ? "failed" : "stopped"}${last?.error ? `: ${last.error.split("\n")[0].slice(0, 160)}` : ""}${canRetry ? "" : " (no attempts left)"}`, "run", p.id));
+      attention.push(item("failed", `${p.title} ${p.state === "Failed" ? "failed" : "stopped"}${last?.error ? `: ${last.error.split("\n")[0].slice(0, 160)}` : ""}${canRetry ? "" : " (no attempts left)"}`, "run", pin));
       if (canRetry) retry ??= { label: "Try again", method: "POST", endpoint: `/api/packages/${p.id}/dispatch`, body: { planId: plan.id } };
     }
   }
@@ -145,12 +163,12 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
 
   if (badBatch && !openBatch) {
     attention.push(item(badBatch.state === "conflict" ? "conflict" : "integration-failed",
-      badBatch.state === "conflict" ? "Changes from different steps conflict with each other" : `Delivery did not finish: ${badBatch.steps.filter((s) => !s.ok).slice(-1)[0]?.detail ?? "see details"}`, "deliver"));
+      badBatch.state === "conflict" ? "Changes from different steps conflict with each other" : `Delivery did not finish: ${badBatch.steps.filter((s) => !s.ok).slice(-1)[0]?.detail ?? "see details"}`, "deliver", { batchId: badBatch.id }));
   }
   if (unfinished) {
     attention.push(item("integration-failed", unfinished.state === "partial"
       ? `Part of the delivery is still in place. ${unfinished.detail}`
-      : `Nothing was delivered. ${unfinished.detail}`, "deliver"));
+      : `Nothing was delivered. ${unfinished.detail}`, "deliver", { groupId: unfinished.id }));
   }
 
   if (inFlight || openBatch || delivering) {
@@ -164,7 +182,10 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   // delivered work (condition "integrated") only become startable afterwards, so a partial set is deliverable too.
   if (queued.length && !ready.length && !attention.some((a) => a.kind === "failed" || a.kind === "blocked")) {
     const all = queued.length + count(["Integrated", "Delivered", "Cancelled"]) === packages.length;
-    attention.push(item("review", `${queued.length} step${queued.length === 1 ? "" : "s"} finished and ready for your review`, "review"));
+    // one step to review opens its accepted attempt; several open the Review tab with each step listed
+    const accepted = queued.length === 1 ? attemptsOf(queued[0].id).filter((e) => e.state === "Succeeded").sort((a, b) => b.attempt - a.attempt)[0] : undefined;
+    attention.push(item("review", `${queued.length} step${queued.length === 1 ? "" : "s"} finished and ready for your review`, "review",
+      accepted ? { packageId: queued[0].id, executionId: accepted.executionId } : {}));
     const headline = unfinished ? (unfinished.state === "partial" ? "The last delivery only partly went through. See what is left to clean up."
         : "The last delivery did not go through. Nothing was delivered.")
       : all ? "All steps are finished. Review the changes, then deliver them." : "Some steps are finished. Review and deliver them so the remaining steps can start.";
@@ -179,6 +200,43 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   }
   if (retry) return out("run", "Some steps need attention before work can continue.", retry, attention);
   return out("run", progress.waiting ? "Waiting on earlier steps to finish." : "Working.", null, attention);
+}
+
+/** A batch is combining, or a group is checking or delivering. A batch of a stopped group waits for a retry, so it is not in motion. */
+function deliveryInMotion(batches: IntegrationBatch[], groups: DeliveryGroup[]) {
+  const stopped = (b: IntegrationBatch) => groups.some((g) => g.id === b.groupId && g.state !== "preparing" && g.state !== "publishing");
+  return groups.some((g) => g.state === "preparing" || g.state === "publishing") || batches.some((b) => b.state === "integrating" && !stopped(b));
+}
+
+export interface DeliveryBatchView extends Pick<IntegrationBatch, "id" | "state" | "steps" | "createdAt" | "groupId"> { repository: string }
+/**
+ * Everything the Deliver tab shows, read from one snapshot of the store: the task's summary, its newest delivery group with the
+ * state of each repository, the batches outside that group, and where the changes went. Because it is one read, the page
+ * never says "Delivered" beside a batch that is still combining, as it could when these came from separate polls.
+ */
+export interface DeliveryView {
+  summary: InitiativeSummary;
+  group?: Pick<DeliveryGroup, "id" | "initiativeId" | "state" | "detail" | "updatedAt"> & { batches: DeliveryBatchView[] };
+  /** Batches that are not part of the newest group, newest first. */
+  batches: DeliveryBatchView[];
+  deliveries: DeliveryRecord[];
+}
+
+export function deliveryView(ini: Initiative, deps: SummaryDeps & { repositoryName: (batch: IntegrationBatch) => string }): DeliveryView {
+  const { state } = deps;
+  const summary = summarizeInitiative(ini, deps);
+  const view = (b: IntegrationBatch): DeliveryBatchView =>
+    ({ id: b.id, state: b.state, steps: b.steps, createdAt: b.createdAt, groupId: b.groupId, repository: deps.repositoryName(b) });
+  const mine = Object.values(state.batches).filter((b) => b.initiativeId === ini.id).reverse();
+  const newest = Object.values(state.deliveryGroups ?? {}).filter((g) => g.initiativeId === ini.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  const group = newest && { id: newest.id, initiativeId: newest.initiativeId, state: newest.state, detail: newest.detail, updatedAt: newest.updatedAt,
+    batches: newest.batchIds.flatMap((id) => state.batches[id] ? [view(state.batches[id])] : []) };
+  const ids = new Set(mine.map((b) => b.id));
+  return {
+    summary, ...(group && { group }),
+    batches: mine.filter((b) => !newest?.batchIds.includes(b.id)).map(view),
+    deliveries: Object.values(state.deliveries).filter((d) => d.batchId && ids.has(d.batchId)).reverse(),
+  };
 }
 
 export function summarizeAll(deps: SummaryDeps): InitiativeSummary[] {

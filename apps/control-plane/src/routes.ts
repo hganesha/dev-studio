@@ -7,7 +7,7 @@ import { API_VERSION, EVENT_CATALOG } from "../../../packages/contracts/index.ts
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
-import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
+import { attentionList, deliveryView, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 import { registerPromptRoutes } from "./prompt-routes.ts";
 import { registerEnvironmentRoutes } from "./environment-routes.ts";
 
@@ -109,6 +109,9 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
   const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
+  // the Deliver tab's one read model: summary, group, batches and deliveries from the same snapshot
+  app.get("/api/initiatives/:id/delivery", wrap(async (req) => deliveryView(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(),
+    { ...summaryDeps(), repositoryName: (batch) => p.integration.repositoryName(batch) })));
   app.get("/api/summaries", wrap(async () => summarizeAll(summaryDeps())));
   app.get("/api/attention", wrap(async () => attentionList(summaryDeps())));
   const planView = (id: string) => {

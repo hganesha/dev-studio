@@ -232,7 +232,7 @@ async function deliverOnce(p: Platform, call: Awaited<ReturnType<typeof securedA
   await waitFor(() => batches().length > 0 && batches().every(b => ["published", "failed", "conflict", "rolled-back"].includes(b.state) ||
     b.state === "validated" && b.steps.some(step => step.step === "publish" && !step.ok)), 120_000)
     .catch(e => { throw new Error(`${e.message}: ${JSON.stringify(batches().map(b => ({ state: b.state, steps: b.steps })))} ${JSON.stringify(Object.values(p.store.state.deliveryGroups).filter(g => g.initiativeId === ini.id))}`); });
-  for (const url of [`/api/initiatives/${ini.id}/summary`, `/api/executions/${ex.executionId}`, "/api/integration/batches", "/api/deliveries", `/api/events?initiativeId=${ini.id}`]) await call("GET", url);
+  for (const url of [`/api/initiatives/${ini.id}/summary`, `/api/initiatives/${ini.id}/delivery`, `/api/executions/${ex.executionId}`, "/api/integration/batches", "/api/deliveries", `/api/events?initiativeId=${ini.id}`]) await call("GET", url);
   return { ex: p.store.state.executions[ex.executionId], batch: batches()[0], initiativeId: ini.id };
 }
 

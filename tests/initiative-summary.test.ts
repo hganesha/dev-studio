@@ -2,7 +2,7 @@ import "./helpers.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { packageKey } from "../packages/persistence/store.ts";
-import { attentionList, summarizeInitiative, type SummaryDeps } from "../packages/workflow-runtime/summary.ts";
+import { attentionList, deliveryView, summarizeInitiative, type SummaryDeps } from "../packages/workflow-runtime/summary.ts";
 
 const wp = (id: string, deps: string[] = [], maxAttempts = 2, repo = "R1"): any => ({
   metadata: { id, initiativeId: "I1", revision: 1 },
@@ -56,7 +56,10 @@ test("a live agent question or permission request is the first thing that needs 
   const s = summary();
   assert.deepEqual(s.attention.map((a) => a.kind), ["question", "approval"]);
   assert.match(s.attention[1].text, /run migrations/);
-  assert.equal(s.attention[0].link, "#/work/I1/run");
+  // each request links to its own step, attempt and request, not just the Run tab
+  assert.equal(s.attention[0].link, "#/work/I1/run?pkg=WP-01&ex=E1&interaction=q1");
+  assert.equal(s.attention[1].link, "#/work/I1/run?pkg=WP-01&ex=E1&interaction=a1");
+  assert.deepEqual([s.attention[0].executionId, s.attention[0].interactionId], ["E1", "q1"]);
 });
 
 test("a network block offers the recorded remedy as the one action", () => {
@@ -159,7 +162,7 @@ test("a group that failed to prepare says nothing was delivered, names the repos
   const failed = s.attention.filter((a) => a.kind === "integration-failed");
   assert.equal(failed.length, 1, "one item, not one per batch");
   assert.equal(failed[0].text, `Nothing was delivered. ${detail}`);
-  assert.equal(failed[0].link, "#/work/I1/deliver");
+  assert.equal(failed[0].link, "#/work/I1/deliver?group=G1");
   assert.equal(s.nextAction?.label, "Try delivering again");
   assert.equal(s.nextAction?.endpoint, "/api/integration/enqueue");
   assert.deepEqual(s.nextAction?.body, { initiativeId: "I1" });
@@ -192,4 +195,50 @@ test("a later successful group replaces an earlier failure", () => {
     groups: [group("failed", "old failure", { id: "G0", updatedAt: "2026-01-01" }), group("published", "Delivered to 2 repositories together.")] }).summary();
   assert.equal(s.stage, "done");
   assert.deepEqual(s.attention, []);
+});
+
+// ── Calm baseline (B1): exact attention links and one delivery read model ──
+
+test("attention links open the exact plan revision, failed attempt, and step to review", () => {
+  const waiting = make({ approved: false });
+  waiting.deps.state.plans.P1.revision = 3;
+  const approval = summarizeInitiative(waiting.ini, waiting.deps).attention[0];
+  assert.equal(approval.link, "#/work/I1/plan?plan=P1&revision=3");
+  assert.deepEqual([approval.planId, approval.planRevision], ["P1", 3]);
+
+  const failed = make({ states: { "WP-01": "Failed" }, executions: [exec("E1", "WP-01", "Failed", { attempt: 1 }), exec("E2", "WP-01", "Failed", { attempt: 2 })] }).summary();
+  assert.equal(failed.attention[0].link, "#/work/I1/run?pkg=WP-01&ex=E2", "the latest attempt, not the first");
+
+  const review = make({ states: { "WP-01": "IntegrationQueued" }, executions: [exec("E1", "WP-01", "Failed", { attempt: 1 }), exec("E2", "WP-01", "Succeeded", { attempt: 2 })] }).summary();
+  assert.equal(review.attention.find((a) => a.kind === "review")?.link, "#/work/I1/review?pkg=WP-01&ex=E2", "the accepted attempt");
+
+  const conflict = make({ states: queuedBoth, batches: [{ id: "B9", initiativeId: "I1", state: "conflict", steps: [], createdAt: "2026-01-01" }] }).summary();
+  assert.equal(conflict.attention.find((a) => a.kind === "conflict")?.link, "#/work/I1/deliver?batch=B9");
+});
+
+test("a group still opening pull requests is not 'Delivered', even after every batch and step was delivered", () => {
+  const delivered = { "WP-01": "Delivered", "WP-02": "Delivered" };
+  const s = make({ status: "delivered", repos: ["R1", "R2"], states: delivered, batches: [batch("B1", "published"), batch("B2", "published")], groups: [group("publishing")] }).summary();
+  assert.notEqual(s.stage, "done");
+  assert.equal(s.headline, "Delivering to 2 repositories together.");
+  const ungrouped = make({ status: "delivered", states: delivered, batches: [{ id: "B3", initiativeId: "I1", state: "integrating", steps: [], createdAt: "2026-01-01" }] }).summary();
+  assert.equal(ungrouped.stage, "deliver", "a batch still combining keeps the task out of done");
+  const finished = make({ status: "delivered", repos: ["R1", "R2"], states: delivered, batches: [batch("B1", "published"), batch("B2", "published")], groups: [group("published")] }).summary();
+  assert.equal(finished.stage, "done");
+});
+
+test("the delivery view reads summary, group, batches and deliveries from one snapshot", () => {
+  const delivered = { "WP-01": "Delivered", "WP-02": "Delivered" };
+  const names: Record<string, string> = { B1: "api", B2: "web", B0: "api" };
+  const at = (opts: Parameters<typeof make>[0]) => { const { ini, deps } = make(opts); return deliveryView(ini, { ...deps, repositoryName: (b) => names[b.id] }); };
+  const busy = at({ status: "delivered", repos: ["R1", "R2"], states: delivered, groups: [group("publishing")],
+    batches: [{ id: "B0", initiativeId: "I1", state: "published", steps: [], createdAt: "2025-12-31" }, batch("B1", "published"), batch("B2", "integrating")],
+    deliveries: [{ id: "D0", batchId: "B0", outcome: "created", detail: "earlier", createdAt: "2025-12-31" }, { id: "D9", batchId: "OTHER", outcome: "created", detail: "x", createdAt: "2026-01-01" }] });
+  assert.notEqual(busy.summary.stage, "done", "never Delivered beside a batch that is still combining");
+  assert.deepEqual(busy.group?.batches.map((b) => [b.repository, b.state]), [["api", "published"], ["web", "integrating"]]);
+  assert.deepEqual(busy.batches.map((b) => b.id), ["B0"], "batches outside the newest group are listed separately");
+  assert.deepEqual(busy.deliveries.map((d) => d.id), ["D0"], "only this task's deliveries");
+  const done = at({ status: "delivered", repos: ["R1", "R2"], states: delivered, groups: [group("published")], batches: [batch("B1", "published"), batch("B2", "published")] });
+  assert.equal(done.summary.stage, "done");
+  assert.ok(done.group?.batches.every((b) => b.state === "published"));
 });
