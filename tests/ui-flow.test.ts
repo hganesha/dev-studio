@@ -11,6 +11,11 @@ import fastifyStatic from "@fastify/static";
 import { build } from "vite";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
+import { packageKey } from "../packages/persistence/store.ts";
+import { dispatchable, previewReadiness, runnerCounts } from "../apps/studio-web/src/runnerReadiness.ts";
+import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
+import { checkLabel } from "../apps/studio-web/src/ui.tsx";
+import { groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
 
 /**
  * Browser smoke test for the workflow spine: describe a task, approve the plan, let the work run, review, deliver.
@@ -29,6 +34,33 @@ function loadPlaywright(): any {
 
 const WIDTHS = [1024, 1280, 1440];
 const THEMES = ["dark", "light"] as const;
+
+// The Calm baseline's read models, checked without a browser so they hold even where Chromium cannot start.
+test("calm baseline: readiness, provenance, check wording and retries read honestly", () => {
+  const runner = (runnerId: string, extra: object = {}) => ({ runnerId, status: "ready", capacity: { cpu: 8, memoryGB: 32 }, reserved: { cpu: 2, memoryGB: 4 }, ...extra });
+  const inventory = [runner("local"), runner("remote-1", { executionUnavailable: "runner job channel is offline or disabled" }), runner("gone", { status: "offline" }),
+    ...Array.from({ length: 9 }, (_, i) => runner(`vmss-0${i}`, { declaredOnly: true }))];
+  assert.deepEqual(runnerCounts(inventory), { ready: 1, connected: 3, offline: 1, declared: 9, reservedCpu: 6, liveCpu: 24 },
+    "declared members add nothing to ready capacity; only live, eligible registrations are ready");
+  assert.deepEqual(inventory.filter(dispatchable).map(r => r.runnerId), ["local"]);
+  assert.deepEqual(previewReadiness("local", inventory), { ready: true });
+  for (const id of ["vmss-00", "remote-1", "gone", "unknown", "unbound"]) assert.equal(previewReadiness(id, inventory).ready, false, `${id} is preview only`);
+  assert.match((previewReadiness("vmss-00", inventory) as { reason: string }).reason, /declared pool member/);
+
+  assert.equal(checkLabel("no_secrets_added"), "No known secret patterns found", "the check is a known-pattern scan, so it says so");
+  assert.equal(checkLabel("no_new_critical_findings"), "No known secret patterns found");
+
+  const rows = provenanceRows({ harness: "fixture" } as any, { sourceBaseline: "abcdef0123456789", environmentDigest: "sha256:0123456789abcdef0123", workPackageRevision: 1 } as any);
+  assert.deepEqual(rows.map(([label]) => label), [...PROVENANCE_LABELS]);
+  const value = Object.fromEntries(rows);
+  assert.equal(value["Source commit"], "abcdef012345…");
+  assert.equal(value["Agent"], "fixture");
+  for (const gap of ["Model", "Model tier", "Image", "Runner", "Task brief", "Policy decision"]) assert.equal(value[gap], undefined, `${gap} is an explicit gap`);
+  assert.equal(value["Upstream inputs"], "None", "no upstream input is a recorded fact, not a gap");
+
+  const grouped = groupAttempts([{ workPackageId: "WP-02", attempt: 1 }, { workPackageId: "WP-01", attempt: 2 }, { workPackageId: "WP-01", attempt: 1 }, { workPackageId: "WP-01", attempt: 3 }]);
+  assert.deepEqual(grouped.map(g => [g.step, g.latest.attempt, g.earlier.map(e => e.attempt)]), [["WP-02", 1, []], ["WP-01", 3, [2, 1]]]);
+});
 
 test("create a task, approve, run, review and deliver it in the browser", { timeout: 150_000 }, async t => {
   const playwright = loadPlaywright();
@@ -69,17 +101,47 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.goto(base);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
     await see(page.getByText("Nothing needs you."));
+    // with no repository the footer names the next step instead of claiming to be ready
+    await see(button("Add a repository to run"));
+    assert.equal(await page.getByText("Ready to run", { exact: true }).count(), 0, "nothing can run without a repository");
     await shot("01-launchpad-empty");
     await page.getByText("Developer", { exact: true }).click();
     await button("Load conformance fixtures").click();
     const repo = page.getByRole("checkbox", { name: /node-service/ });
     await see(repo);
+    await button("Add a repository to run").waitFor({ state: "detached", timeout: 15_000 });
     await repo.check();
     await page.getByRole("textbox", { name: "What should change?" }).fill("Add farewell and emphasis helpers to the greeting service.");
     await page.getByText("Advanced options").click();
     await page.getByLabel("Kind of work").selectOption("demo");
     await shot("02-launchpad-filled");
     await button("Make a plan").click();
+  });
+
+  await t.test("the step drawer is a named dialog that takes focus, keeps it, and gives it back", async () => {
+    await see(button("Approve and start"));
+    const row = page.getByRole("button", { name: /^Open details for .*Farewell helper/ });
+    const inDialog = () => page.evaluate(() => !!document.activeElement?.closest('[role="dialog"]'));
+    // open it from the keyboard, move through it with Tab, and close it with Escape
+    await row.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: /Farewell helper/ });
+    await see(dialog);
+    assert.equal(await dialog.getAttribute("aria-modal"), "true");
+    assert.ok(await inDialog(), "opening the drawer moves focus into it");
+    for (let i = 0; i < 30; i++) { await page.keyboard.press("Tab"); assert.ok(await inDialog(), `Tab ${i + 1} stays inside the drawer`); }
+    await page.keyboard.press("Shift+Tab");
+    assert.ok(await inDialog(), "Shift+Tab stays inside the drawer");
+    await shot("03a-step-drawer");
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    assert.ok(await row.evaluate((el: Element) => el === document.activeElement), "focus returns to the step that opened the drawer");
+    // the Close button returns focus the same way
+    await row.click();
+    await see(dialog);
+    await dialog.getByRole("button", { name: "Close details" }).click();
+    await dialog.waitFor({ state: "detached" });
+    assert.ok(await row.evaluate((el: Element) => el === document.activeElement), "focus returns after Close too");
   });
 
   await t.test("the plan waits for approval, then approving starts the work", async () => {
@@ -146,6 +208,78 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
 
+  await t.test("a finished attempt shows its outcome; the event stream is a small separate indicator", async () => {
+    await page.goto(`${base}/#/work/${ini.id}/run`);
+    const indicator = page.locator(".conn-indicator");
+    await see(indicator);
+    const card = page.locator(".card", { has: indicator });
+    await see(card.locator(".badge", { hasText: "Done" }));
+    assert.match(await indicator.innerText(), /^Event log (loaded|offline)$/, "a finished attempt is never called live");
+    assert.equal(await page.getByText("Live", { exact: true }).count(), 0);
+    await see(page.getByText(/^Finished/).first());
+  });
+
+  await t.test("review names the secret check for what it does and shows inputs and provenance with explicit gaps", async () => {
+    await page.goto(`${base}/#/work/${ini.id}/review`);
+    await see(page.getByText("All checks passed").first());
+    assert.equal(await page.getByText("No secrets added").count(), 0, "the old, overstated wording is gone");
+    // the step opened by default is the first one, at its accepted attempt (as the Review tab picks it)
+    const opened = page.locator("details.step-change[open]").first();
+    const summary = await (await fetch(`${base}/api/initiatives/${ini.id}/summary`)).json() as any;
+    const tries = (await (await fetch(`${base}/api/executions`)).json() as any[])
+      .filter(e => e.planId === ini.planId && e.workPackageId === summary.packages[0].id && (e.changeSetId || e.evidenceRef)).sort((a, b) => b.attempt - a.attempt);
+    const pick = tries.find(e => e.state === "Succeeded") ?? tries[0];
+    const detail = await (await fetch(`${base}/api/executions/${pick.executionId}`)).json() as any;
+    if (detail.evidence.acceptanceValidation.checks.some((c: any) => c.name === "no_secrets_added")) await see(opened.getByText("No known secret patterns found").first());
+    await opened.getByText("Execution inputs and provenance").click();
+    const gaps = provenanceRows(detail.execution, detail.evidence, detail.environment).filter(([, v]) => v === undefined).map(([label]) => label);
+    if (gaps.length) {
+      await see(opened.getByText("Not recorded for this attempt:"));
+      assert.equal(await opened.locator("dd", { hasText: /^Not recorded$/ }).count(), gaps.length, `each gap says Not recorded: ${gaps.join(", ")}`);
+    }
+    for (const label of PROVENANCE_LABELS) await see(opened.locator("dt", { hasText: new RegExp(`^${label}$`) }));
+    await shot("06a-review-provenance");
+  });
+
+  await t.test("the Deliver tab reads one snapshot, so Delivered never sits beside a batch still combining", async () => {
+    const view = await (await fetch(`${base}/api/initiatives/${ini.id}/delivery`)).json() as any;
+    assert.equal(view.summary.stage, "done");
+    const all = [...(view.group?.batches ?? []), ...view.batches];
+    assert.ok(all.length > 0 && all.every((b: any) => !["queued", "integrating"].includes(b.state)), "nothing is still combining in a delivered task");
+    assert.ok(view.deliveries.length > 0);
+    await page.goto(`${base}/#/work/${ini.id}/deliver`);
+    await see(page.getByRole("heading", { name: "Delivered", exact: true }));
+    assert.equal(await page.locator(".badge", { hasText: /^(Combining|Waiting)$/ }).count(), 0);
+  });
+
+  await t.test("runners count only live, eligible registrations as ready; declared members stay in sizing", async () => {
+    const inventory = await (await fetch(`${base}/api/runners`)).json() as any;
+    const counts = runnerCounts(inventory.runners);
+    await page.goto(`${base}/#/runners`);
+    const glance = page.locator(".glance > div").first();
+    await see(glance);
+    assert.equal(await glance.locator("b").innerText(), String(counts.ready));
+    assert.match(await glance.locator("span").innerText(), new RegExp(`^of ${counts.connected} connected runners? ready`));
+    if (counts.declared) {
+      const sizing = page.locator(".card", { hasText: "How many VMs would I need?" });
+      await see(sizing.getByText(/^Planned capacity: \d+ declared pool members?/));
+      assert.equal(await page.locator(".card", { hasText: "Where agents can run" }).getByText(/Declared, not connected/).count(), 0, "declared members are not listed as places to run");
+    }
+    await shot("12-runners");
+  });
+
+  await t.test("a preview on a declared cloud target says Preview only, not Ready", async () => {
+    await page.goto(`${base}/#/environments`);
+    await see(page.locator(".verdict").first());
+    await page.getByText("More options").click();
+    await page.getByRole("button", { name: "Dedicated", exact: true }).click();
+    const verdict = page.locator(".verdict", { hasText: "Preview only." });
+    await see(verdict);
+    assert.doesNotMatch(await verdict.innerText(), /^Ready\./);
+    await see(verdict.getByRole("link", { name: "Connect a runner" }));
+    await shot("13-environment-preview-only");
+  });
+
   // a task across two repositories: api is changed first, and web waits for it to be integrated
   const multi = await (async () => {
     const repoAt = (name: string, files: Record<string, string>) => {
@@ -198,13 +332,68 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     assert.equal(created.length, 2, "each repository received its own delivery");
   });
 
+  // a task with a retried step and an agent waiting on a question, seeded directly (no agent runs)
+  await t.test("attention links open the exact attempt and request, and retries sit under their step", async () => {
+    const task = await studio.createInitiative("Seeded retries and a question", "Seeded attempts for the Run tab", ini.repositoryIds, "demo");
+    const plan = await studio.planInitiative(task.id);
+    studio.approvePlan(plan.id);
+    const [first, second] = plan.packages;
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    studio.store.mutate(s => {
+      const add = (executionId: string, wp: typeof first, attempt: number, state: any, secondsAgo: number) => {
+        s.executions[executionId] = { executionId, attempt, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture", state,
+          idempotencyKey: executionId, startedAt: iso(secondsAgo), endedAt: state === "Running" ? undefined : iso(secondsAgo - 5), steering: [], ...(state === "Failed" && { error: "tests failed" }) };
+      };
+      add("EX-SEED-1", first, 1, "Failed", 120);
+      add("EX-SEED-2", first, 2, "Succeeded", 60);
+      add("EX-SEED-3", second, 1, "Running", 30);
+      s.packageStates[packageKey(plan.id, first.metadata.id)].state = "IntegrationQueued";
+      s.packageStates[packageKey(plan.id, second.metadata.id)].state = "Running";
+    });
+    const question = { id: "INT-SEED", kind: "question", questions: [{ id: "q", question: "Which greeting should it use?", options: [{ label: "Hello" }], allowOther: true }] };
+    const pending = studio.engine.pendingInteractions.bind(studio.engine);
+    studio.engine.pendingInteractions = ((id: string) => id === "EX-SEED-3" ? [question] : pending(id)) as typeof studio.engine.pendingInteractions;
+    t.after(() => { studio.engine.pendingInteractions = pending; });
+
+    await page.goto(`${base}/#/work`);
+    const entry = page.locator("a.list-row", { hasText: "is asking you a question" });
+    await see(entry);
+    assert.equal(await entry.getAttribute("href"), `#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-SEED-3&interaction=INT-SEED`);
+    await entry.click();
+    await page.waitForFunction(() => document.activeElement?.id === "interaction-INT-SEED", undefined, { timeout: 15_000 });
+    await see(page.getByText("Which greeting should it use?"));
+    // the running attempt's connection is a small indicator beside its state, not its outcome
+    const card = page.locator(".card", { has: page.locator(".conn-indicator") });
+    await see(card.locator(".badge", { hasText: "Running" }));
+
+    const steps = page.locator(".step-attempts");
+    assert.equal(await steps.count(), 2, "one entry per step, not one per attempt");
+    const retried = page.getByRole("group", { name: new RegExp(`^${first.metadata.id} `) });
+    await see(retried);
+    assert.match(await retried.locator("button").first().innerText(), /Attempt 2/);
+    const earlier = retried.locator(".retry-row");
+    assert.equal(await earlier.count(), 1);
+    assert.match(await earlier.innerText(), /Attempt 1/);
+    await earlier.click();
+    await see(page.locator(".errbox", { hasText: "tests failed" }));
+    await shot("11a-retries-grouped");
+
+    // a link to a request that is no longer open says so instead of showing nothing
+    await page.goto(`${base}/#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-SEED-3&interaction=INT-ANSWERED`);
+    await see(page.getByText("The request this link pointed to is no longer open", { exact: false }));
+    // and a plan link for an older revision says which revision is shown
+    await page.goto(`${base}/#/work/${task.id}/plan?plan=PLAN-OLD&revision=1`);
+    await see(page.getByText(/The link you followed was for revision 1 of the plan/));
+    studio.store.mutate(s => { s.executions["EX-SEED-3"].state = "Cancelled"; s.executions["EX-SEED-3"].endedAt = iso(0); s.initiatives[task.id].status = "cancelled"; });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
   await fetch(`${base}/api/initiatives/${second.id}/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
   await t.test("pages fit at common widths in both themes with the primary action fully visible", async () => {
-    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""]] as const;
+    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], [`work/${ini.id}/deliver`, ""], ["runners", ""], ["environments", ""]] as const;
     for (const theme of THEMES) for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       for (const [hash, primary] of pages) {
