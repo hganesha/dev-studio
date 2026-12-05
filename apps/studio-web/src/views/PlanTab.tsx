@@ -59,7 +59,9 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
         <KV items={[
           ["Step ID", <span className="mono">{pkg.id}</span>],
           ["State", pkg.state],
-          ["Source", <>{repoName(wp.spec.repositories[0].id)} · {wp.spec.repositories[0].branch ?? "Pinned commit"}{wp.spec.repositories[0].folder ? " · " + wp.spec.repositories[0].folder : ""}</>],
+          ...(wp.spec.repositories.length > 1
+            ? [["Repositories", <>{wp.spec.repositories.map((r: any) => repoName(r.id)).join(" + ")} <span className="dim">· changed together in one shared workspace</span></>] as [string, React.ReactNode]]
+            : [["Source", <>{repoName(wp.spec.repositories[0].id)} · {wp.spec.repositories[0].branch ?? "Pinned commit"}{wp.spec.repositories[0].folder ? " · " + wp.spec.repositories[0].folder : ""}</>] as [string, React.ReactNode]]),
           ["Target", wp.spec.target ? <>{repoName(wp.spec.target.repositoryId)}{wp.spec.target.branch ? " · " + wp.spec.target.branch : ""}</> : "Default delivery"],
           ["Agent", <>{wp.spec.execution.preferredHarness} <span className="dim">→ {wp.spec.execution.fallbackHarnesses.join(", ") || "none"}</span></>],
           ["Attempts / timeout", `${wp.spec.execution.maxAttempts} · ${wp.spec.execution.timeoutMinutes} min`],
