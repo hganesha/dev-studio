@@ -19,8 +19,13 @@ Run each harness you have, then send the output or let me run it in a session on
 
 ## 3. Real GitHub rollback (needs a real token, on your machine)
 - Only tested against an in-memory model; the sandbox proxy blocked the real ref changes.
-- Run the rollback check against a throwaway repository you own: publish a branch and draft PR, force a later failure, confirm the draft closes and the branch is removed or restored.
-- Done when: it passes against real GitHub, and the check is kept as a script beside `live-check`.
+- The check is `scripts/github-rollback-check.ts`. It uses the real `GitHubPublisher` in three scenarios: a new branch and draft rolled back (draft closed, branch deleted); an existing branch moved forward and rolled back (branch back at its previous head); a branch someone else pushed to after publication (rollback refuses and leaves it alone).
+- You need a throwaway repository you own with at least one commit on its default branch (public, or private on a plan with draft pull requests), and a token with Contents and Pull requests write access to it.
+- First run it without `--yes`: it prints exactly what it will do and changes nothing. Then run it with `--yes`:
+  `DEVSTUDIO_GITHUB_TOKEN=$(gh auth token) npm run github-rollback-check -- --repo <you>/<throwaway>`
+  `DEVSTUDIO_GITHUB_TOKEN=$(gh auth token) npm run github-rollback-check -- --repo <you>/<throwaway> --yes`
+- It touches only its own three `devstudio/delivery/init-rbcheck…` branches, refuses this project's repository, and cleans up afterwards, also on failure or Ctrl-C. The closed drafts stay in the repository's closed list. Its logic is covered without network access by `tests/github-rollback-check.test.ts`.
+- Done when: it passes against real GitHub (exit code 0, 9/9 checks).
 
 ## 4. Complexity rating and model tier (new feature)
 Today nothing rates a work package's difficulty, and no adapter passes `--model` or an effort setting, so every run uses the CLI default.
