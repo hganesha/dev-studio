@@ -4,7 +4,7 @@ import type {
   RuntimeAdapter, SessionHandle, SessionStatus,
 } from "../../packages/contracts/index.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
-import { renderTaskBrief } from "../harness-common/base.ts";
+import { AGENT_CANCELLED_TURN, renderTaskBrief } from "../harness-common/base.ts";
 import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
 
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
@@ -125,8 +125,12 @@ export class CodexAppSession {
     }
     if (method === "turn/completed" && object(params.turn).id === this.turnId) {
       const turn = object(params.turn);
-      if (this.status !== "cancelled") this.status = turn.status === "completed" ? "completed" : turn.status === "interrupted" ? "cancelled" : "failed";
-      if (this.status === "failed") this.event("error", string(object(turn.error).message) ?? "Codex turn failed");
+      // Only a Studio-requested cancel (cancel() sets the status first) is a cancellation. A turn that Codex
+      // interrupted on its own is a failure, which the engine verifies and may retry.
+      if (this.status !== "cancelled") this.status = turn.status === "completed" ? "completed" : "failed";
+      if (this.status === "failed") {
+        this.event("error", turn.status === "interrupted" ? AGENT_CANCELLED_TURN : string(object(turn.error).message) ?? "Codex turn failed");
+      }
       this.closing = true;
       this.clearInteractions();
       void this.adapter.writeInput!(this.req.runtime, null).catch(() => this.adapter.terminate(this.req.runtime).catch(() => {}));

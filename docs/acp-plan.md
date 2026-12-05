@@ -123,7 +123,7 @@ The choice is recorded in the `session.started` event and in evidence, together 
 5. Close: send `session/close` if supported, then close stdin. The process exits, and `collect()` runs unchanged (git diff of the workspace).
 6. Other stop reasons:
    - `refusal`, `max_tokens`, `max_turn_requests` → `failed`, with the reason in the error event. `classifyFailure` sees the text.
-   - `cancelled` → `cancelled`.
+   - `cancelled` → `cancelled` when Studio asked for it (cancel, or interrupt-and-steer). An agent that cancels its own turn → `failed` with "the agent cancelled its own turn"; the engine verifies the work and the retry policy applies. Codex App Server's `interrupted` turn status follows the same rule.
 
 ### 4.5 Mapping events
 
@@ -146,9 +146,9 @@ The choice is recorded in the `session.started` event and in evidence, together 
 2. When `session/request_permission` arrives, map `toolCall.kind` and `rawInput` (`execute` → the command, `edit` / `delete` / `move` → paths) to a decision:
    - **allowed by policy** → `allow_once`
    - **denied by policy** → `reject_once`
-   - **neither**: if a person may answer (the session is interactive), raise an `AgentInteraction` of kind `approval`. This reuses the Cockpit approval UI that Codex already has. Otherwise reject.
+   - **neither**: if a person may answer (the harness declares `supports.approvals` and the run is not a read-only review), raise an `AgentInteraction` of kind `approval`. This reuses the Cockpit approval UI that Codex already has. Otherwise `reject_once`, recorded with the rule "no one can answer".
 3. Never select `allow_always` / `reject_always`. The agent would store and scope those itself, beyond our policy.
-4. Answer every pending request with `cancelled` on cancel, as the spec requires.
+4. Answer every pending request with `cancelled` on cancel, as the spec requires, after sending `session/cancel` to the root and every cancellable child. A `cancelled` reply that arrives first reads as one rejected tool call.
 5. Record every decision in evidence: tool call, rule matched, who decided.
 
 **Caveat: an agent only asks about what its own mode tells it to ask about.** If an adapter starts in a permissive mode, most actions never reach us. So:
@@ -158,7 +158,7 @@ The choice is recorded in the `session.started` event and in evidence, together 
 
 **Steering** (`supports.steer: true` for ACP harnesses):
 - Default: queue the instruction and send it as a new `session/prompt` in the same session after `end_turn`, before closing. The agent keeps its context; today the instruction would wait for a whole new attempt.
-- "Interrupt and steer" (an explicit option in the Cockpit): `session/cancel`, wait for `cancelled`, then prompt with the instruction. Work done so far stays in the workspace.
+- "Interrupt and steer" (an explicit option in the Cockpit): `session/cancel`, wait for `cancelled`, then prompt with the instruction. Work done so far stays in the workspace. The wait is bounded by the cancel grace period; an agent that does not end its turn in time fails the attempt and its process is terminated.
 
 **Cancel:** `session/cancel`, then the existing `runtimeAdapter.terminate` after a grace period if the process does not exit.
 

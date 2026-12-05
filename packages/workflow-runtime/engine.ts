@@ -1,5 +1,6 @@
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
 import { resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
+import { AGENT_CANCELLED_TURN } from "../../adapters/harness-common/base.ts";
 import { probeHarnessIntegrations } from "../runner-transport/integration-probes.ts";
 import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
 import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
@@ -524,7 +525,13 @@ export class WorkflowEngine {
     }
     clearTimeout(agentTimer);
     const status = await harness.inspect(session);
-    if (live.cancelled || status.state === "cancelled") {
+    // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
+    // turn cancelled on its own has failed: its changes are verified and the normal retry policy applies.
+    if (status.state === "cancelled" && !live.cancelled) {
+      lastError = status.detail ?? AGENT_CANCELLED_TURN;
+      this.emit("agent.message", ex, { level: "error", text: lastError }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
+    }
+    if (live.cancelled) {
       if (remote) await remote.sync(runtime, ws.baseline).catch(() => {});
       await this.checkpointAndRelease(ex, wp, plan, env, ws, live, "cancelled");
       this.exTo(ex, ex.state === "Interrupted" ? "Interrupted" : "Cancelled");
@@ -625,7 +632,9 @@ export class WorkflowEngine {
     }
     // 7 ── failure classification + adaptive retry (Pi invoked only for substantive decisions)
     const cls = this.d.supervisor.classifyFailure({ error: lastError, verificationFailed: !acc.result.passed, scopeViolation: !scope.passed && changes.files.length > 0, exitCode: status.state === "completed" ? 0 : 1 });
-    this.exTo(ex, "Failed", { error: `${cls.kind}: ${cls.rationale}` });
+    // the harness's own reason (a refusal, a self-cancelled turn) belongs on the attempt beside the classification
+    const harnessReason = status.state !== "completed" ? (lastError ?? status.detail)?.slice(0, 300) : undefined;
+    this.exTo(ex, "Failed", { error: `${cls.kind}: ${cls.rationale}${harnessReason ? ` (${harnessReason})` : ""}` });
     this.emit("agent.execution.completed", ex, { outcome: "failed", classification: cls }, { actor: { type: "agent", identity: "pi-supervisor" } });
     this.live.delete(ex.executionId);
     if (cls.retry && ex.attempt < wp.spec.execution.maxAttempts) {

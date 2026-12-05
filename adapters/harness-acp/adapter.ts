@@ -6,7 +6,7 @@ import { nowIso } from "../../packages/common/canonical.ts";
 import { ROOT, run } from "../../packages/common/fsutil.ts";
 import { brokerCredentials, CliHarnessAdapter, PORTABLE_RESUME_NOTE, type CliHarnessConfig } from "../harness-common/base.ts";
 import { AcpSession, handshakeInfo, initializeParams, type AcpTiming } from "./client.ts";
-import { object, permissionRules } from "./permissions.ts";
+import { canAnswer, object, permissionRules } from "./permissions.ts";
 
 interface AcpProbe { ok: boolean; at: string; detail: string; version?: string }
 export interface AcpHarnessConfig {
@@ -60,7 +60,8 @@ export class AcpHarnessAdapter extends CliHarnessAdapter {
     const descriptor = req.execution.launchDescriptor;
     if (descriptor && (descriptor.integrationId !== this.acp.cli.capabilities.integration.preferred ||
         descriptor.harness !== this.id || !req.launch.keepStdinOpen)) throw new Error("ACP launch disagrees with its descriptor");
-    const session = new AcpSession(req, adapter, this.acp.policy(req.runtime, req.context), this.acp.timing);
+    const session = new AcpSession(req, adapter, this.acp.policy(req.runtime, req.context), this.acp.timing,
+      canAnswer(req, this.acp.cli.capabilities.supports.approvals));
     const handle = await session.start();
     this.acpSessions.set(handle.sessionId, session);
     return handle;
