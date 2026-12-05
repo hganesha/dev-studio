@@ -88,6 +88,21 @@ export function compositeCommand(parts: { dir: string; command?: string }[]): st
   return present.length ? present.map(part => `(cd ${quote(part.dir)} && ${part.command})`).join(" && ") : undefined;
 }
 
+/** Workflow checks that only name repository files and run commands from the repository root; these can be moved into a directory. */
+const MOVABLE = new Set(["test", "probe", "targetProbe", "sourceProbe", "prepare", "recover", "compatibility", "tolerance", "inputFiles", "samples",
+  "metricUnit", "expectedFailure", "minimumImprovementPct", "direction", "migrationOrder", "expectedInventory"]);
+export const movableChecks = (checks?: WorkPackage["spec"]["checks"]) => Object.keys(checks ?? {}).every(key => MOVABLE.has(key));
+
+/** The same checks for a repository that lives in `dir` of a shared workspace: commands run there, file paths gain the directory. */
+export function checksInDirectory(checks: NonNullable<WorkPackage["spec"]["checks"]>, dir: string) {
+  const run = (command: string) => `(cd ${quote(dir)} && mkdir -p .devstudio && { ${command}\n})`;
+  const moved = { ...checks };
+  for (const key of ["test", "probe", "targetProbe", "sourceProbe", "prepare", "recover"] as const) if (moved[key]) moved[key] = run(moved[key]!);
+  if (moved.compatibility) moved.compatibility = moved.compatibility.map(entry => ({ ...entry, command: run(entry.command) }));
+  if (moved.inputFiles) moved.inputFiles = moved.inputFiles.map(path => `${dir}/${path}`);
+  return moved;
+}
+
 /**
  * The step as it runs in a shared workspace: the same step, but scope globs and the verification command are relative to
  * the shared workspace, and every read-only member is protected. A step over several repositories already carries
@@ -101,5 +116,6 @@ export function inSharedWorkspace(wp: WorkPackage, shared: { repositoryId: strin
   const scope = spansRepositories ? { ...wp.spec.scope } : { writable: prefix(wp.spec.scope.writable), protected: prefix(wp.spec.scope.protected) };
   scope.protected = [...scope.protected, ...members.filter(m => m.access === "read").map(m => `${m.dir}/**`)];
   const verifyCommand = spansRepositories ? wp.spec.verifyCommand : compositeCommand([{ dir: own.dir, command: wp.spec.verifyCommand }]);
-  return { ...wp, spec: { ...wp.spec, scope, verifyCommand, repositories: [{ id: shared.repositoryId, baseline: shared.commit, snapshotId: shared.snapshotId }] } };
+  const checks = !spansRepositories && wp.spec.checks && movableChecks(wp.spec.checks) ? checksInDirectory(wp.spec.checks, own.dir) : wp.spec.checks;
+  return { ...wp, spec: { ...wp.spec, scope, verifyCommand, ...(checks && { checks }), repositories: [{ id: shared.repositoryId, baseline: shared.commit, snapshotId: shared.snapshotId }] } };
 }

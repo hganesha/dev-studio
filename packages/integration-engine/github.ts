@@ -119,6 +119,11 @@ export class GitHubPublisher implements PullRequestPublisher {
     }
     if (sha === undefined && previous) throw new Error("the delivery branch is gone; it was not restored");
     if (sha !== undefined && sha !== head && sha !== previous) throw new Error("the delivery branch changed after publication, so it was left alone");
+    // a crash can lose the note of whether we opened the request; our request names the head it was opened for, an older one does not
+    if (number && previous && created === undefined) {
+      const found = await this.api(target, `/pulls/${number}`, token);
+      if (found.ok) created = ((await found.json() as { body?: string }).body ?? "").includes(`\`${head}\``);
+    }
     // close the draft first so a half-undone delivery never leaves an open request pointing at a deleted branch
     if (number && (!previous || created)) {
       const closed = await this.api(target, `/pulls/${number}`, token, { state: "closed" }, "PATCH");

@@ -31,7 +31,7 @@ const fixture = (w: any, edits: { path: string; content: string }[]) => {
 const finished = (studio: any, id: string) => !["Running", "Provisioning", "Requested", "Checkpointing", "Verifying"].includes(studio.store.state.executions[id].state);
 
 /** One step over api and web, run to "ready to deliver". */
-async function togetherTask() {
+async function togetherTask(extras?: (plan: any, shared: any, web: any) => any[], selfContained = false) {
   const studio = await createPlatform({ dataDir: DATA, reconcile: false });
   const apiPath = makeRepo("api", { "src/version.js": "export const v = 1;\n", "test/version.test.js": noopTest });
   const webPath = makeRepo("web", { "src/app.js": "export const app = 1;\n", "test/app.test.js": noopTest });
@@ -47,15 +47,19 @@ async function togetherTask() {
   a.spec.verifyCommand = compositeCommand([{ dir: "api", command: a.spec.verifyCommand }, { dir: "web", command: b.spec.verifyCommand }]);
   fixture(a, [
     { path: "api/src/health.js", content: "export const health = () => 'ok';\n" },
-    { path: "web/src/status.js", content: "import { health } from '../../api/src/health.js';\nexport const status = () => health();\n" },
+    { path: "web/src/status.js", content: selfContained ? "export const status = () => 'ok';\n" : "import { health } from '../../api/src/health.js';\nexport const status = () => health();\n" },
     { path: "web/test/status.test.js", content: "import { test } from 'node:test'; import assert from 'node:assert/strict'; import { status } from '../src/status.js';\ntest('status', () => assert.equal(status(), 'ok'));\n" },
   ]);
   plan.packages.splice(1, 1);
+  const more = extras?.(plan, a, b) ?? [];
+  plan.packages.push(...more);
   studio.approvePlan(plan.id);
-  const ex = await studio.engine.dispatch(plan.id, a.metadata.id, { network: "approved-registry" });
-  await waitFor(() => finished(studio, ex.executionId), 120_000);
-  const done = studio.store.state.executions[ex.executionId];
-  assert.equal(done.state, "Succeeded", done.error);
+  for (const w of [a, ...more]) {
+    const ex = await studio.engine.dispatch(plan.id, w.metadata.id, { network: "approved-registry" });
+    await waitFor(() => finished(studio, ex.executionId), 120_000);
+    const done = studio.store.state.executions[ex.executionId];
+    assert.equal(done.state, "Succeeded", done.error);
+  }
   return { studio, api, web, apiPath, webPath, ini, plan, step: a, branch: `devstudio/delivery/${ini.id.toLowerCase()}` };
 }
 
@@ -134,4 +138,77 @@ test("a step that built against another repository's code is checked with it at 
   assert.equal(state(consumer.metadata.id), "Delivered");
   assert.match(gitOut(webPath, "show", `devstudio/delivery/${ini.id.toLowerCase()}:src/status.js`), /up/);
   assert.ok(batch.steps.some(s => s.step === "validate" && s.ok), "the consumer's check passed with the producer's code mounted");
+});
+
+test("each repository can pass its own check and the pair still be stopped before anything is published", { timeout: 300_000 }, async () => {
+  const t = await togetherTask((plan, shared, web) => {
+    // two more steps, one per repository. Alone, each passes; together the web test fails because api now says "off".
+    const apiExtra = structuredClone(plan.packages[0]);
+    apiExtra.metadata.id = "WP-90"; apiExtra.spec.title = "Add a flag to api"; apiExtra.spec.repositories = [structuredClone(shared.spec.repositories[0])];
+    delete apiExtra.spec.repositories[0].dir; delete apiExtra.spec.repositories[0].verifyCommand;
+    apiExtra.spec.verifyCommand = shared.spec.repositories[0].verifyCommand;
+    apiExtra.spec.scope = { writable: ["src/flag.js"], protected: [] };
+    fixture(apiExtra, [{ path: "src/flag.js", content: "export const flag = 'off';\n" }]);
+    const webExtra = structuredClone(web);
+    webExtra.metadata.id = "WP-91"; webExtra.spec.title = "Honour the api flag in web";
+    webExtra.spec.scope = { writable: ["test/flag.test.js"], protected: [] };
+    fixture(webExtra, [{ path: "test/flag.test.js", content:
+      "import { test } from 'node:test'; import assert from 'node:assert/strict';\n" +
+      "test('flag', async () => { const flag = await import('../../api/src/flag.js').then(m => m.flag, () => 'on'); assert.equal(flag, 'on'); });\n" }]);
+    return [apiExtra, webExtra];
+  }, true);
+  const app = Fastify();
+  await registerRoutes(app, t.studio);
+  const res = await app.inject({ method: "POST", url: "/api/integration/enqueue", payload: { initiativeId: t.ini.id } });
+  const batches = res.json<{ id: string; groupId?: string }[]>();
+  assert.equal(batches.length, 2);
+  await waitFor(() => ["published", "failed", "rolled-back", "partial"].includes(t.studio.store.state.deliveryGroups[batches[0].groupId!].state), 180_000);
+  const group = t.studio.store.state.deliveryGroups[batches[0].groupId!];
+  assert.equal(group.state, "failed", group.detail);
+  assert.match(group.detail, /combined as they will be delivered/);
+  assert.match(group.detail, /Nothing was delivered/);
+  assert.equal(refOf(t.apiPath, t.branch), undefined);
+  assert.equal(refOf(t.webPath, t.branch), undefined);
+  assert.equal(t.studio.store.state.packageStates[packageKey(t.plan.id, t.step.metadata.id)].state, "IntegrationQueued");
+});
+
+test("a consumer can depend on the producer's new code as a package, with no registry, and is delivered with that dependency", { timeout: 240_000 }, async () => {
+  const studio = await createPlatform({ dataDir: DATA, reconcile: false });
+  const api = await studio.registerRepository(makeRepo("api", { "package.json": JSON.stringify({ name: "api", version: "1.0.0", type: "module", exports: "./src/index.js", scripts: { test: "node --test" } }), "src/index.js": "export const version = 1;\n", "test/index.test.js": noopTest }), "api", {});
+  const webPath = makeRepo("web", { "src/app.js": "export const app = 1;\n", "test/app.test.js": noopTest });
+  const web = await studio.registerRepository(webPath, "web", {});
+  await studio.inspectRepository(api.id); await studio.inspectRepository(web.id);
+  const ini = await studio.createInitiative("Use the new api", "Api gets a health function; web uses it as a package", [api.id, web.id], "feature");
+  const plan = await studio.planInitiative(ini.id);
+  const [producer, consumer] = plan.packages;
+  consumer.spec.dependencies = [{ package: producer.metadata.id, kind: "artifact", condition: "integrated" }];
+  fixture(producer, [{ path: "src/index.js", content: "export const version = 1;\nexport const health = () => 'ok';\n" }]);
+  producer.spec.scope = { writable: ["src/index.js"], protected: [] };
+  // web declares api as a local package; installing it links the producer's code, exactly as a published version would resolve
+  const pkg = JSON.stringify({ name: "web", type: "module", scripts: { test: "node --test" }, dependencies: { api: "file:../api" } });
+  consumer.spec.scope = { writable: ["package.json", "src/status.js", "test/status.test.js"], protected: [] };
+  consumer.spec.verifyCommand = "npm install --offline --no-audit --no-fund >/dev/null 2>&1 && npm test";
+  fixture(consumer, [
+    { path: "web/package.json", content: pkg },
+    { path: "web/src/status.js", content: "import { health } from 'api';\nexport const status = () => health();\n" },
+    { path: "web/test/status.test.js", content: "import { test } from 'node:test'; import assert from 'node:assert/strict'; import { status } from '../src/status.js';\ntest('status', () => assert.equal(status(), 'ok'));\n" },
+  ]);
+  studio.approvePlan(plan.id);
+  const state = (id: string) => studio.store.state.packageStates[packageKey(plan.id, id)]?.state;
+  await studio.engine.dispatch(plan.id, producer.metadata.id, { network: "approved-registry" });
+  await waitFor(() => state(producer.metadata.id) === "IntegrationQueued", 120_000);
+  const app = Fastify();
+  await registerRoutes(app, studio);
+  await app.inject({ method: "POST", url: "/api/integration/enqueue", payload: { initiativeId: ini.id } });
+  await waitFor(() => state(producer.metadata.id) === "Delivered", 120_000);
+  const ex = await studio.engine.dispatch(plan.id, consumer.metadata.id, { network: "approved-registry" });
+  await waitFor(() => finished(studio, ex.executionId), 120_000);
+  const done = studio.store.state.executions[ex.executionId];
+  assert.equal(done.state, "Succeeded", done.error);
+  await app.inject({ method: "POST", url: "/api/integration/enqueue", payload: { initiativeId: ini.id } });
+  await waitFor(() => state(consumer.metadata.id) === "Delivered" || Object.values(studio.store.state.batches).some(b => b.state === "failed"), 120_000);
+  assert.equal(state(consumer.metadata.id), "Delivered", JSON.stringify(Object.values(studio.store.state.batches).map(b => b.steps)));
+  const branch = `devstudio/delivery/${ini.id.toLowerCase()}`;
+  assert.match(gitOut(webPath, "show", `${branch}:package.json`), /"api":\s*"file:\.\.\/api"/);
+  assert.equal(refOf(studio.store.state.repositories[api.id].path, branch) !== undefined, true, "the producer was delivered in its own repository");
 });

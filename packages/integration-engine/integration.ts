@@ -91,15 +91,17 @@ export class IntegrationEngine {
    * another repository's code is checked the same way, in a shared workspace: this repository at the candidate, the step's other
    * repositories as the step left them, and mounted upstream code as it was integrated.
    */
-  private async checkOn(item: ReturnType<IntegrationEngine["origin"]>, scratch: string, head: string): Promise<{ source: string; commit: string; command?: string; cleanup?: string }> {
+  private async checkOn(item: ReturnType<IntegrationEngine["origin"]>, final: Map<string, { commit: string; sourcePath: string }>): Promise<{ source: string; commit: string; command?: string; cleanup?: string }> {
     const { wp, execution, repo, whole } = item;
     const recorded = execution.workspaceMembers;
-    if (!recorded?.length) return { source: scratch, commit: head, command: wp.spec.verifyCommand };
+    const own = final.get(repo.id);
+    if (!recorded?.length) return { source: own!.sourcePath, commit: own!.commit, command: wp.spec.verifyCommand };
     const s = this.store.state;
     const parts = Object.values(s.changeSets).filter(part => part.derivedFrom === whole.id);
     const members: CompositeMember[] = [];
     for (const member of recorded) {
-      if (member.repositoryId === repo.id) { members.push({ ...member, commit: head, sourcePath: scratch }); continue; }
+      const prepared = final.get(member.repositoryId);
+      if (prepared) { members.push({ ...member, commit: prepared.commit, sourcePath: prepared.sourcePath }); continue; }
       const sibling = member.access === "write" ? parts.find(part => part.repositoryId === member.repositoryId) : undefined;
       members.push(sibling
         ? { ...member, commit: sibling.commit!, sourcePath: join(dirname(this.store.path), "workspaces", `${execution.workspaceId}.members`, sibling.memberDir ?? member.dir) }
@@ -109,6 +111,38 @@ export class IntegrationEngine {
     const built = await buildComposite(path, members);
     const command = inSharedWorkspace(wp, { repositoryId: repo.id, commit: built.commit }, members).spec.verifyCommand;
     return { source: built.path, commit: built.commit, command, cleanup: path };
+  }
+
+  /**
+   * Before a group publishes anything: a step that changed several repositories is checked once more with every one of its
+   * repositories exactly as it is about to be delivered, so work from other steps in those repositories cannot break the pair unnoticed.
+   */
+  private async crossCheck(group: DeliveryGroup): Promise<string | undefined> {
+    const s = this.store.state;
+    const batches = group.batchIds.map(id => s.batches[id]).filter(b => b?.state === "validated" && b.candidatePath && b.validatedHead);
+    const final = new Map(batches.map(b => [b.repositoryId!, { commit: b.validatedHead!, sourcePath: b.candidatePath! }]));
+    const seen = new Set<string>();
+    for (const batch of batches) {
+      for (const id of batch.changeSetIds) {
+        const change = s.changeSets[id];
+        if (!change?.derivedFrom || seen.has(change.derivedFrom)) continue;
+        seen.add(change.derivedFrom);
+        const touched = batches.filter(b => b.changeSetIds.some(other => s.changeSets[other]?.derivedFrom === change.derivedFrom));
+        if (touched.length < 2) continue; // one repository's share is already checked against the step's other code
+        const item = this.origin(id, batch.initiativeId);
+        const check = await this.checkOn(item, final);
+        try {
+          if (!check.command) continue;
+          const outcome = await this.verify(check.source, check.commit, item.environment, check.command);
+          const evidence = this.artifacts.putJson({ groupId: group.id, executionId: item.execution.executionId, command: check.command,
+            environmentDigest: item.environment.compiled.lock!.environmentDigest, ...outcome });
+          const detail = `${item.wp.metadata.id}: combined check across ${touched.map(b => this.repositoryName(b)).join(" and ")}: exit ${outcome.code} (${evidence.uri})`;
+          this.store.mutate(() => { for (const b of touched) b.steps.push({ step: "validate", ok: outcome.code === 0, detail, at: nowIso() }); });
+          if (outcome.code) return `${item.wp.spec.title} does not pass its checks with ${touched.map(b => this.repositoryName(b)).join(" and ")} combined as they will be delivered`;
+        } finally { if (check.cleanup) rmSync(check.cleanup, { recursive: true, force: true }); }
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -208,7 +242,7 @@ export class IntegrationEngine {
           const mine = scopeIn(item.wp, item.repo.id);
           // acceptance checks look at this repository's change only, so they see its own scope
           const wp = item.wp.spec.repositories.length > 1 ? { ...item.wp, spec: { ...item.wp.spec, scope: mine, repositories: item.wp.spec.repositories.filter(r => r.id === item.repo.id) } } : item.wp;
-          const check = await this.checkOn(item, scratch, head);
+          const check = await this.checkOn(item, new Map([[item.repo.id, { commit: head, sourcePath: scratch! }]]));
           try {
             const commands = check.command ? [check.command] : [];
             const workflows = wp.spec.acceptance.flatMap(id => changeVerifiers.has(id) ? [{ id, verify: changeVerifiers.get(id)! }] : []);
@@ -378,6 +412,12 @@ export class IntegrationEngine {
           const prior = (group.published ?? []).filter(id => s.batches[id]?.state === "published");
           const kept = prior.length ? ` Still in place from an earlier attempt: ${prior.map(id => this.repositoryName(s.batches[id])).join(", ")}.` : "";
           this.setGroup(group, { state: prior.length ? "partial" : "failed", detail: `${failure}.${kept}` });
+          this.ledger.emitEvent({ eventType: "delivery.group.failed", initiativeId, payload: { groupId: group.id, batchIds: group.batchIds, reason: group.detail } });
+          return group;
+        }
+        const combined = await this.crossCheck(group);
+        if (combined) {
+          this.setGroup(group, { state: "failed", detail: `${combined}. Nothing was delivered.` });
           this.ledger.emitEvent({ eventType: "delivery.group.failed", initiativeId, payload: { groupId: group.id, batchIds: group.batchIds, reason: group.detail } });
           return group;
         }

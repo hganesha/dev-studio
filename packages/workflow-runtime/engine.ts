@@ -3,7 +3,7 @@ import { serviceEnvironmentPrefix } from "../contracts/index.ts";
 import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
 import { git, STAGE_ALL } from "../common/fsutil.ts";
 import { repositoryDirectories } from "../common/names.ts";
-import { buildComposite, inSharedWorkspace, splitComposite, type CompositeMember } from "../workspace-manager/composite.ts";
+import { buildComposite, inSharedWorkspace, movableChecks, splitComposite, type CompositeMember } from "../workspace-manager/composite.ts";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type {
@@ -216,9 +216,10 @@ export class WorkflowEngine {
    * integrated code (a dependency in a different repository). Undefined for the ordinary one-repository step.
    */
   private sharedMembers(wp: WorkPackage, plan: ExecutionPlan, primary: RepositorySnapshot, mounts: Map<string, { commit: string; sourcePath: string }>): CompositeMember[] | undefined {
-    // Workflow-specific checks (migration, conversion, performance, audit…) name files and run commands from the repository root,
-    // which a shared workspace moves into a subdirectory. Those steps keep working one repository at a time.
-    const specialised = Object.keys(wp.spec.checks ?? {}).length > 0;
+    // Comparison workflows (migration, conversion, performance) can run inside the repository's directory. Other kinds of
+    // workflow-specific checks (previews, audits, service checks) name files and run commands from the repository root and
+    // keep working one repository at a time.
+    const specialised = !movableChecks(wp.spec.checks);
     if (wp.spec.repositories.length === 1 && (!mounts.size || specialised)) return undefined;
     if (specialised) throw new Error("a step that changes several repositories together cannot use workflow-specific checks; split it into one step per repository");
     const s = this.d.store.state;
@@ -314,6 +315,16 @@ export class WorkflowEngine {
     if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
     // executions bound to another runner never run in-process: they go through the remote dispatch adapter
     const offHost = !this.d.isLocalRunner(pp.runnerId) && (pp.runtime === "native" || pp.runtime === "docker");
+    if (offHost && sharedMembers) {
+      // the shared workspace is built on this machine; a remote runner would not see the other repositories
+      const reason = "A step across several repositories, or one that builds against another repository's code, can only run on this machine, not on a remote runner";
+      this.envTo(env, "Released", reason);
+      this.exTo(ex, "Failed", { error: `environment blocked: ${reason}`, blocked: { reasons: [reason] } });
+      this.wpForce(plan.id, wp.metadata.id, "Blocked", reason);
+      this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: [reason] });
+      this.live.delete(ex.executionId);
+      return;
+    }
     const runtimeAdapter = offHost ? this.d.runtimes.remote : this.d.runtimes[pp.runtime];
     if (!runtimeAdapter) throw new Error(`no runtime adapter for ${pp.runtime}`);
     live.runtimeAdapter = runtimeAdapter;
