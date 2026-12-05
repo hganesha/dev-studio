@@ -683,7 +683,8 @@ export class WorkflowEngine {
   private async checkpointAndRelease(ex: ExecutionAttempt, wp: WorkPackage, _plan: ExecutionPlan, env: EnvironmentRecord, ws: { path: string; baseline: string }, live: Live, reason: string) {
     try {
       if (env.state === "Running") this.envTo(env, "Checkpointing", reason);
-      const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio")).stdout }; })();
+      const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio",
+        ...this.d.workspaces.stagedPaths(ex.workspaceId).map(p => `:(exclude)${p}`) /* wave1-B3: staged skills never enter a checkpoint */)).stdout }; })();
       const ck = this.makeCheckpoint(ex, wp, ws.baseline, diff, env.compiled.lock?.environmentDigest ?? "", reason);
       this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });
       this.emit("agent.checkpoint.created", ex, { checkpointId: ck.checkpointId, reason });
