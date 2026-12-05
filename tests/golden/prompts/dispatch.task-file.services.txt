@@ -1,0 +1,41 @@
+# Work package WP-01 (rev 2) — Add request retries
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+
+## Scope
+Writable:
+- src/**
+- test/**
+Protected (do not modify):
+- .github/**
+- package-lock.json
+
+## Approved procedures
+### workflow.feature@1.0.0 (sha256:0f1e2d)
+1. Read the scope and the repository instructions.
+2. Make the change.
+3. Run the verification command.
+
+## Repository instructions
+- Read AGENTS.md if applicable to the assigned scope.
+- Read docs/style.md if applicable to the assigned scope.
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+- tests_pass — the verification command must exit 0 on a clean checkout
+- tests_added — add or update at least one test file (advisory: a warning, not a failure)
+- custom_gate
+
+Verification command: `npm test`
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.
+
+
+## Isolated services
+- postgres at 127.0.0.1:55432. Connection settings are exported with prefix DEVSTUDIO_POSTGRES_
+- data.redis-cache at 127.0.0.1:56379. Connection settings are exported with prefix DEVSTUDIO_REDIS_CACHE_

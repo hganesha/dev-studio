@@ -1,0 +1,32 @@
+# Work package WP-01 (rev 2) — Fix empty greeting
+
+## Objective
+greet('') returns 'Hello, undefined'.
+
+## Scope
+Writable:
+- src/**
+- test/**
+Protected (do not modify):
+- .github/**
+- package-lock.json
+
+## Approved procedures
+### workflow.fix@1.0.0 (sha256:0f1e2d)
+1. Read the scope and the repository instructions.
+2. Make the change.
+3. Run the verification command.
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+Regression command: node test/greeting.test.js
+Expected baseline output includes: AssertionError
+Approved test paths to overlay on the baseline: test/greeting.test.js
+
+Verification command: `npm test`
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.

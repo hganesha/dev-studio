@@ -6,8 +6,9 @@ import { join } from "node:path";
 import os from "node:os";
 import type {
   CodingHarnessAdapter, HarnessCapabilities, HarnessId, EnvironmentLease, RuntimeHandle, PreflightResult, AgentContextBundle, LaunchSpec,
-  HarnessExecutionRequest, RuntimeAdapter, SessionHandle, AgentEvent, SessionStatus, ApprovalDecision, ResumeRequest, ExecutionArtifacts,
+  HarnessExecutionRequest, RuntimeAdapter, SessionHandle, AgentEvent, SessionStatus, ApprovalDecision, ResumeRequest, ExecutionArtifacts, ResourceBinding,
 } from "../../packages/contracts/index.ts";
+import { serviceEnvironmentPrefix } from "../../packages/contracts/index.ts";
 import { run, git } from "../../packages/common/fsutil.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 
@@ -67,6 +68,15 @@ export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" 
     "- If a required tool is missing, report it; the platform will process an environment expansion request.",
     ctx.priorCheckpointRef ? `\n## Continuation\nThis attempt continues from portable checkpoint ${ctx.priorCheckpointRef}; the prior diff is already applied.` : "",
   ].join("\n");
+}
+
+/** The .devstudio/TASK.md file: the brief plus the isolated services the runtime bound for this run. */
+export function renderTaskFile(ctx: AgentContextBundle, bindings: ResourceBinding[] = []): string {
+  const serviceNotes = bindings.map(b => {
+    const prefix = serviceEnvironmentPrefix(b.name);
+    return `- ${b.name} at ${b.endpoint}. Connection settings are exported with prefix ${prefix}_`;
+  });
+  return renderTaskBrief(ctx) + (serviceNotes.length ? "\n\n## Isolated services\n" + serviceNotes.join("\n") : "");
 }
 
 /** Credential broker view: only the specific variables a harness needs are forwarded (§32.3). */
