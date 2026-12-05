@@ -11,7 +11,8 @@ Goal: a **calm but powerful** Studio. One obvious path for the common job, with 
 | C1 verifiers | **Done**; `tests_added` is a warning by decision; legacy names still load |
 | C2 network consent | **Done**; offered before dispatch and on a blocked run; consent recorded in the ledger |
 | C3 Claude tool policy | **Done**; verified live (the agent runs its own `npm test`) |
-| C4, U3, U4, U5, U6, T1, C5, C6, U7 | Not started |
+| C5 planner | **Done (core)**; opt-in per initiative (`decompose`, CLI `--decompose`); a model proposes packages through an installed harness (Pi, else Claude, else Codex) run read-only; validated, with a single-package fallback and a plain-language note. The UI checkbox is not built yet. Verified live: a four-part request became four scoped packages in two layers |
+| C4, U3, U4, U5, U6, T1, C6, U7 | Not started |
 
 ## Decisions (recorded)
 
