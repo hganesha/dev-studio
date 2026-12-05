@@ -12,7 +12,7 @@ import { createTreeVerifier } from "../packages/verification-engine/runtime.ts";
 
 test("personal GitHub pins identity across failed writes, a lost PR response and retry", async () => {
   let selected: string | undefined = "dev";
-  let active = "dev", canPush = true, expired = false, repositoryId = 32;
+  let active = "dev", tokenLogin = "dev", canPush = true, expired = false, repositoryId = 32;
   let switchDuringPush = false;
   let head = "", posts = 0, pushes = 0;
   const secret = "gho_sample_test_credential_only";
@@ -21,14 +21,14 @@ test("personal GitHub pins identity across failed writes, a lost PR response and
     assert.equal(command, "gh");
     assert.equal(opts?.env?.GH_TOKEN, undefined);
     assert.equal(opts?.env?.GITHUB_TOKEN, undefined);
-    if (args[1] === "status") return ok(active, expired ? 1 : 0);
-    assert.deepEqual(args, ["auth", "token", "--hostname", "github.com", "--user", "dev"]);
+    if (args[0] === "api") return ok(active, expired ? 1 : 0);
+    assert.deepEqual(args, ["auth", "token", "--hostname", "github.com"]);
     return ok(secret);
   };
   const api: typeof fetch = async (input, options) => {
     assert.equal(new Headers(options?.headers).get("authorization"), "Bearer " + secret);
     const path = new URL(String(input)).pathname;
-    if (path === "/user") return Response.json({ id: 11, login: "dev" });
+    if (path === "/user") return Response.json({ id: 11, login: tokenLogin });
     if (path === "/repos/example/sample") return Response.json({ id: repositoryId, full_name: "example/sample", permissions: { push: canPush }, default_branch: "main" });
     assert.equal(path, "/repos/example/sample/pulls");
     if (options?.method === "POST") { posts++; throw new Error("connection timed out after GitHub created the draft"); }
@@ -69,7 +69,9 @@ test("personal GitHub pins identity across failed writes, a lost PR response and
     assert.deepEqual(pinned.personalGitHub, { host: "github.com", account: "dev", accountId: 11, repositoryId });
     active = "another";
     await assert.rejects(integration.process(batch.id), /active GitHub CLI account differs/);
-    active = "dev"; selected = undefined;
+    active = "dev"; tokenLogin = "another";
+    await assert.rejects(integration.process(batch.id), /confirm the selected account/);
+    tokenLogin = "dev"; selected = undefined;
     await assert.rejects(integration.process(batch.id), /credential selection changed/);
     selected = "dev"; expired = true;
     await assert.rejects(integration.process(batch.id), /sign-in is unavailable/);
