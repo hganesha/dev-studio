@@ -211,7 +211,8 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     return batches.length === 1 ? batches[0] : batches;
   }));
   app.get("/api/integration/batches", async () => Object.values(S().batches).reverse());
-  app.get("/api/integration/groups", async () => Object.values(S().deliveryGroups).reverse());
+  app.get("/api/integration/groups", async () => Object.values(S().deliveryGroups).reverse().map(group => ({ ...group,
+    batches: group.batchIds.flatMap(id => S().batches[id] ? [{ id, state: S().batches[id].state, repository: p.integration.repositoryName(S().batches[id]) }] : []) })));
   app.post("/api/delivery/:id/publish", wrap(async (req) => {
     const batch = S().batches[req.params.id];
     const group = batch?.groupId ? S().deliveryGroups[batch.groupId] : undefined;

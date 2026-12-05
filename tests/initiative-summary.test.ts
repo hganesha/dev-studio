@@ -167,7 +167,7 @@ test("a rolled-back group says so plainly, and its undone delivery is not report
   assert.equal(s.attention.find((a) => a.kind === "integration-failed")?.text, `Nothing was delivered. ${detail}`);
   assert.equal(s.nextAction?.label, "Try delivering again");
   assert.equal(s.delivery, undefined);
-  assert.equal(s.stage, "review");
+  assert.equal(s.stage, "deliver", "the person stays where the reason is shown");
 });
 
 test("a partly undone group says exactly what is left to clean up", () => {

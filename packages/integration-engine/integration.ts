@@ -249,7 +249,8 @@ export class IntegrationEngine {
     this.store.mutate(() => { Object.assign(group, patch, { updatedAt: nowIso() }); });
   }
 
-  private repositoryName(batch: IntegrationBatch) {
+  /** The repository a batch belongs to, by the name the person registered it under. */
+  repositoryName(batch: IntegrationBatch) {
     const s = this.store.state;
     const id = batch.repositoryId ?? this.legacyRepository(batch) ?? batch.destinationRepositoryId ?? "";
     return s.repositories[id]?.name ?? "a repository";

@@ -163,7 +163,8 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     const headline = unfinished ? (unfinished.state === "partial" ? "The last delivery only partly went through. See what is left to clean up."
         : "The last delivery did not go through. Nothing was delivered.")
       : all ? "All steps are finished. Review the changes, then deliver them." : "Some steps are finished. Review and deliver them so the remaining steps can start.";
-    return out("review", headline,
+    // a delivery that did not go through keeps the person on the Deliver stage, where the reason is shown
+    return out(unfinished ? "deliver" : "review", headline,
       { label: unfinished ? "Try delivering again" : "Deliver changes", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
   }
 
