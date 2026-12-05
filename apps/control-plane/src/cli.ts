@@ -28,7 +28,7 @@ const list = (s?: string) => (s ? s.split(",").map((x) => x.trim()).filter(Boole
 
 const commands: Record<string, [string, () => Promise<void>]> = {
   overview: ["Platform overview", async () => out(await call("GET", "/overview"))],
-  bootstrap: ["Register the conformance fixtures (§52)", async () => table((await call("POST", "/demo/bootstrap", {})).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind })))],
+  bootstrap: ["Register the sample repositories used for checks", async () => table((await call("POST", "/demo/bootstrap", {})).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind })))],
   repos: ["List repositories", async () => table((await call("GET", "/repositories")).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind, path: r.path })))],
   register: ["register <path> [--name n] [--readOnly] [--restricted]", async () => out(await call("POST", "/repositories/register", { path: pos[0], name: flags.name, readOnly: !!flags.readOnly, restricted: !!flags.restricted }))],
   inspect: ["inspect <repoId> — scan dependencies, strategy, conflicts", async () => {

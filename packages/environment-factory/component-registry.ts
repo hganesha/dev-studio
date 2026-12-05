@@ -132,7 +132,7 @@ export class ComponentRegistry {
   transition(id: string, to: ComponentLifecycle, actor: { type: "human" | "agent" | "system"; identity: string }) {
     const c = this.get(id); if (!c) throw new Error(`unknown component ${id}`);
     const from = c.metadata.lifecycle;
-    if (actor.type === "agent" && LIFECYCLE_ORDER.indexOf(to) >= LIFECYCLE_ORDER.indexOf("certified")) throw new Error("agents may not certify or promote components (§10.3)");
+    if (actor.type === "agent" && LIFECYCLE_ORDER.indexOf(to) >= LIFECYCLE_ORDER.indexOf("certified")) throw new Error("An agent may suggest a component but may not certify or promote it. A person has to do that.");
     const fi = LIFECYCLE_ORDER.indexOf(from), ti = LIFECYCLE_ORDER.indexOf(to);
     if (ti !== fi + 1) throw new Error(`invalid lifecycle transition ${from} → ${to}`);
     const overlay = readJson<any>(this.overlayPath, { components: [], lifecycle: {}, audit: [] });

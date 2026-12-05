@@ -62,7 +62,18 @@ export class RkpCompiler {
     return { ...JSON.parse(result.stdout), available: true };
   }
 
-  async scanners(): Promise<RkpScannerCatalog> {
+  private catalog?: Promise<RkpScannerCatalog>;
+
+  /** The engine's scanner list. It is fixed for the engine's lifetime, so a successful answer is kept; a failure is retried next time. */
+  scanners(): Promise<RkpScannerCatalog> {
+    this.catalog ??= this.loadScanners().then(catalog => {
+      if (!catalog.available) this.catalog = undefined;
+      return catalog;
+    }, error => { this.catalog = undefined; throw error; });
+    return this.catalog;
+  }
+
+  private async loadScanners(): Promise<RkpScannerCatalog> {
     if (this.ready()) {
       const result = await run(this.python, ["-B", bridge, "scanners"], { env: this.environmentFor({}), timeoutMs: 10_000 });
       if (!result.code) return { ...JSON.parse(result.stdout), available: true };

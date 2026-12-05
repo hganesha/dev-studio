@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import type { RepositoryKnowledge, RkpScannerCatalog, RkpScannerFinding, RkpScannerRun } from "../../../../packages/contracts/index.ts";
 import { useApi } from "../hooks";
-import { Badge, Btn, Card, Empty, ErrorBox, Field, Loading, short, Table } from "../ui";
+import { Badge, Btn, Card, Empty, ErrorBox, Field, Loading, plural, short, Table } from "../ui";
+import { words } from "../rkpWords";
 
 function catalogRoute(repo = "", rkp?: string, scanner?: string) {
   const params = new URLSearchParams({ tab: "scanners" });
@@ -14,10 +15,10 @@ function catalogRoute(repo = "", rkp?: string, scanner?: string) {
 function outcome(scanner: RkpScannerRun | undefined) {
   if (!scanner) return "Did not run";
   if (scanner.observations) return "Findings recorded";
-  return scanner.files === scanner.supersededFiles ? "Superseded" : "No findings";
+  return scanner.files === scanner.supersededFiles ? "Covered by another scanner" : "No findings";
 }
 
-const kindName = (kind: string) => kind.replaceAll("_", " ");
+const kindName = words;
 
 export function ScannerCatalog({ query, go }: { query: Record<string, string>; go: (to: string) => void }) {
   const [catalog, catalogError] = useApi<RkpScannerCatalog>("/registry/scanners");
@@ -44,6 +45,9 @@ export function ScannerCatalog({ query, go }: { query: Record<string, string>; g
     (!activity || byId.has(scanner.id) === (activity === "ran")));
   const count = rows.length === scanners.length ? String(scanners.length) : `${rows.length} of ${scanners.length}`;
   const selected = byId.get(query.scanner);
+  // The run trace usually arrives before the catalog (which starts the analysis engine); wait for both so the list does not jump.
+  const catalogLoading = !catalog && !catalogError;
+  const listed = !catalogLoading && (catalog?.available || trace);
 
   return <div className="stack">
     <Card title="Repository scan">
@@ -54,16 +58,16 @@ export function ScannerCatalog({ query, go }: { query: Record<string, string>; g
             {repositories?.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </Field>
-        {repo && <Field label="RKP run">
+        {repo && <Field label="Analysis">
           <select value={runId ?? ""} disabled={!runs?.length} onChange={event => go(catalogRoute(repo, event.target.value))}>
-            {!runs?.length && <option value="">{runs ? "No RKP runs" : "Loading runs…"}</option>}
+            {!runs?.length && <option value="">{runs ? "Not analyzed yet" : "Loading…"}</option>}
             {runs?.map(item => <option key={item.id} value={item.id}>
               {short(item.commitSha, 8)} · {new Date(item.createdAt).toLocaleString()}
             </option>)}
           </select>
         </Field>}
         {trace && <span className="dim">{trace.length} scanners ran</span>}
-        {repo && runId && <a href={`#/repositories?id=${encodeURIComponent(repo)}&rkp=${encodeURIComponent(runId)}`}>Open RKP report</a>}
+        {repo && runId && <a href={`#/repositories?id=${encodeURIComponent(repo)}&rkp=${encodeURIComponent(runId)}`}>Open the knowledge report</a>}
       </div>
       <ErrorBox error={repositoryError ?? runsError ?? runError} />
       {endpoint && trace === undefined && !runError && <Loading />}
@@ -71,8 +75,8 @@ export function ScannerCatalog({ query, go }: { query: Record<string, string>; g
     </Card>
     {selected && endpoint && runId ? <ScannerEvidence key={`${selected.id}/${query.evidence ?? ""}/${query.path ?? ""}`}
       endpoint={endpoint} runId={runId} scanner={selected} evidence={query.evidence} path={query.path}
-      scannerPath={catalogRoute(repo, runId, selected.id)} returnPath={catalogRoute(repo, runId)} /> : <Card title={catalog?.available || trace ? `Scanners (${count})` : "Scanners"} pad={false}
-      extra={(catalog?.available || trace) && <div className="row gap wrap">
+      scannerPath={catalogRoute(repo, runId, selected.id)} returnPath={catalogRoute(repo, runId)} /> : <Card title={listed ? `Scanners (${count})` : "Scanners"} pad={false}
+      extra={listed && <div className="row gap wrap">
         <input type="search" aria-label="Search scanners" placeholder="Search scanners" value={search} onChange={event => setSearch(event.target.value)} style={{ width: 180 }} />
         <select aria-label="Scanner family" value={family} onChange={event => setFamily(event.target.value)} style={{ width: "auto" }}>
           <option value="">All families</option>
@@ -83,13 +87,14 @@ export function ScannerCatalog({ query, go }: { query: Record<string, string>; g
         </select>}
       </div>}>
       {catalogError && <ErrorBox error={catalogError} />}
-      {!catalog && !trace && !catalogError ? <Loading /> :
-        !catalog?.available && !trace ? <Empty>The scanner catalog isn’t available on this controller.</Empty> :
-          <div className="tbl-fit"><Table rows={rows} empty={scanners.length ? "No scanners match your filters." : "The configured gh-model engine has no registered scanners."} cols={[
+      {catalogLoading ? <Loading /> :
+        !catalog?.available && !trace ? <Empty>The scanner list isn’t available. Set up the repository analysis engine on the control plane to see it.</Empty> :
+          <div className="tbl-fit">{!catalog?.available && <p className="muted" style={{ padding: "0 16px" }}>Only the scanners that ran in this scan are listed; the full scanner list isn’t available right now.</p>}
+          <Table rows={rows} empty={scanners.length ? "No scanners match your filters." : "The analysis engine has no scanners registered."} cols={[
             { k: "id", h: "Scanner", r: row => <><b className="mono">{row.id}</b><div className="sub">{row.family}{row.platformPack ? ` · ${row.platformPack} pack` : ""} · version <span className="mono">{row.version}</span></div></> },
             ...(trace ? [
               { k: "outcome", h: "Run result", r: (row: { id: string }) => <Badge>{outcome(byId.get(row.id))}</Badge> },
-              { k: "found", h: "Found", r: (row: { id: string }) => { const run = byId.get(row.id); return run ? <>{run.observations} in {run.files} files</> : "—"; } },
+              { k: "found", h: "Found", r: (row: { id: string }) => { const run = byId.get(row.id); return run ? <>{run.observations} in {plural(run.files, "file")}</> : "—"; } },
               { k: "evidence", h: "", r: (row: { id: string }) => byId.has(row.id) &&
                 <a aria-label={`View evidence for ${row.id}`} href={`#/${catalogRoute(repo, runId, row.id)}`}>View evidence</a> },
             ] : []),
@@ -115,9 +120,9 @@ function ScannerEvidence({ endpoint, runId, scanner, returnPath, scannerPath, ev
     <div className="stack">
       <div className="row gap wrap">
         <Badge>{outcome(scanner)}</Badge><span className="mono">{scanner.version}</span>
-        <span>{scanner.files} files scanned · {scanner.observations} observations</span>
-        {scanner.diagnostics > 0 && <span>{scanner.diagnostics} diagnostics</span>}
-        {scanner.supersededFiles > 0 && <span>{scanner.supersededObservations} superseded observations across {scanner.supersededFiles} files</span>}
+        <span>{plural(scanner.files, "file")} scanned · {plural(scanner.observations, "finding")}</span>
+        {scanner.diagnostics > 0 && <span>{plural(scanner.diagnostics, "warning")} while reading</span>}
+        {scanner.supersededFiles > 0 && <span>{plural(scanner.supersededObservations, "finding")} in {plural(scanner.supersededFiles, "file")} replaced by a more specific scanner</span>}
       </div>
       {evidence && <div><a href={`#/${scannerPath}`}>Show all scanner findings</a></div>}
       {!evidence && kinds.length > 0 && <Field label="Finding type">

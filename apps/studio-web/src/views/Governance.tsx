@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useApi, useEventStream } from "../hooks";
 import { Badge, Card, Disclosure, KV, Page, plural, Tabs } from "../ui";
 import { Timeline } from "./timeline";
+import { eventLabel } from "../eventLabels";
 
 /** What a harness can do, in the order people ask about it. `hint` is the plain meaning shown on hover. */
 const CAPABILITIES: { key: string; label: string; hint: string }[] = [
@@ -92,7 +93,7 @@ export function Governance() {
       {tab === "harness" && <HarnessMatrix harnesses={harnesses} />}
       {tab === "policy" && <PolicyView policy={policy} />}
       {tab === "ledger" && <Card title={<>Everything recorded <span className="dim" style={{ fontWeight: 400 }}>· {plural(events.length, "event")} shown</span></>} extra={<div className="row gap"><span className="row gap dim" style={{ fontSize: 12 }}><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Not live"}</span>
-        <select aria-label="Event type" value={type} onChange={(e) => setType(e.target.value)} style={{ width: 240 }}><option value="">All event types</option>{(hist?.catalog ?? []).map((t: string) => <option key={t}>{t}</option>)}</select></div>}>
+        <select aria-label="Event type" value={type} onChange={(e) => setType(e.target.value)} style={{ width: 240 }}><option value="">All event types</option>{(hist?.catalog ?? []).map((t: string) => <option key={t} value={t}>{eventLabel(t)}</option>)}</select></div>}>
         <div className="ledger"><Timeline events={events} max={640} /></div>
       </Card>}
     </Page>
