@@ -6,6 +6,27 @@ import { PromptVariantSelect } from "./PromptVariants";
 import type { RepositoryKnowledge, RkpModelOptions, RkpOptions, TaskSource } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { LocalFolderPicker, SourceSelection, TargetBranch, type AttachedRepository } from "./TaskAttachments";
+import type { EffectiveSetting, ScopedSettingKey } from "../../../../packages/contracts/index.ts";
+
+/** The project last chosen in Work, kept in this browser (a display preference, never sent anywhere else). */
+const PROJECT_KEY = "ds-project";
+const storedProject = () => { try { return localStorage.getItem(PROJECT_KEY) ?? ""; } catch { return ""; } };
+const SOURCE_WORDS: Record<string, string> = { repository: "a repository", project: "the project", workspace: "the workspace", installation: "this installation" };
+
+/**
+ * The defaults a new task would inherit, in a few words with where each comes from. Only what differs from Studio's own
+ * default is listed, so most tasks show nothing.
+ */
+function InheritedSummary({ settings }: { settings?: Record<ScopedSettingKey, EffectiveSetting<any>> }) {
+  if (!settings) return null;
+  const words: Record<string, (value: any) => string> = {
+    decompose: v => v ? "break into steps" : "plan as one step", planningVariant: v => `planning prompt “${v}”`, briefVariant: v => `brief wording “${v}”`,
+    rkp: v => v ? "study the existing code first" : "do not study the code", modelTiers: () => "its own model tiers",
+  };
+  const items = (Object.keys(words) as ScopedSettingKey[]).filter(key => settings[key] && settings[key].source !== "seed" && settings[key].value !== null)
+    .map(key => `${words[key](settings[key].value)} (${settings[key].lock ? "policy locked by " : "from "}${SOURCE_WORDS[settings[key].lock?.scope ?? settings[key].source] ?? settings[key].source})`);
+  return items.length ? <span className="dim">Inherited defaults: {items.join(" · ")}</span> : null;
+}
 
 /** A short title for the task list, taken from the first sentence of what the person typed. */
 export const deriveTitle = (text: string) => {
@@ -43,9 +64,17 @@ function ReadyLine({ ov }: { ov: any }) {
 
 export function Launchpad({ go }: { go: (to: string) => void }) {
   const [ov, , reloadOv] = useApi<any>("/overview", { poll: 6000 });
-  const [repos, , reloadRepos] = useApi<AttachedRepository[]>("/repositories");
-  const [attention] = useApi<AttentionItem[]>("/attention", { poll: 4000 });
-  const [summaries] = useApi<InitiativeSummary[]>("/summaries", { poll: 4000 });
+  // projects: a selector appears only when there is more than one; "All projects" lists every task and inbox item
+  const [projects] = useApi<{ id: string; name: string }[]>("/projects");
+  const [chosenProject, setChosenProject] = useState(storedProject);
+  const multiProject = (projects?.length ?? 0) > 1;
+  const projectId = multiProject && projects!.some(p => p.id === chosenProject) ? chosenProject : "";
+  const inProject = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+  const settingsProject = projectId || (projects?.length === 1 ? projects[0].id : "");
+  const [inherited] = useApi<{ settings: Record<ScopedSettingKey, EffectiveSetting<any>> }>(settingsProject ? `/effective-settings?projectId=${encodeURIComponent(settingsProject)}` : null);
+  const [repos, , reloadRepos] = useApi<AttachedRepository[]>(`/repositories${inProject}`);
+  const [attention] = useApi<AttentionItem[]>(`/attention${inProject}`, { poll: 4000 });
+  const [summaries] = useApi<InitiativeSummary[]>(`/summaries${inProject}`, { poll: 4000 });
   const [attached, setAttached] = useState<AttachedRepository[]>([]);
   const { busy, run } = useAction();
   const promptRef = useRef<HTMLTextAreaElement>(null);
@@ -66,10 +95,20 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
   const [targetBranch, setTargetBranch] = useState("");
   const [enableRkp, setEnableRkp] = useState(false);
   const [decompose, setDecompose] = useState(false);
+  // an untouched choice is left to the project's default (the server resolves it); a touched one is sent explicitly
+  const [rkpTouched, setRkpTouched] = useState(false);
+  const [decomposeTouched, setDecomposeTouched] = useState(false);
   const [planningVariant, setPlanningVariant] = useState<string>();
   const [decisionModel, setDecisionModel] = useState<RkpOptions["decisionModel"]>();
   const [llm, setLlm] = useState<RkpOptions["llm"]>();
   const [showAll, setShowAll] = useState(false);
+  const decomposeLock = inherited?.settings.decompose.lock, rkpLock = inherited?.settings.rkp.lock;
+  useEffect(() => { if (inherited && !decomposeTouched) setDecompose(inherited.settings.decompose.value === true); }, [inherited, decomposeTouched]);
+  useEffect(() => { if (inherited && !rkpTouched) setEnableRkp(!!inherited.settings.rkp.value); }, [inherited, rkpTouched]);
+  const chooseProject = (id: string) => {
+    setChosenProject(id); setSel([]); setTouched(false); setAttached([]);
+    try { localStorage.setItem(PROJECT_KEY, id); } catch { /* private mode */ }
+  };
 
   const bootstrap = () => run("Load conformance fixtures", () => api("/demo/bootstrap", {}), () => { reloadRepos(); reloadOv(); });
   const previewFixture = () => run("Run UI preview fixture", () => api<{ executionId: string }>("/demo/preview", {}), () => go("work"));
@@ -103,13 +142,15 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
     const reports: RepositoryKnowledge[] = [];
     for (const id of sel) reports.push(await api<RepositoryKnowledge>(`/repositories/${id}/rkp`, { ...rkp, branch: sources[id]?.branch }));
     return reports[0];
-  }, report => { if (report) go(`settings/repositories?id=${report.repositoryId}&rkp=${report.id}`); });
+  }, report => { if (report) go(`settings/projects?id=${report.repositoryId}&rkp=${report.id}`); });
   const create = () => run("Make a plan", async () => {
     const checks = advanced ? JSON.parse(verificationInputs) : { test: test || undefined, ...(workflow === "fix" ? { probe, expectedFailure } : {}) };
     const ini = await api("/initiatives", {
       title: deriveTitle(objective), objective: objective.trim(), repositoryIds: sel, workflow: workflow || undefined,
       checks: canPreview && previewPath.trim() ? { ...checks, preview: { path: previewPath.trim(), build: previewBuild.trim() || undefined } } : checks,
-      rkp, decompose: decompose && workflow !== "demo" ? true : undefined,
+      rkp: analyze ? (rkpTouched || rkp?.decisionModel || rkp?.llm ? rkp : undefined) : rkpTouched && brownfield ? null : undefined,
+      decompose: workflow === "demo" ? undefined : decomposeTouched ? decompose : undefined,
+      projectId: projectId || undefined,
       sources: workflow === "demo" ? undefined : Object.fromEntries(sel.flatMap(id => sources[id]
         ? [[id, { branch: sources[id].branch, folder: sources[id].folder?.trim() || undefined }]] : [])),
       target: targeting ? { repositoryId: targetId || undefined, branch: canBranch ? targetBranch.trim() || undefined : undefined } : undefined,
@@ -156,6 +197,14 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
           <textarea ref={promptRef} aria-label="What should change?" value={objective} onChange={e => setObjective(e.target.value)} className="prompt"
             placeholder="For example: add a farewell helper next to the greeting helper, with tests." />
         </div>
+        {multiProject && <div className="row gap project-select" style={{ marginBottom: 10 }}>
+          <span className="dim" id="project-select-label">Project</span>
+          <select aria-label="Project" value={projectId} onChange={e => chooseProject(e.target.value)} style={{ width: "auto", minWidth: 180 }}>
+            <option value="">All projects</option>
+            {projects!.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <span className="dim">{projectId ? "Tasks, inbox and repositories of this project" : "Every project's tasks and inbox"}</span>
+        </div>}
         <Field label="Repository" hint={available.length ? undefined : "Choose a project folder for Studio to work in."}>
           <div className="stack" style={{ gap: 10 }}>
             {available.length > 5 && <input aria-label="Filter repositories" placeholder="Filter repositories" value={filter} onChange={e => setFilter(e.target.value)} />}
@@ -172,7 +221,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               {available.length > 0 && !shown.length && <span className="dim">No repository matches “{filter}”.</span>}
             </div>
             {available.length > 0 && <div><Btn small kind="ghost" onClick={() => setFolderPicker(folderPicker === "source" ? undefined : "source")}>Add a folder…</Btn></div>}
-            {folderPicker === "source" && <LocalFolderPicker purpose="source" attach={attach} close={() => setFolderPicker(undefined)} />}
+            {folderPicker === "source" && <LocalFolderPicker purpose="source" attach={attach} close={() => setFolderPicker(undefined)} projectId={projectId || undefined} />}
           </div>
         </Field>
 
@@ -209,16 +258,16 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
                 </select>
               </Field>
               <div><Btn small onClick={() => setFolderPicker(folderPicker === "target" ? undefined : "target")}>Attach target folder</Btn></div>
-              {folderPicker === "target" && <LocalFolderPicker purpose="target" attach={attach} close={() => setFolderPicker(undefined)} />}
+              {folderPicker === "target" && <LocalFolderPicker purpose="target" attach={attach} close={() => setFolderPicker(undefined)} projectId={projectId || undefined} />}
               {canBranch && <TargetBranch repository={destination ?? (picked.length === 1 ? picked[0] : undefined)} branch={targetBranch} change={setTargetBranch} />}
             </div>}
-            {workflow !== "demo" && <label className="chk"><input type="checkbox" checked={decompose} onChange={e => setDecompose(e.target.checked)} />
-              <span>Break into steps <span className="dim">· split a large request into several smaller steps</span></span></label>}
+            {workflow !== "demo" && <label className="chk"><input type="checkbox" checked={decompose} disabled={!!decomposeLock} onChange={e => { setDecomposeTouched(true); setDecompose(e.target.checked); }} />
+              <span>Break into steps <span className="dim">· split a large request into several smaller steps{decomposeLock ? ` · Policy locked: ${decomposeLock.reason}` : ""}</span></span></label>}
             {decompose && workflow !== "demo" && <PromptVariantSelect promptId="planning.decompose" label="Planning prompt"
               hint="A named variant from Settings → Prompts. The plan records which one it was made with." value={planningVariant} onChange={setPlanningVariant} />}
             {brownfield && <div className="stack" style={{ gap: 10 }}>
-              <label className="chk"><input type="checkbox" checked={enableRkp} onChange={event => setEnableRkp(event.target.checked)} />
-                <span>Study the existing code first <span className="dim">· repository knowledge (RKP)</span></span>
+              <label className="chk"><input type="checkbox" checked={enableRkp} disabled={!!rkpLock} onChange={event => { setRkpTouched(true); setEnableRkp(event.target.checked); }} />
+                <span>Study the existing code first <span className="dim">· repository knowledge (RKP){rkpLock ? ` · Policy locked: ${rkpLock.reason}` : ""}</span></span>
               </label>
               {analyze && <>
                 <p className="dim">Scans the pinned source, classifies components, and stores the evidence in Studio.</p>
@@ -249,6 +298,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
           </div>
         </Disclosure>
 
+        <InheritedSummary settings={inherited?.settings} />
         <div className="row between wrap" style={{ marginTop: 20 }}>
           <ReadyLine ov={ov} />
           <Btn kind="primary" disabled={!canCreate} busy={busy === "Make a plan"} onClick={create}>Make a plan</Btn>

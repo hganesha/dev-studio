@@ -142,6 +142,17 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await at("governance", /#\/settings\/governance/);
     await see(page.getByRole("heading", { name: "Settings", exact: true }));
     await shot("08-settings");
+    // Settings tabs that moved keep their links
+    await at("settings/model-tiers", /#\/settings\/agents$/);
+    await see(page.getByText(/Each step is rated low, medium or high/));
+    await see(page.getByText("What each agent can do"));
+    await at(`settings/repositories?id=${ini.repositoryIds[0]}`, new RegExp(`#/settings/projects\\?id=${ini.repositoryIds[0]}$`));
+    await at("repositories", /#\/settings\/projects/);
+    const tab = (name: string) => page.locator(".settings-head").getByRole("button", { name, exact: true });
+    await see(tab("Projects and repositories"));
+    for (const label of ["Prompts", "Agents", "Environments", "Registry and scanners", "Connections", "Governance"]) await see(tab(label));
+    await tab("Connections").click();
+    await see(page.getByText(/GitHub App installations and the credential references Studio uses will appear here/));
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
@@ -198,13 +209,52 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     assert.equal(created.length, 2, "each repository received its own delivery");
   });
 
+  // wave 1, B2: a second project, its own defaults, and a workspace policy lock
+  const call = async (method: string, path: string, body: unknown) => {
+    const res = await fetch(`${base}/api${path}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.ok(res.ok, `${method} ${path}: ${res.status} ${await res.clone().text()}`);
+    return res.json() as Promise<any>;
+  };
+  await t.test("projects: Work offers a project selector, and Settings shows inherited, overridden and policy-locked defaults", async () => {
+    await page.goto(`${base}/#/work`);
+    await see(page.getByRole("heading", { name: "Work", exact: true }));
+    assert.equal(await page.getByLabel("Project", { exact: true }).count(), 0, "with one project there is nothing to choose");
+    await call("POST", "/projects", { id: "side", name: "Side project", repositoryIds: [] });
+    await call("PUT", "/scopes/project/side/settings", { revision: 0, set: { decompose: true } });
+    const workspace = await (await fetch(`${base}/api/scopes/workspace/default/settings`)).json() as any;
+    await call("PUT", "/scopes/workspace/default/settings", { revision: workspace.revision, set: { rkp: null }, lock: { rkp: "Code study needs an approver" } });
+
+    await page.goto(`${base}/#/settings/projects?project=side`);
+    const defaults = page.locator(".card", { hasText: "Defaults for Side project" });
+    await see(defaults.getByText("Overridden", { exact: true }));
+    await see(defaults.getByText("Inherited", { exact: true }).first());
+    await see(defaults.getByText("Policy locked", { exact: true }));
+    await see(defaults.getByText(/Code study needs an approver/));
+    await shot("b2-project-defaults");
+
+    await page.goto(`${base}/#/work`);
+    const picker = page.getByLabel("Project", { exact: true });
+    await see(picker);
+    await picker.selectOption("side");
+    await see(page.getByText("No tasks yet. Describe a change above to get started."));
+    await page.getByText("Advanced options").click();
+    assert.equal(await page.getByRole("checkbox", { name: /Break into steps/ }).isChecked(), true, "the project's default is the starting choice");
+    await see(page.getByText(/Inherited defaults: break into steps \(from the project\)/));
+    await picker.selectOption("");
+    await see(page.getByRole("link", { name: /Add farewell and emphasis helpers/ }));
+    await shot("b2-work-all-projects");
+    // put the workspace back as the later checks expect it
+    const locked = await (await fetch(`${base}/api/scopes/workspace/default/settings`)).json() as any;
+    await call("PUT", "/scopes/workspace/default/settings", { revision: locked.revision, clear: ["rkp"], unlock: ["rkp"] });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
   await fetch(`${base}/api/initiatives/${second.id}/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
   await t.test("pages fit at common widths in both themes with the primary action fully visible", async () => {
-    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""]] as const;
+    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], ["settings/projects?project=side", ""], ["settings/agents", ""]] as const;
     for (const theme of THEMES) for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       for (const [hash, primary] of pages) {
