@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
-import { ago, Badge, Bar, Card, Disclosure, Field, Glance, Page, plural, Stat, Table, Verdict } from "../ui";
+import { ago, Badge, Bar, Card, Disclosure, Field, Glance, Loading, Page, plural, Stat, Table, Verdict } from "../ui";
 import { runnerCounts } from "../runnerReadiness";
 
 function Usage({ r }: { r: any }) {
@@ -25,7 +25,9 @@ export function Runners() {
   const [est, setEst] = useState<any>(null);
   const [prof, setProf] = useState<string | null>("standard-implementation");
   useEffect(() => { const t = setTimeout(() => api("/capacity/estimate", inp).then(setEst).catch(() => setEst(null)), 150); return () => clearTimeout(t); }, [inp]);
-  const runners: any[] = d?.runners ?? [];
+  // until the inventory arrives there is nothing to count: "0 of 0 ready" would be a reading, not a placeholder
+  if (!d) return <Page title="Runner Center" subtitle="Where agents can run, how much of it is in use, and a what-if for sizing."><Loading /></Page>;
+  const runners: any[] = d.runners ?? [];
   const live = runners.filter((r) => !r.declaredOnly), declared = runners.filter((r) => r.declaredOnly);
   const counts = runnerCounts(runners);
   const leases: any[] = d?.leases ?? [];
