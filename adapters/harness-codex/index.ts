@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CliHarnessAdapter, tryJson, type CliHarnessConfig } from "../harness-common/base.ts";
 import { CodexAppSession } from "./app-server.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
+import { renderCodexReportPrompt } from "../../packages/prompts/index.ts";
 import type {
   AgentContextBundle, AgentEvent, AgentInteractionResponse, ApprovalDecision, HarnessExecutionRequest, RuntimeAdapter, RuntimeHandle, SessionHandle,
 } from "../../packages/contracts/index.ts";
@@ -161,7 +162,7 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
       ["--sandbox", report ? "read-only" : "workspace-write"];
     return ["exec", "--json", ...sandbox, "--skip-git-repo-check", "-C", cwd,
       ...(report ? ["--output-last-message", ".devstudio/findings.json"] : []),
-      report ? prompt + "\n\nReturn the report as raw JSON in your final reply. The CLI writes the reply to the deliverable file." : prompt];
+      report ? renderCodexReportPrompt(prompt) : prompt];
   },
   sessionRef: (e) => (e.data as any)?.thread_id,
   normalize(line): AgentEvent[] {

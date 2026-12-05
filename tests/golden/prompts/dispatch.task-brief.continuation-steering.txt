@@ -1,0 +1,32 @@
+# Work package WP-01 (rev 2) — Add request retries
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+Source branch: feature/retries
+Source folder: packages/client
+
+## Scope
+Writable:
+- src/**
+- test/**
+Protected (do not modify):
+- .github/**
+- package-lock.json
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+
+Verification command: `npm test`
+
+## User instructions for this attempt
+Prefer the existing backoff helper in src/util.
+Do not touch the public API.
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.
+
+## Continuation
+This attempt continues from portable checkpoint CKP-42; the prior diff is already applied.

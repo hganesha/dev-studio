@@ -1,0 +1,3 @@
+<brief>
+
+Return the report as raw JSON in your final reply. The CLI writes the reply to the deliverable file.

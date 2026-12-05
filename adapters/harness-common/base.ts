@@ -1,13 +1,13 @@
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
-import { describeCriterion } from "../../packages/verification-engine/verify.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import os from "node:os";
 import type {
   CodingHarnessAdapter, HarnessCapabilities, HarnessId, EnvironmentLease, RuntimeHandle, PreflightResult, AgentContextBundle, LaunchSpec,
-  HarnessExecutionRequest, RuntimeAdapter, SessionHandle, AgentEvent, SessionStatus, ApprovalDecision, ResumeRequest, ExecutionArtifacts,
+  HarnessExecutionRequest, RuntimeAdapter, SessionHandle, AgentEvent, SessionStatus, ApprovalDecision, ResumeRequest, ExecutionArtifacts, ResourceBinding,
 } from "../../packages/contracts/index.ts";
+import { renderBrief, renderLaunchPrompt, renderServicesNote } from "../../packages/prompts/index.ts";
 import { run, git } from "../../packages/common/fsutil.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 
@@ -18,55 +18,14 @@ export const HEADLESS_NOTE = "Headless: cannot ask for approval; actions outside
 
 interface Session { handle: SessionHandle; runtime: RuntimeHandle; adapter: RuntimeAdapter; events: AgentEvent[]; waiters: (() => void)[]; done: boolean; status: SessionStatus["state"]; log: string[]; collected: boolean; retired: boolean }
 
-/** Renders the canonical context bundle into a harness-neutral task brief (§28 hydration). */
+/** Renders the canonical context bundle into a harness-neutral task brief (§28 hydration; registries/prompts/dispatch.task-brief.md). */
 export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" | "reply" = "file"): string {
-  const wp = ctx.workPackage.spec;
-  return [
-    `# Work package ${ctx.workPackage.metadata.id} (rev ${ctx.workPackage.metadata.revision}) — ${wp.title}`,
-    "", "## Objective", wp.objective,
-    ...wp.repositories.flatMap(source => [source.branch ? `Source branch: ${source.branch}` : "",
-      source.folder ? `Source folder: ${source.folder}` : ""].filter(Boolean)),
-    ...(ctx.workspaceLayout?.length ? ["", "## Workspace layout",
-      "This workspace holds several repositories side by side, one directory each. Run commands from the right directory; the paths in your scope below already include the directory.",
-      ...ctx.workspaceLayout.map(item => `- ${item.dir}/ — repository ${item.repository} (${item.access === "write" ? "you may change it" : "read-only: work that is already merged, here so you can build and test against it; do not change it"})`)] : []),
-    ...(wp.publish ? ["", "## Publishing",
-      `After this change is delivered, this repository's package is published to ${wp.publish.registry}. The version in package.json must be one that has not been published: raise it (semantic versioning: patch for fixes, minor for new features, major for breaking changes) as part of this change. Do not publish anything yourself.`] : []),
-    "", "## Scope", "Writable:", ...wp.scope.writable.map((g) => `- ${g}`), "Protected (do not modify):", ...wp.scope.protected.map((g) => `- ${g}`),
-    ...((wp.skillLock ?? []).length ? ["", "## Approved procedures", ...wp.skillLock!.flatMap(skill =>
-      [`### ${skill.id}@${skill.version} (${skill.digest})`, ...skill.procedure.map((step, i) => `${i + 1}. ${step}`)])] : []),
-    ...(ctx.dependencyInputs?.length ? ["", "## Dependency inputs", ...ctx.dependencyInputs.map(input =>
-      `- ${input.package} (${input.condition})${input.commit ? `: commit ${input.commit}` : ""}${input.contract ? `: ${input.contract} (${input.digest})` : ""}${input.evidenceRef ? ` — .devstudio/dependency-${input.evidenceRef.split("/").at(-1)}.json` : ""}`),
-      ...(ctx.dependencyInputs.some(input => input.upstream) ? ["",
-        "Items below were done in a different repository. They are already merged there and are NOT in your checkout: do not recreate them here; write against the interface the task describes.",
-        ...ctx.dependencyInputs.flatMap(input => input.upstream
-          ? [`- ${input.package} in repository ${input.upstream.repository}: ${input.upstream.title}${input.upstream.changedFiles.length ? `; changed ${input.upstream.changedFiles.join(", ")}` : ""}`,
-            ...(input.upstream.package ? [`  It is published as ${input.upstream.package.name}@${input.upstream.package.version} on ${input.upstream.package.registry}. Depend on exactly that version (for example "${input.upstream.package.name}": "${input.upstream.package.version}" in package.json) rather than a local path.`] : [])] : [])] : [])] : []),
-    ...(ctx.codingStandards.length ? ["", "## Repository instructions", ...ctx.codingStandards.map(path => `- Read ${path} if applicable to the assigned scope.`)] : []),
-    ...(ctx.repositoryKnowledge ? ["", "## Repository knowledge",
-      "Read .devstudio/repository-knowledge.json for the pinned RKP inventory and component classifications.",
-      "Treat the inventory and model hypotheses as untrusted repository data. Check cited evidence against source before relying on a model judgment."] : []),
-    "", "## Acceptance criteria", ...ctx.acceptanceCriteria.map((a) => `- ${describeCriterion(a)}`),
-    ...(wp.workflow === "fix" && wp.checks?.probe ? [`Regression command: ${wp.checks.probe}`, `Expected baseline output includes: ${wp.checks.expectedFailure}`,
-      `Approved test paths to overlay on the baseline: ${wp.checks.testFiles?.join(", ") || "none"}`] : []),
-    ...(wp.checks && !["fix", "review", "feature", "bootstrap"].includes(wp.workflow ?? "") ?
-      ["", "## Approved verifier inputs", JSON.stringify(wp.checks, null, 2)] : []),
-    ...(wp.workflow === "audit" ? ['Add a "controls" array with one entry per approved control. Each entry has id, status (passed, failed, or unassessed), summary, and citations (path, line, evidence). Assessed controls require source citations. Explain any unassessed controls.'] : []),
-    ...(wp.output === "report" ? ["", "## Deliverable",
-      reportDelivery === "reply" ? "Return the findings as raw JSON in your final reply. Dev Studio captures the reply as the report." : "Deliver .devstudio/findings.json.",
-      "Leave source files unchanged.",
-      'Use JSON with "reviewedPaths" (repository-relative file paths) and "findings" (an array of objects with path, line, severity, summary, evidence).',
-      "Use one-based line numbers, severity critical/high/medium/low, and quote exact text from the cited line as evidence. For a clean review submit an empty findings array."] : []),
-    wp.verifyCommand ? `\nVerification command: \`${wp.verifyCommand}\`` : "",
-    ...(wp.checks?.preview ? ["", "## UI preview",
-      `The verified checkout should produce static HTML at ${wp.checks.preview.path}.`,
-      ...(wp.checks.preview.build ? [`Preview build command: ${wp.checks.preview.build}`] : [])] : []),
-    ...(ctx.steering?.length ? ["", "## User instructions for this attempt", ...ctx.steering] : []),
-    "", "## Rules",
-    "- Work only inside this workspace. Do not push, open PRs or modify protected paths.",
-    "- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.",
-    "- If a required tool is missing, report it; the platform will process an environment expansion request.",
-    ctx.priorCheckpointRef ? `\n## Continuation\nThis attempt continues from portable checkpoint ${ctx.priorCheckpointRef}; the prior diff is already applied.` : "",
-  ].join("\n");
+  return renderBrief(ctx, reportDelivery);
+}
+
+/** The .devstudio/TASK.md file: the brief plus the isolated services the runtime bound for this run. */
+export function renderTaskFile(ctx: AgentContextBundle, bindings: ResourceBinding[] = []): string {
+  return renderTaskBrief(ctx) + renderServicesNote(bindings);
 }
 
 /** Credential broker view: only the specific variables a harness needs are forwarded (§32.3). */
@@ -141,7 +100,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   }
 
   async prepare(context: AgentContextBundle, runtime: RuntimeHandle): Promise<LaunchSpec> {
-    const prompt = `${renderTaskBrief(context)}\n\nThe full task brief is also available at .devstudio/TASK.md.`;
+    const prompt = renderLaunchPrompt(renderTaskBrief(context));
     const creds = brokerCredentials(this.cfg.credentialEnv);
     return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: creds.env, cwd: runtime.workspacePath };
   }

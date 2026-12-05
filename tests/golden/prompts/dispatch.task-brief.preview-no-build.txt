@@ -1,0 +1,26 @@
+# Work package WP-01 (rev 2) — Add request retries
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+
+## Scope
+Writable:
+- src/**
+- test/**
+Protected (do not modify):
+- .github/**
+- package-lock.json
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+
+Verification command: `npm test`
+
+## UI preview
+The verified checkout should produce static HTML at out/index.html.
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.

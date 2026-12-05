@@ -1,5 +1,4 @@
 import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
-import { serviceEnvironmentPrefix } from "../contracts/index.ts";
 import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
 import { git, STAGE_ALL } from "../common/fsutil.ts";
 import { repositoryDirectories } from "../common/names.ts";
@@ -22,7 +21,7 @@ import type { LeaseManager } from "../execution-runtime/lease-manager.ts";
 import type { WorkspaceManager } from "../workspace-manager/workspace.ts";
 import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
-import { renderTaskBrief } from "../../adapters/harness-common/base.ts";
+import { renderTaskFile } from "../../adapters/harness-common/base.ts";
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -352,12 +351,7 @@ export class WorkflowEngine {
     // enforce the security boundary BEFORE any repository-controlled code or harness runs (§19)
     const enforcement = await runtimeAdapter.enforce(runtime, { network: compiled.logicalPlan!.security.network, allowPaths: [ws.path], denyPaths: [repo.path], privileged: false, cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB });
     const enfRef = this.d.artifacts.putJson(enforcement);
-    const serviceNotes = (runtime.bindings ?? []).map(b => {
-      const prefix = serviceEnvironmentPrefix(b.name);
-      return `- ${b.name} at ${b.endpoint}. Connection settings are exported with prefix ${prefix}_`;
-    });
-    const instructionFiles: Record<string, string> = { "TASK.md": renderTaskBrief(bundle) +
-      (serviceNotes.length ? "\n\n## Isolated services\n" + serviceNotes.join("\n") : "") };
+    const instructionFiles: Record<string, string> = { "TASK.md": renderTaskFile(bundle, runtime.bindings) };
     if (bundle.repositoryKnowledge) {
       const summary = this.d.artifacts.get(bundle.repositoryKnowledge.summaryRef);
       if (!summary) throw new Error("approved repository knowledge summary is unavailable");

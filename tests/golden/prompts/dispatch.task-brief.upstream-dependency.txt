@@ -1,0 +1,36 @@
+# Work package WP-02 (rev 2) — Show service health
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+
+## Publishing
+After this change is delivered, this repository's package is published to https://npm.example.com/. The version in package.json must be one that has not been published: raise it (semantic versioning: patch for fixes, minor for new features, major for breaking changes) as part of this change. Do not publish anything yourself.
+
+## Scope
+Writable:
+- src/**
+- test/**
+Protected (do not modify):
+- .github/**
+- package-lock.json
+
+## Dependency inputs
+- WP-01 (integrated): commit deadbeef — .devstudio/dependency-9a8b7c.json
+- WP-03 (integrated): contracts/health.yaml (sha256:c0ffee)
+- WP-04 (integrated)
+
+Items below were done in a different repository. They are already merged there and are NOT in your checkout: do not recreate them here; write against the interface the task describes.
+- WP-01 in repository api: Add /health endpoint; changed src/routes/health.js, test/health.test.js
+  It is published as @acme/api-client@1.4.0 on https://npm.example.com/. Depend on exactly that version (for example "@acme/api-client": "1.4.0" in package.json) rather than a local path.
+- WP-04 in repository docs: Document health
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+
+Verification command: `npm test`
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.

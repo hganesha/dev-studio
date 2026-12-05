@@ -1,0 +1,23 @@
+# Work package WP-01 (rev 2) — Review auth module
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+
+## Scope
+Writable:
+Protected (do not modify):
+- **
+
+## Acceptance criteria
+
+## Deliverable
+Deliver .devstudio/findings.json.
+Leave source files unchanged.
+Use JSON with "reviewedPaths" (repository-relative file paths) and "findings" (an array of objects with path, line, severity, summary, evidence).
+Use one-based line numbers, severity critical/high/medium/low, and quote exact text from the cited line as evidence. For a clean review submit an empty findings array.
+
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.

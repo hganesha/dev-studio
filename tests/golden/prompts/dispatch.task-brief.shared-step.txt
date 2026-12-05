@@ -1,0 +1,29 @@
+# Work package WP-01 (rev 2) — Health endpoint and status badge
+
+## Objective
+Retry failed HTTP requests up to three times with exponential backoff.
+
+## Workspace layout
+This workspace holds several repositories side by side, one directory each. Run commands from the right directory; the paths in your scope below already include the directory.
+- api/ — repository api (you may change it)
+- web/ — repository web (you may change it)
+- shared-lib/ — repository shared-lib (read-only: work that is already merged, here so you can build and test against it; do not change it)
+
+## Scope
+Writable:
+- api/src/**
+- web/src/**
+Protected (do not modify):
+- api/.github/**
+- web/.github/**
+
+## Acceptance criteria
+- no_scope_violations — change only files inside the writable scope
+- tests_pass — the verification command must exit 0 on a clean checkout
+
+Verification command: `(cd api && npm test) && (cd web && npm test)`
+
+## Rules
+- Work only inside this workspace. Do not push, open PRs or modify protected paths.
+- Repository-owned instructions (AGENTS.md, CLAUDE.md, …) remain authoritative for conventions.
+- If a required tool is missing, report it; the platform will process an environment expansion request.

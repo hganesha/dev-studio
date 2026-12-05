@@ -4,6 +4,7 @@ import { git, type ExecResult } from "../common/fsutil.ts";
 import type { ArtifactRef } from "../contracts/index.ts";
 import { AUDIT_VERIFIER, FINDINGS_VERIFIER, verifyFindings, type VerifyContext } from "./workflows.ts";
 import { changeVerifiers } from "./comparison.ts";
+import { promptRegistry } from "../prompts/registry.ts";
 
 /** INT-02 scope validation: every changed file must be writable and none may be protected. */
 export function validateScope(wp: WorkPackage, changedFiles: string[]): VerificationResult {
@@ -34,18 +35,11 @@ const ALIASES: Record<string, string> = {
 };
 export const canonicalCriterion = (name: string) => ALIASES[name] ?? name;
 
-const CRITERION_HELP: Record<string, string> = {
-  no_scope_violations: "change only files inside the writable scope",
-  tests_pass: "the verification command must exit 0 on a clean checkout",
-  tests_added: "add or update at least one test file (advisory: a warning, not a failure)",
-  no_secrets_added: "do not add credentials or private keys",
-  contracts_untouched: "do not modify approved contract files",
-  version_raised: "raise the version in package.json to one that has not been published",
-};
-/** One line a person or agent can read to know what a criterion requires. */
+/** One line a person or agent can read to know what a criterion requires. The meanings live in registries/prompts/criteria.yaml. */
 export const describeCriterion = (name: string) => {
   const c = canonicalCriterion(name);
-  return CRITERION_HELP[c] ? `${c} — ${CRITERION_HELP[c]}` : c;
+  const help = promptRegistry().criterionHelp(c);
+  return help ? `${c} — ${help}` : c;
 };
 
 const TEST_FILE = [

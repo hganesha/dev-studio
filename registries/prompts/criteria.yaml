@@ -1,0 +1,9 @@
+# One-line meaning of each acceptance criterion (criteria.help). The task brief lists every criterion of a work package as
+# "<name> — <meaning>", and a person reads the same text. Names are the canonical criterion names in verify.ts; a name
+# without an entry here is shown on its own.
+no_scope_violations: change only files inside the writable scope
+tests_pass: the verification command must exit 0 on a clean checkout
+tests_added: "add or update at least one test file (advisory: a warning, not a failure)"
+no_secrets_added: do not add credentials or private keys
+contracts_untouched: do not modify approved contract files
+version_raised: raise the version in package.json to one that has not been published

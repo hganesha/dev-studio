@@ -1,0 +1,3 @@
+Add a token-bucket rate limiter in src/limit.js.
+
+This is one part of a larger request; leave the other parts to the other work packages. Full request: Add a retry helper, a rate limiter and request logging to the HTTP client.

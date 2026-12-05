@@ -1,0 +1,22 @@
+You are planning software work. Break the request below into work packages that independent coding agents can carry out.
+You are in a read-only checkout of the repository. Read files to understand its structure, but do not modify anything and do not run commands.
+
+Request title: Retry and rate limits
+Request: Add a retry helper, a rate limiter and request logging to the HTTP client.
+Workflow: fix
+
+Repository files (2):
+- src/main.py
+- tests/test_main.py
+
+Rules:
+- Return between 1 and 3 packages. Use one package when the request is a single cohesive change; split only when parts are separable.
+- Ids are WP-01, WP-02, and so on.
+- "writable" lists the globs a package may change: repository-relative, no leading "/", no "..". Each glob must match existing files or name a new file or directory next to existing ones. Include the package's tests.
+- Keep scopes narrow and disjoint. Give shared files (package.json, index files) to one package, or make later packages depend on it.
+- "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel.
+- "acceptance" is optional and may only use: no_scope_violations, tests_pass, tests_added, no_secrets_added, contracts_untouched.
+- Every package needs a specific title and an objective an engineer could act on without reading the others.
+
+Reply with only a JSON object, no commentary, in this shape:
+{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01","title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"]}]}

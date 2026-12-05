@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { HarnessId, Initiative, Repository, RepositoryProfile, RepositorySnapshot } from "../contracts/index.ts";
 import { checkedGit, run } from "../common/fsutil.ts";
 import { directoryNames } from "../common/names.ts";
+import { renderPlanningPrompt, type PlanningInput } from "../prompts/index.ts";
 
 /**
  * Where a decomposition comes from. The supervisor owns validation and fallback; a proposer only turns a request into
@@ -37,46 +38,11 @@ export interface PlanProposerInput {
 export interface PlanProposal { raw: unknown; via: string }
 export interface PlanProposer { propose(input: PlanProposerInput): Promise<PlanProposal> }
 
-export interface PromptRepository { name: string; /** directory in a multi-repository checkout, from `exportNames` */ directory?: string; paths: string[]; verifyCommand?: string }
+export type { PromptRepository } from "../prompts/index.ts";
 
-export function planningPrompt(i: Pick<PlanProposerInput, "initiative"> & { paths?: string[]; workflow: string; verifyCommand?: string; maxPackages: number; repositories?: PromptRepository[] }): string {
-  const many = (i.repositories?.length ?? 0) > 1;
-  const sections = (i.repositories ?? [{ name: "", paths: i.paths ?? [], verifyCommand: i.verifyCommand }]).flatMap(repo => {
-    const listing = repo.paths.slice(0, many ? 150 : 300);
-    return [
-      ...many ? [`Repository "${repo.name}" (directory ${repo.directory ?? repo.name}/ in the checkout)${repo.verifyCommand ? `; each of its packages is accepted only if this passes on a clean checkout: ${repo.verifyCommand}` : ""}`] : [],
-      `Repository files (${repo.paths.length}${repo.paths.length > listing.length ? `, first ${listing.length} shown` : ""}):`,
-      ...listing.map(path => `- ${path}`), "",
-    ];
-  });
-  return [
-    "You are planning software work. Break the request below into work packages that independent coding agents can carry out.",
-    many ? "You are in a read-only checkout that holds one directory per repository. Read files to understand how they fit together, but do not modify anything and do not run commands."
-      : "You are in a read-only checkout of the repository. Read files to understand its structure, but do not modify anything and do not run commands.",
-    "",
-    `Request title: ${i.initiative.title}`,
-    `Request: ${i.initiative.objective}`,
-    `Workflow: ${i.workflow}`,
-    ...(!many && i.verifyCommand ? [`Each package is accepted only if this command passes on a clean checkout: ${i.verifyCommand}`] : []),
-    "",
-    ...sections,
-    "Rules:",
-    `- Return between 1 and ${i.maxPackages} packages. Use one package when the request is a single cohesive change; split only when parts are separable.`,
-    "- Ids are WP-01, WP-02, and so on.",
-    ...many ? [
-      '- Give every package a "repository" field with one repository\'s name, exactly as written above, and cover every repository listed. Scope globs are then relative to that repository\'s root: do not include the directory name.',
-      '- Only when a change cannot be written or tested apart (a service and the client that calls it, a library and its first user), make ONE package for both: give "repositories" (a list of names) instead of "repository", and start every writable glob with that repository\'s directory, for example "api/src/health.js" and "web/src/status.js". Each listed repository needs at least one glob. Do this sparingly: separate packages in separate repositories run in parallel and are easier to review.',
-      '- When one repository\'s change must exist before another repository can use it (a consumer calling an API, a client of a library), make the consumer package depend on the producer package, and say in both objectives what the interface is (names, signatures, shapes), so each side can be written without seeing the other. Packages in different repositories that do not need each other should not depend on each other, so they run in parallel.',
-    ] : [],
-    '- "writable" lists the globs a package may change: repository-relative, no leading "/", no "..". Each glob must match existing files or name a new file or directory next to existing ones. Include the package\'s tests.',
-    '- Keep scopes narrow and disjoint. Give shared files (package.json, index files) to one package, or make later packages depend on it.',
-    '- "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel.',
-    '- "acceptance" is optional and may only use: no_scope_violations, tests_pass, tests_added, no_secrets_added, contracts_untouched.',
-    "- Every package needs a specific title and an objective an engineer could act on without reading the others.",
-    "",
-    "Reply with only a JSON object, no commentary, in this shape:",
-    `{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01",${many ? '"repository":"<repository name>",' : ""}"title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"]}]}`,
-  ].join("\n");
+/** The planning prompt (registries/prompts/planning.decompose.md). */
+export function planningPrompt(i: PlanningInput): string {
+  return renderPlanningPrompt(i);
 }
 
 /** Preference when several harnesses are usable. OpenCode is not offered for planning. */
