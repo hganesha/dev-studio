@@ -2,15 +2,17 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import type { EnvironmentLease, RuntimeAdapter, RuntimeHandle } from "../../../packages/contracts/index.ts";
+import type { EnvironmentLease, HarnessId, LaunchDescriptor, RuntimeAdapter, RuntimeHandle } from "../../../packages/contracts/index.ts";
 import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
 import { checkedGit, git, STAGE_ALL } from "../../../packages/common/fsutil.ts";
-import { createHarnessRegistry } from "../../../adapters/harness-common/registry.ts";
+import { digestOf } from "../../../packages/common/canonical.ts";
+import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
+import { createHarnessRegistry, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { importWorkspace, checkPatch, readRemoteReport } from "../../../packages/runner-transport/workspace.ts";
 import type { JobResult, OutputLine, RunnerJob } from "../../../packages/runner-transport/jobs.ts";
-import { RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
+import { RUNNER_JOB_VERSION, RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
 import { runtimeCommand } from "../../../packages/verification-engine/runtime.ts";
 import { scrubSecrets } from "../../../packages/persistence/secrets.ts";
 
@@ -23,7 +25,23 @@ interface Instance {
   bytes: number;
   exit?: number | null;
   enforced: boolean;
+  contextDigest?: string;
+  launchStarted?: boolean;
+  negotiation?: {
+    descriptorDigest: string;
+    accepted?: { harness: ReturnType<typeof resolveHarnessAdapter>; interactive: boolean };
+  };
   interactive?: boolean;
+}
+
+function validateDescriptor(descriptor: LaunchDescriptor, harness: HarnessId, contextDigest?: string) {
+  if (!descriptor || descriptor.v !== 1 || descriptor.harness !== harness ||
+      typeof descriptor.integrationId !== "string" || !descriptor.integrationId.startsWith(harness + ".") ||
+      !["auto", "required"].includes(descriptor.requirement) ||
+      typeof descriptor.contextDigest !== "string" || descriptor.contextDigest !== contextDigest ||
+      (descriptor.expectedVersion !== undefined && typeof descriptor.expectedVersion !== "string")) {
+    throw new Error("unsupported launch descriptor or mismatched hydrated context");
+  }
 }
 
 /** A command job's secrets: plain variable names and token-shaped values only. Errors never repeat a value. */
@@ -50,6 +68,9 @@ export class RunnerWorker {
 
   async execute(job: RunnerJob): Promise<unknown> {
     if (this.closed || job.deadline < Date.now()) throw new Error("job expired or runner is draining");
+    if (![1, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
+    if ((job.operation === "launch" || job.operation === "preflight") &&
+        (job.input.launchDescriptor !== undefined) !== (job.v === RUNNER_JOB_VERSION)) throw new Error("launch descriptor requires runner job protocol v2");
     if (!/^RJOB-[A-Z0-9]+$/.test(job.runtimeId)) throw new Error("invalid remote runtime identifier");
     if (job.operation === "provision") {
       if (this.instances.has(job.runtimeId)) throw new Error("runtime already exists");
@@ -90,10 +111,37 @@ export class RunnerWorker {
         if (Object.keys(job.input.instructionFiles).some(name => !/^[a-zA-Z0-9._-]+$/.test(name) || name === "." || name === "..")) {
           throw new Error("invalid instruction filename");
         }
-        return adapter.hydrate(handle, job.input);
+        if (inst.negotiation || inst.launchStarted) throw new Error("cannot rehydrate after launch negotiation");
+        const result = await adapter.hydrate(handle, job.input);
+        inst.contextDigest = digestOf(job.input.contextBundle);
+        return result;
       }
+      case "probeIntegrations": return probeHarnessIntegrations(this.harnesses, job.input.harness, handle);
       case "preflight": {
-        const harness = this.harnesses[job.input.harness];
+        const { harness: id, launchDescriptor } = job.input;
+        if (inst.launchStarted) throw new Error("launch has already started");
+        if (launchDescriptor) {
+          validateDescriptor(launchDescriptor, id, inst.contextDigest);
+          const descriptorDigest = digestOf(launchDescriptor);
+          if (inst.negotiation && inst.negotiation.descriptorDigest !== descriptorDigest) throw new Error("cannot change the launch descriptor");
+          inst.negotiation = { descriptorDigest };
+          const mode = launchDescriptor.integrationId;
+          const probes = await probeHarnessIntegrations(this.harnesses, id, handle);
+          const probe = probes[mode];
+          if (!probe?.ok) throw new Error(`${mode} unavailable on runner: ${probe?.detail ?? "integration not installed"}`);
+          if (launchDescriptor.expectedVersion && launchDescriptor.expectedVersion !== probe.version) {
+            throw new Error(`${mode} version changed: expected ${launchDescriptor.expectedVersion}, observed ${probe.version ?? "unknown"}`);
+          }
+          const harness = resolveHarnessAdapter(this.harnesses, id, mode);
+          const preflight = await harness.preflight({ leaseId: "-" } as EnvironmentLease, handle);
+          const auth = harness.authStatus(handle);
+          const interactive = mode === "codex.app-server" || mode === "fixture.acp";
+          if (interactive && !adapter.writeInput) throw new Error(`${mode} requires a duplex runtime`);
+          if (auth.ok && preflight.ok) inst.negotiation.accepted = { harness, interactive };
+          return { auth, version: probe.version, preflight, integrationId: mode, interactive };
+        }
+        if (inst.negotiation) throw new Error("cannot discard the launch descriptor");
+        const harness = this.harnesses[id];
         if (!harness) throw new Error("unknown runner harness");
         const auth = harness.authStatus(handle);
         const caps = await harness.discover();
@@ -102,11 +150,22 @@ export class RunnerWorker {
         return { auth, version: caps.version, preflight, interactive };
       }
       case "launch": {
-        const harness = this.harnesses[job.input.harness];
+        const { harness: id, context, launchDescriptor } = job.input;
+        if (launchDescriptor) validateDescriptor(launchDescriptor, id, digestOf(context));
+        if ((inst.negotiation || launchDescriptor) && (!launchDescriptor || !inst.negotiation?.accepted ||
+            inst.negotiation.descriptorDigest !== digestOf(launchDescriptor))) {
+          throw new Error("runner launch requires the descriptor accepted at preflight");
+        }
+        const harness = inst.negotiation?.accepted?.harness ?? this.harnesses[id];
         if (!harness) throw new Error("unknown runner harness");
         // The brief was rendered once on the control plane; a runner never renders prompts itself (docs/prompt-plan.md §3.4).
         if (!job.input.context?.renderedBrief?.launchPrompt) throw new Error("launch job carries no rendered task brief; update the control plane");
-        const spec = await harness.prepare(job.input.context, handle);
+        if (inst.launchStarted) throw new Error("launch has already started");
+        inst.launchStarted = true;
+        const spec = await harness.prepare(context, handle);
+        if (inst.negotiation?.accepted && !!spec.keepStdinOpen !== inst.negotiation.accepted.interactive) {
+          throw new Error("prepared runner launch disagrees with the negotiated input capability");
+        }
         inst.interactive = spec.keepStdinOpen;
         await adapter.launch(handle, spec, (stream, line) => {
           if (inst.bytes < 4 * 1024 * 1024 && line.length <= 1024 * 1024) {
@@ -151,7 +210,9 @@ export class RunnerWorker {
         const change = await git(dir, "diff", "--cached", "--binary", "--full-index", inst.baseline);
         if (change.code) throw new Error(change.stderr);
         checkPatch(change.stdout);
-        return { patch: change.stdout, report: handle.readOnlySource && !inst.interactive ? readRemoteReport(dir) : undefined };
+        // Older controllers omitted the report preference. ACP is duplex but can still deliver a file-based report.
+        const includeReport = handle.readOnlySource && (job.input?.includeReport ?? !inst.interactive);
+        return { patch: change.stdout, report: includeReport ? readRemoteReport(dir) : undefined };
       }
       case "steer": {
         if (typeof job.input.instruction !== "string" || job.input.instruction.length > 8_000) throw new Error("invalid steering message");
@@ -190,7 +251,7 @@ export async function pollJobs(worker: RunnerWorker, runnerId: string, post: (pa
   try {
     while (!signal.aborted) {
       try {
-        const response = await post(base + "/claim", { epoch });
+        const response = await post(base + "/claim", { epoch, jobVersion: RUNNER_JOB_VERSION });
         lastContact = Date.now();
         if (epoch !== response.epoch) {
           await worker.reset();

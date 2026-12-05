@@ -859,7 +859,8 @@ export interface ExecutionAttempt {
   harness: HarnessId;
   integration?: { id: HarnessIntegrationId; requested: HarnessIntegrationId | "auto"; reason: string; binaryVersion?: string;
     protocolVersion?: number; agentInfo?: { name: string; version?: string } };
-  availableCommands?: { name: string; description: string; input?: { hint: string } }[];
+  /** Latest advertised command list for each ACP session in this attempt, including child sessions. */
+  availableCommands?: Record<string, { name: string; description: string; input?: { hint: string } }[]>;
   state: ExecutionState;
   idempotencyKey: string;
   environmentId?: string;
@@ -979,6 +980,11 @@ export interface ExecutionEvidence {
   scopeValidation: VerificationResult;
   acceptanceValidation: VerificationResult;
   resourceUsage: ResourceUsage;
+  /** ACP context occupancy and inclusive cost are snapshots. The root's reported cost covers its entire tree. */
+  acpUsage?: {
+    sessions: { sessionId: string; parentSessionId?: string; used: number; size: number; cost?: { amount: number; currency: string } }[];
+    totalCost?: { amount: number; currency: string };
+  };
   eventLedgerRef: string;
   /** The task brief the agent received and the prompt revisions that produced it. */
   brief?: { ref: string; promptRefs: PromptRef[]; /** the task-brief variant chosen at dispatch */ variant?: string };

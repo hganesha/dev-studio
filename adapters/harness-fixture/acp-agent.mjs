@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+// Scripted ACP v1 peer. initialize is independent of a workspace so inventory can probe it.
+import { createInterface } from "node:readline";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync } from "node:fs";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const lines = createInterface({ input: process.stdin });
+const root = "fixture-root";
+const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+const update = (sessionId, update) => send({ method: "session/update", params: { sessionId, update } });
+const chunk = (id, messageId, text) => update(id, { sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+const child = (parent, sessionId, state) => update(parent, { sessionUpdate: "subagent_update", sessionId, title: sessionId,
+  capabilities: { cancel: {} }, state: { state, ...(state === "idle" && { stopReason: "end_turn" }) } });
+const commands = (names, sessionId = root) => update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: names.map(name => ({ name, description: name + " fixture command" })) });
+let counter = 0, turn = 0, active, childrenSupported, initialized = false;
+const pending = new Map();
+const options = ["allow_always", "reject_always", "allow_once", "reject_once"].map(kind => ({ kind, optionId: "id-" + kind, name: kind }));
+function permission(sessionId, kind, title) {
+  const id = ++counter;
+  const result = new Promise(resolve => pending.set(id, resolve));
+  const toolCallId = "tool-" + id;
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId, kind, title, status: "pending" });
+  send({ id, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId }, options } });
+  return result;
+}
+async function prompt(params, signal) {
+  const text = params.prompt[0].text;
+  const pause = ms => delay(ms, undefined, { signal });
+  const ctx = JSON.parse(readFileSync(".devstudio/context.json", "utf8"));
+  const { spec, metadata } = ctx.workPackage;
+  const fx = spec.execution.fixture ?? {};
+  const acp = fx.acp ?? {};
+  const stepMs = fx.stepDelayMs ?? 100;
+  if (++turn > 1) {
+    chunk(root, "steer-" + turn, "received steering: " + text);
+    return "end_turn";
+  }
+  // Scripted context occupancy and cumulative credits for the fixture. Root cost includes child work.
+  update(root, { sessionUpdate: "usage_update", used: 80, size: 1024, cost: { amount: 1, currency: "credits" } });
+  commands(["inspect"]);
+  chunk(root, "intro", "fixture agent starting ");
+  chunk(root, "intro", metadata.id + ": " + spec.title);
+  update(root, { sessionUpdate: "plan", entries: [{ content: "Apply fixture edits", priority: "high", status: "in_progress" }] });
+  await pause(stepMs);
+  if (acp.permissions) {
+    for (const [kind, title, expected] of [["read", "Read workspace", "allow_once"], ["fetch", "Fetch external documentation", "reject_once"], ["other", "Review fixture action", undefined]]) {
+      const outcome = (await permission(root, kind, title)).outcome;
+      if (signal.aborted) return "cancelled";
+      if (expected && outcome.optionId !== "id-" + expected) throw new Error("unexpected policy decision for " + kind);
+      chunk(root, "permission-" + kind, title + ": " + (outcome.optionId ?? outcome.outcome));
+    }
+  }
+  if (fx.requestExpansion && !existsSync(".devstudio/expansion-granted")) {
+    send({ method: "_devstudio/fixture/expand", params: { sessionId: root, capability: fx.requestExpansion, reason: fx.expansionReason ?? "tests require it" } });
+    for (let i = 0; i < 40 && !existsSync(".devstudio/expansion-granted"); i++) await pause(250);
+  }
+  if (fx.hangSeconds && !ctx.priorCheckpointRef) await pause(fx.hangSeconds * 1000);
+  commands(["inspect", "verify"]);
+  for (const [i, edit] of (fx.edits ?? []).entries()) {
+    const oldText = existsSync(edit.path) ? readFileSync(edit.path, "utf8") : null;
+    if (ctx.priorCheckpointRef && oldText !== null && !edit.append) continue;
+    const toolCallId = "edit-" + i;
+    update(root, { sessionUpdate: "tool_call", toolCallId, kind: "edit", status: "in_progress", title: "Edit " + edit.path });
+    mkdirSync(dirname(edit.path), { recursive: true });
+    const newText = (edit.append ? oldText ?? "" : "") + edit.content;
+    writeFileSync(edit.path, newText);
+    await pause(stepMs);
+    update(root, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", content: [{ type: "diff", path: edit.path, oldText, newText }] });
+    if (fx.crashAfterFirstEdit && !ctx.priorCheckpointRef) throw new Error("simulated agent crash after first edit");
+  }
+  if (fx.recordPrompt?.prompt) writeFileSync(fx.recordPrompt.prompt, text);
+  if (fx.recordPrompt?.task) writeFileSync(fx.recordPrompt.task, readFileSync(".devstudio/TASK.md"));
+  if (fx.violateScope) writeFileSync(fx.violateScope, "// out of scope\n");
+  if (fx.report) writeFileSync(".devstudio/findings.json", JSON.stringify(fx.report));
+  if (fx.exitCode) throw new Error("simulated fixture process error " + fx.exitCode);
+  if (acp.children && childrenSupported) {
+    child(root, "research", "running");
+    child("research", "review", "running");
+    commands(["summarize"], "review");
+    update(root, { sessionUpdate: "tool_call", kind: "other", toolCallId: "delegate", title: "Research", content: [{ type: "session", sessionId: "research" }] });
+    update("research", { sessionUpdate: "tool_call", kind: "read", toolCallId: "scan", title: "Read source", status: "completed" });
+    update("research", { sessionUpdate: "usage_update", used: 60, size: 512, cost: { amount: 2, currency: "credits" } });
+    chunk("research", "progress", "Reviewing source");
+    void (async () => {
+      await delay(Math.max(stepMs, 20));
+      const outcome = (await permission("review", "other", "Review nested fixture action")).outcome;
+      update("review", { sessionUpdate: "usage_update", used: 20, size: 256, cost: { amount: 1, currency: "credits" } });
+      update(root, { sessionUpdate: "usage_update", used: 100, size: 1024, cost: { amount: 3, currency: "credits" } });
+      chunk("review", "late", "Late child result: " + (outcome.optionId ?? outcome.outcome));
+      if (!acp.stalledChild) child("research", "review", "idle");
+      child(root, "research", "idle");
+      await delay(10);
+      chunk(root, "summary", "Parent received child result");
+    })();
+  }
+  return acp.stopReason ?? "end_turn";
+}
+
+async function receive(msg) {
+  const { id, method, params } = msg;
+  if (!method) { const resolve = pending.get(id); pending.delete(id); resolve?.(msg.result); return; }
+  let result;
+  if (method === "initialize") {
+    const caps = params.clientCapabilities;
+    if (params.protocolVersion !== 1 || caps.fs?.readTextFile || caps.fs?.writeTextFile || caps.terminal || caps.elicitation || !caps.plan) throw new Error("unexpected client capabilities");
+    childrenSupported = !!caps.subagents;
+    initialized = true;
+    result = { protocolVersion: 1, agentInfo: { name: "devstudio-fixture", version: "1.0.0" }, agentCapabilities: { sessionCapabilities: { close: {} } }, authMethods: [] };
+  } else if (method === "session/new") {
+    if (!initialized || realpathSync(params.cwd) !== realpathSync(process.cwd()) || !Array.isArray(params.mcpServers) || params.mcpServers.length) throw new Error("invalid fixture workspace");
+    result = { sessionId: root };
+  } else if (method === "session/prompt" && params.sessionId === root) {
+    if (active) throw new Error("concurrent prompt");
+    active = new AbortController();
+    try { result = { stopReason: await prompt(params, active.signal) }; }
+    catch (error) { if (!active.signal.aborted) throw error; result = { stopReason: "cancelled" }; }
+    finally { active = undefined; }
+  } else if (method === "session/cancel") { if (params.sessionId === root) active?.abort(); return; }
+  else if (method === "session/close") result = {};
+  else { send({ id, error: { code: -32601, message: "Unknown method" } }); return; }
+  send({ id, result });
+}
+lines.on("line", line => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  void receive(msg).catch(error => send({ id: msg.id, error: { code: -32603, message: error.message } }));
+});

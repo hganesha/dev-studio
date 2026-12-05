@@ -9,6 +9,7 @@ import { evaluatePolicy, loadPolicy } from "../packages/policy-engine/policy.ts"
 import { EnvironmentFactory } from "../packages/environment-factory/index.ts";
 import { declaredRunners } from "../packages/environment-factory/runner-registry.ts";
 import { scanRepository } from "../packages/repository-intelligence/scanner.ts";
+import { runReadinessProbes } from "../packages/environment-factory/readiness-engine.ts";
 import { ROOT } from "../packages/common/fsutil.ts";
 import { resolve } from "node:path";
 
@@ -144,4 +145,23 @@ test("the model access profile binds the harness allowlist only to a Docker runn
   assert.deepEqual(result.physicalPlan?.modelHosts, ["api.openai.com"]);
   assert.equal(available.compile({ ...request, network: "restricted" }).physicalPlan?.modelHosts, undefined);
   assert.equal(available.compile({ ...request, network: "approved-model-endpoints", runnerId: native.runnerId }).status, "blocked");
+});
+
+test("the Studio client reports its absent bridge without blocking legacy no-tool declarations", async () => {
+  for (const capability of ["studio.capabilities", "contract.validation", "mcp.client", "capability.studio-client"]) {
+    const graph = resolveDependencies([{ capability, classification: "declared", source: { kind: "capability", ref: "test" } }], registry);
+    const client = registry.get("capability.studio-client")!;
+    assert.equal(client.spec.bindings.native, undefined);
+    assert.equal(client.spec.bindings.docker, undefined);
+    for (const runtime of ["native", "remote"] as const) {
+      const results = await runReadinessProbes({
+        graph: { ...graph, nodes: graph.nodes.filter(n => n.componentId === client.metadata.id) }, registry,
+        runtime: { runtimeId: "probe", runtime, executionRuntime: "native", workspacePath: ROOT, env: {},
+          runCommand: async () => { throw new Error("a Node binary probe cannot establish bridge availability"); } },
+      });
+      assert.deepEqual(results[0], { probe: "capability.studio-client:capability.gateway", ok: false, unsupported: true,
+        blocking: capability === "mcp.client" || capability === "capability.studio-client",
+        detail: "not available: no bridge installed", durationMs: 0 });
+    }
+  }
 });

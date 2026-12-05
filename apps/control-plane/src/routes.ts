@@ -3,7 +3,7 @@ import { packageKey } from "../../../packages/persistence/store.ts";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { Platform } from "./platform.ts";
 import type { ExecutionEvidence, HarnessId, WorkPackage, EngineeringEvent, Platform as Plat } from "../../../packages/contracts/index.ts";
-import { API_VERSION, EVENT_CATALOG } from "../../../packages/contracts/index.ts";
+import { API_VERSION, EVENT_CATALOG, integrationLabels } from "../../../packages/contracts/index.ts";
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
@@ -27,6 +27,14 @@ function validateRunner(r: RunnerRegistration) {
       r.poolId !== undefined && (typeof r.poolId !== "string" || r.poolId.length > 128) ||
       ![r.costPerHour ?? 0, r.provisioningSeconds ?? 0].every(nonnegative)) {
     throw new Error("invalid runner inventory");
+  }
+  if (r.integrationProbes !== undefined &&
+      (!r.integrationProbes || typeof r.integrationProbes !== "object" || Array.isArray(r.integrationProbes) ||
+       !Object.entries(r.integrationProbes).every(([id, probe]) => Object.hasOwn(integrationLabels, id) && probe &&
+         typeof probe.ok === "boolean" && typeof probe.at === "string" && Number.isFinite(Date.parse(probe.at)) &&
+         (probe.detail === undefined || typeof probe.detail === "string" && probe.detail.length <= 2048) &&
+         (probe.version === undefined || typeof probe.version === "string" && probe.version.length <= 256)))) {
+    throw new Error("invalid runner integration probes");
   }
 }
 
@@ -175,7 +183,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     if (!artifact) return err(reply, "preview unavailable", 404);
     return reply.header("Cache-Control", "private, no-store").send({ document: artifact.toString("utf8") });
   }));
-  app.post("/api/executions/:id/steer", wrap(async (req) => { return p.engine.steer(req.params.id, req.body.instruction, req.studioIdentity?.id); }));
+  app.post("/api/executions/:id/steer", wrap(async (req) => { return p.engine.steer(req.params.id, req.body.instruction, req.studioIdentity?.id, req.body.interrupt === true); }));
   app.post("/api/executions/:id/interactions/:requestId/reply", wrap(async (req) =>
     p.engine.respondToInteraction(req.params.id, req.params.requestId, { kind: "question", answers: req.body?.answers }, req.studioIdentity?.id)));
   app.post("/api/executions/:id/interactions/:requestId/approval", wrap(async (req) =>
@@ -269,7 +277,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     S().runners[req.params.id]?.jobTransport === "pull-v1";
   app.post("/api/runners/:id/jobs/claim", wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
-    return p.remoteJobs.claim(req.params.id, req.body?.epoch);
+    return p.remoteJobs.claim(req.params.id, req.body?.epoch, req.body?.jobVersion);
   }));
   app.post("/api/runners/:id/jobs/:jobId/complete", { bodyLimit: RPC_BODY_LIMIT }, wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);

@@ -50,15 +50,16 @@ export function claudeTierArgs(context?: AgentContextBundle): string[] {
   return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
 }
 
-/** Claude Code adapter (HAR-03). Preferred: Agent SDK. Active fallback: streaming CLI (stream-json). */
+/** Claude Code adapter (HAR-03). Runs the streaming CLI (stream-json). */
 export const claudeAdapter = () => new CliHarnessAdapter({
   id: "claude", binary: "claude", versionArgs: ["--version"],
+  declaredSurfaces: ["mcp", "skills", "subagents"],
   capabilities: {
     integration: { preferred: "claude.cli", fallback: null },
     session: "Session", eventTransport: "SDK stream / stream-json", permissions: "Permissions / hooks", context: "Instructions / skills (CLAUDE.md)",
     modelSelection: "Supported Claude models", customTools: "SDK / MCP",
     limitations: [HEADLESS_NOTE, "Shell access is limited to the package's verification command and read-only inspection on native runs; web tools are denied."],
-    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], credentialFiles: [".claude/.credentials.json"],
   buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],

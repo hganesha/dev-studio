@@ -80,3 +80,15 @@ for (const kind of ["vmss-docker", "dedicated-vm", "remote", "kubernetes"] as co
     await assert.rejects((a as any).provision(), /no live runner daemon/);
   });
 }
+
+test("harness:fixture@acp implements the harness contract and negotiates ACP v1", async () => {
+  const { resolveHarnessAdapter } = await import("../adapters/harness-common/registry.ts");
+  const adapter = resolveHarnessAdapter(harnesses, "fixture", "fixture.acp");
+  for (const method of HARNESS_METHODS) assert.equal(typeof adapter[method], "function", method);
+  const caps = await adapter.discover();
+  assert.equal(caps.integration.active, "fixture.acp");
+  assert.equal(caps.surfaces.acp.probe?.ok, true);
+  assert.equal(caps.supports.approvals, true);
+  assert.equal(caps.supports.steer, true);
+  assert.equal(caps.surfaces.mcp.attached, false);
+});

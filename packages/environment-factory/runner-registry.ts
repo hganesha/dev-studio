@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import YAML from "yaml";
 import { ROOT, run } from "../common/fsutil.ts";
+import { probeInstalledIntegrations } from "../runner-transport/integration-probes.ts";
 import { nowIso } from "../common/canonical.ts";
 import type { RunnerRegistration, ComponentRef, RuntimeKind, Platform } from "../contracts/index.ts";
 import type { ComponentRegistry } from "./component-registry.ts";
@@ -11,7 +12,7 @@ import type { ComponentRegistry } from "./component-registry.ts";
 export async function discoverLocalRunner(registry: ComponentRegistry, opts: { dockerAvailable: boolean }): Promise<RunnerRegistration> {
   const platform: Platform = { os: process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux", architecture: process.arch === "arm64" ? "arm64" : "amd64" };
   const installed: ComponentRef[] = [];
-  const probes = registry.list().filter((c) => c.spec.bindings.native && c.metadata.category !== "os" && !["harness.fixture", "capability.studio-client"].includes(c.metadata.id));
+  const probes = registry.list().filter((c) => c.spec.bindings.native && c.metadata.category !== "os" && c.metadata.id !== "harness.fixture");
   await Promise.all(probes.map(async (c) => {
     const nat = c.spec.bindings.native!;
     const r = await run("bash", ["--noprofile", "--norc", "-c", `${nat.probe} 2>&1`], { timeoutMs: 8000 });
@@ -25,12 +26,13 @@ export async function discoverLocalRunner(registry: ComponentRegistry, opts: { d
     if (id === "ubuntu" || id === "debian") installed.push({ componentId: `os.${id}`, version: ver ?? "0" });
   }
   // the fixture harness only needs node — always available where the control plane runs
-  installed.push({ componentId: "harness.fixture", version: "1.0.0" }, { componentId: "capability.studio-client", version: "1.0.0" });
+  installed.push({ componentId: "harness.fixture", version: "1.0.0" });
   const runtimes: RuntimeKind[] = ["native"]; if (opts.dockerAvailable) runtimes.push("docker");
   return {
     runnerId: `local-${os.hostname().slice(0, 12)}`,
     poolId: "local",
     platform, runtimes,
+    integrationProbes: await probeInstalledIntegrations(installed),
     installedComponents: installed.sort((a, b) => a.componentId.localeCompare(b.componentId)),
     cachedImages: [],
     capacity: { cpu: os.cpus().length, memoryGB: Math.round(os.totalmem() / 1024 ** 3), diskGB: 50 },

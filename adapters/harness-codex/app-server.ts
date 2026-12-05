@@ -5,19 +5,12 @@ import type {
 } from "../../packages/contracts/index.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 import { renderTaskBrief } from "../harness-common/base.ts";
+import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
 
-type JsonObject = Record<string, unknown>;
-type RpcId = number | string;
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 const string = (value: unknown) => typeof value === "string" ? value : undefined;
-const validId = (value: unknown): value is RpcId => typeof value === "string" || typeof value === "number";
 const textInput = (text: string) => [{ type: "text", text, text_elements: [] }];
 
-interface RpcWaiter {
-  resolve(result: JsonObject): void;
-  reject(error: Error): void;
-  timeout: NodeJS.Timeout;
-}
 interface PendingInteraction {
   rpcId: RpcId;
   request: AgentInteraction;
@@ -52,10 +45,9 @@ export class CodexAppSession {
   private status: SessionStatus["state"] = "running";
   private done = false;
   private closing = false;
-  private nextRequest = 0;
+  private readonly peer: JsonRpcPeer;
   private turnId?: string;
   private reportOutput?: string;
-  private requests = new Map<number, RpcWaiter>();
   private interactions = new Map<string, PendingInteraction>();
   private fileChanges = new Map<string, string[]>();
   private log: AgentEvent[] = [];
@@ -65,6 +57,12 @@ export class CodexAppSession {
   private readonly review: boolean;
 
   constructor(private req: HarnessExecutionRequest, private adapter: RuntimeAdapter) {
+    this.peer = new JsonRpcPeer({
+      name: "Codex App Server",
+      write: line => this.adapter.writeInput!(this.req.runtime, line),
+      onRequest: (id, method, params) => this.handleRequest(id, method, params),
+      onNotification: (method, params) => this.handleNotification(method, params),
+    });
     this.docker = (req.runtime.executionRuntime ?? req.runtime.runtime) === "docker";
     this.review = req.runtime.readOnlySource === true;
     this.cwd = req.runtime.workdir ?? (this.docker ? "/workspace" : req.runtime.workspacePath);
@@ -75,62 +73,34 @@ export class CodexAppSession {
     this.waiters.splice(0).forEach(wake => wake());
   }
 
-  private async write(message: object) {
-    if (!this.adapter.writeInput) throw new Error("runtime cannot send interactive process input");
-    await this.adapter.writeInput(this.req.runtime, JSON.stringify(message) + "\n");
-  }
-
-  private async call(method: string, params: JsonObject) {
-    if (this.done || this.closing) throw new Error("Codex App Server session has ended");
-    const id = this.nextRequest++;
-    const result = new Promise<JsonObject>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.requests.delete(id);
-        reject(new Error(`Codex App Server did not answer ${method}`));
-      }, 15_000);
-      this.requests.set(id, { resolve, reject, timeout });
-    });
-    void this.write({ id, method, params }).catch(error => this.settle(id, {}, error));
-    return result;
-  }
-
-  private settle(id: number, result: JsonObject, error?: Error) {
-    const waiter = this.requests.get(id);
-    if (!waiter) return;
-    this.requests.delete(id);
-    clearTimeout(waiter.timeout);
-    if (error) waiter.reject(error);
-    else waiter.resolve(result);
-  }
-
   async start() {
     if (!this.adapter.writeInput) throw new Error("runtime does not support Codex App Server input");
     try {
       const process = await this.adapter.launch(this.req.runtime, this.req.launch, (stream, line) => {
-        if (stream === "stdout") this.receive(line);
+        if (stream === "stdout") this.peer.receive(line);
       }, code => this.finish(code));
       this.handle.pid = process.pid;
-      await this.call("initialize", {
+      await this.peer.call("initialize", {
         clientInfo: { name: "dev_studio", title: "Dev Studio", version: "1.0.0" },
         capabilities: { experimentalApi: true },
       });
-      await this.write({ method: "initialized" });
+      await this.peer.notify("initialized");
       // Native approvals can review a command rule, but cannot request a sandbox escape.
       // Docker approvals are bounded by the independently enforced container and egress policy.
       const policy = this.review ? "never" : this.docker ? "on-request" : { granular: {
         sandbox_approval: false, rules: true, skill_approval: false, request_permissions: false, mcp_elicitations: false,
       } };
-      const { thread } = await this.call("thread/start", {
+      const { thread } = await this.peer.call("thread/start", {
         cwd: this.cwd, sandbox: this.review ? "read-only" : "workspace-write",
         approvalPolicy: policy, approvalsReviewer: "user", ephemeral: true,
       });
       this.handle.providerSessionRef = string(object(thread).id);
       if (!this.handle.providerSessionRef) throw new Error("Codex App Server returned no thread ID");
-      this.event("session.started", "Codex App Server session", { integration: "App Server (JSON-RPC)" });
+      this.event("session.started", "Codex App Server session", { integration: "codex.app-server" });
       // rendered once on the control plane (renderDispatchBrief); a review asks for the report in the final reply
       const rendered = this.req.context.renderedBrief;
       const prompt = rendered ? (this.review ? rendered.replyText ?? rendered.text : rendered.text) : renderTaskBrief(this.req.context, this.review ? "reply" : "file");
-      const { turn } = await this.call("turn/start", {
+      const { turn } = await this.peer.call("turn/start", {
         threadId: this.handle.providerSessionRef, input: textInput(prompt),
         // The outer runtime enforces read-only source access and avoids a nested sandbox.
         ...(this.docker || this.review ? { sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" } } : {}),
@@ -146,22 +116,7 @@ export class CodexAppSession {
     }
   }
 
-  private receive(line: string) {
-    if (this.done || line.length > 1024 * 1024) return;
-    let message: JsonObject;
-    try { message = object(JSON.parse(line)); } catch { return; }
-    const method = string(message.method);
-    if (!method && typeof message.id === "number") {
-      const error = message.error ? new Error(string(object(message.error).message) ?? "Codex App Server request failed") : undefined;
-      this.settle(message.id, object(message.result), error);
-      return;
-    }
-    if (!method) return;
-    const params = object(message.params);
-    if (validId(message.id)) {
-      this.handleRequest(message.id, method, params);
-      return;
-    }
+  private handleNotification(method: string, params: JsonObject) {
     if (params.threadId !== this.handle.providerSessionRef || !this.handle.providerSessionRef) return;
     if (method === "turn/started") this.turnId ??= string(object(params.turn).id);
     if (method === "serverRequest/resolved") {
@@ -195,8 +150,8 @@ export class CodexAppSession {
   }
 
   private handleRequest(rpcId: RpcId, method: string, params: JsonObject) {
-    const answer = (result: object) => { void this.write({ id: rpcId, result }).catch(() => {}); };
-    const reject = () => { void this.write({ id: rpcId, error: { code: -32601, message: "Request is unavailable in this execution" } }).catch(() => {}); };
+    const answer = (result: object) => { void this.peer.respond(rpcId, result).catch(() => {}); };
+    const reject = () => { void this.peer.reject(rpcId, -32601, "Request is unavailable in this execution").catch(() => {}); };
     if (!this.turnId || this.closing || params.threadId !== this.handle.providerSessionRef ||
         params.turnId !== this.turnId || this.interactions.size >= 32) { reject(); return; }
     if ([...this.interactions.values()].some(entry => entry.rpcId === rpcId)) return;
@@ -255,7 +210,7 @@ export class CodexAppSession {
     } else throw new Error("incorrect interaction type");
     entry.answering = true;
     try {
-      await this.write({ id: entry.rpcId, result });
+      await this.peer.respond(entry.rpcId, result);
       this.resolveInteraction(id);
     } catch (error) {
       entry.answering = false;
@@ -273,7 +228,7 @@ export class CodexAppSession {
 
   async steer(instruction: string) {
     if (!this.turnId || this.status !== "running" || this.closing) throw new Error("Codex has no active turn");
-    const result = await this.call("turn/steer", {
+    const result = await this.peer.call("turn/steer", {
       threadId: this.handle.providerSessionRef, expectedTurnId: this.turnId, input: textInput(instruction),
     });
     if (result.turnId !== this.turnId) throw new Error("Codex did not accept steering for this turn");
@@ -283,7 +238,7 @@ export class CodexAppSession {
     this.status = "cancelled";
     this.clearInteractions();
     if (!this.done && !this.closing && this.turnId) {
-      await this.call("turn/interrupt", { threadId: this.handle.providerSessionRef, turnId: this.turnId }).catch(() => {});
+      await this.peer.call("turn/interrupt", { threadId: this.handle.providerSessionRef, turnId: this.turnId }).catch(() => {});
     }
     if (!this.done) await this.adapter.terminate(this.req.runtime);
   }
@@ -309,7 +264,7 @@ export class CodexAppSession {
       this.status = "failed";
       this.event("error", `Codex App Server exited before the turn completed${typeof code === "number" ? ` (code ${code})` : ""}`);
     }
-    for (const id of this.requests.keys()) this.settle(id, {}, new Error("Codex App Server closed"));
+    this.peer.close();
     this.done = true;
     this.event(this.status === "completed" ? "completed" : "message", `Codex turn ${this.status}`);
   }

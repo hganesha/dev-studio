@@ -48,7 +48,8 @@ export interface CliHarnessConfig {
   id: HarnessId;
   binary: string;
   versionArgs: string[];
-  capabilities: Omit<HarnessCapabilities, "harness" | "available" | "version" | "integration" | "surfaces"> & { integration: Omit<HarnessCapabilities["integration"], "active">; surfaces?: HarnessCapabilities["surfaces"] };
+  declaredSurfaces?: (keyof HarnessCapabilities["surfaces"])[];
+  capabilities: Omit<HarnessCapabilities, "harness" | "available" | "version" | "integration" | "surfaces"> & { integration: Omit<HarnessCapabilities["integration"], "active"> };
   credentialEnv: string[];
   credentialFiles: string[];
   buildArgs(prompt: string, cwd: string, runtime?: RuntimeHandle, context?: AgentContextBundle): string[];
@@ -76,13 +77,11 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
     this.cached = {
       harness: this.id, available, version: available ? (r.stdout.match(/\d+\.\d+\.\d+/)?.[0] ?? r.stdout.trim().slice(0, 40)) : undefined,
       ...this.cfg.capabilities,
-      // The legacy MCP boolean describes usable tools. The upstream declaration lives on the surface.
-      supports: { ...this.cfg.capabilities.supports, mcp: false },
-      surfaces: this.cfg.capabilities.surfaces ?? {
-        mcp: { declared: this.cfg.capabilities.supports.mcp, attached: false },
-        acp: { declared: this.id === "opencode" || this.id === "fixture", attached: false },
-        skills: { declared: this.id !== "fixture", attached: false },
-        subagents: { declared: ["claude", "codex", "opencode", "fixture"].includes(this.id), attached: false },
+      surfaces: {
+        mcp: { declared: this.cfg.declaredSurfaces?.includes("mcp") ?? false, attached: false },
+        acp: { declared: this.cfg.declaredSurfaces?.includes("acp") ?? false, attached: false },
+        skills: { declared: this.cfg.declaredSurfaces?.includes("skills") ?? false, attached: false },
+        subagents: { declared: this.cfg.declaredSurfaces?.includes("subagents") ?? false, attached: false },
       },
       limitations: [...(this.cfg.capabilities.limitations ?? []), ...(this.cfg.capabilities.supports.resume ? [] : [PORTABLE_RESUME_NOTE])],
       integration: { preferred: this.cfg.capabilities.integration.preferred, fallback: this.cfg.capabilities.integration.fallback, active: available ? this.cfg.capabilities.integration.fallback ?? this.cfg.capabilities.integration.preferred : null },

@@ -19,6 +19,14 @@ export async function runReadinessProbes(a: {
       const key = `${n.componentId}:${p.probe}:${p.command ?? ""}`; if (seen.has(key)) continue; seen.add(key);
       const t0 = Date.now();
       if ((c.spec as any).delegated) { out.push({ probe: `${n.componentId}:${p.probe}`, ok: true, detail: "delegated to native package manager", durationMs: 0 }); continue; }
+      if (n.componentId === "capability.studio-client" && p.probe === "capability.gateway") {
+        // Saved plans include the broad Studio capability and contract labels even for no-tool runs.
+        // Only an explicit bridge requirement needs to stop dispatch.
+        const blocking = !n.optional && n.reasons.some(r => r.capability === "mcp.client" || r.capability === n.componentId);
+        out.push({ probe: `${n.componentId}:${p.probe}`, ok: false, unsupported: true, blocking,
+          detail: "not available: no bridge installed", durationMs: 0 });
+        continue;
+      }
       if (p.probe === "harness.authentication") {
         const h = a.harnessAuthenticated ?? { ok: false, detail: "no harness authentication manager result" };
         out.push({ probe: `${n.componentId}:harness.authentication`, ok: h.ok, detail: h.detail, durationMs: 0 }); continue;
