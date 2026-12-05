@@ -1,3 +1,4 @@
+import { credentialGuard } from "../../../adapters/harness-common/credentials.ts";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -209,10 +210,14 @@ export class RunnerWorker {
         if (privateDiff.code) return { patch: "", blockedPath: true };
         const change = await git(dir, "diff", "--cached", "--binary", "--full-index", inst.baseline);
         if (change.code) throw new Error(change.stderr);
+        const checkOutput = credentialGuard(handle);
+        checkOutput(change.stdout);
         checkPatch(change.stdout);
         // Older controllers omitted the report preference. ACP is duplex but can still deliver a file-based report.
         const includeReport = handle.readOnlySource && (job.input?.includeReport ?? !inst.interactive);
-        return { patch: change.stdout, report: includeReport ? readRemoteReport(dir) : undefined };
+        const report = includeReport ? readRemoteReport(dir) : undefined;
+        if (report) checkOutput(report);
+        return { patch: change.stdout, report };
       }
       case "steer": {
         if (typeof job.input.instruction !== "string" || job.input.instruction.length > 8_000) throw new Error("invalid steering message");

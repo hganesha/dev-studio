@@ -1,3 +1,4 @@
+import { credentialGuard } from "../../adapters/harness-common/credentials.ts";
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
 import { resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
 import { probeHarnessIntegrations } from "../runner-transport/integration-probes.ts";
@@ -542,6 +543,8 @@ export class WorkflowEngine {
     if (remote) await remote.sync(runtime, ws.baseline, wp.spec.output === "report" && reportOutput === undefined);
     const commitMessage = wp.spec.output === "report" ? undefined : `${wp.metadata.id}: ${wp.spec.title}\n\nExecution: ${ex.executionId}\nHarness: ${ex.harness}`;
     const changes = await this.d.workspaces.captureChanges(ws, ws.baseline, commitMessage);
+    const checkOutput = credentialGuard(runtime);
+    checkOutput(changes.diff);
     const diffRef = this.d.artifacts.put(changes.diff, "text/x-diff");
     const cs: ChangeSet = { id: newId("CS"), executionId: ex.executionId, workPackageId: wp.metadata.id, baseline: ws.baseline, commit: changes.commit, changedFiles: changes.files, diffRef: diffRef.uri, createdAt: nowIso() };
     const ckpt = this.makeCheckpoint(ex, wp, ws.baseline, changes.diff, compiled.lock!.environmentDigest, lastError);
@@ -562,7 +565,7 @@ export class WorkflowEngine {
     }
     const verifiedEnvironment = env.compiled;
     const verification: VerifyContext = {
-      source: ws.path, baseline: ws.baseline, candidate: changes.commit, artifacts: this.d.artifacts,
+      source: ws.path, baseline: ws.baseline, candidate: changes.commit, artifacts: this.d.artifacts, checkReport: checkOutput,
       run: (commit, command, overlay) => this.d.verifyTree(ws.path, commit, env, command, overlay),
     };
     const acc = await verifyAcceptance(wp, { ...verification, diff: changes.diff, scope, reportOutput });
@@ -670,6 +673,7 @@ export class WorkflowEngine {
     try {
       if (env.state === "Running") this.envTo(env, "Checkpointing", reason);
       const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio")).stdout }; })();
+      if (live.runtime) credentialGuard(live.runtime)(diff);
       const ck = this.makeCheckpoint(ex, wp, ws.baseline, diff, env.compiled.lock?.environmentDigest ?? "", reason);
       this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });
       this.emit("agent.checkpoint.created", ex, { checkpointId: ck.checkpointId, reason });

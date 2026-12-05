@@ -1,3 +1,4 @@
+import { harnessRedactor, releaseHarnessCredentials } from "../harness-common/credentials.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -91,6 +92,7 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     const envArgs = Object.keys(spec.env).flatMap(key => ["-e", key]);
     const child = spawn("docker", ["exec", "-i", ...envArgs, "-w", "/workspace", rt.runtimeId, spec.command, ...spec.args], { env: { ...process.env, ...spec.env } });
     this.processes.set(rt.runtimeId, child);
+    const redact = harnessRedactor(rt);
     const pipe = (stream: NodeJS.ReadableStream | null, name: "stdout" | "stderr") => {
       let buffer = "";
       stream?.setEncoding("utf8");
@@ -98,11 +100,11 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
         buffer += chunk;
         let index;
         while ((index = buffer.indexOf("\n")) !== -1) {
-          onLine(name, buffer.slice(0, index));
+          onLine(name, redact(buffer.slice(0, index)));
           buffer = buffer.slice(index + 1);
         }
       });
-      stream?.on("end", () => { if (buffer) onLine(name, buffer); });
+      stream?.on("end", () => { if (buffer) onLine(name, redact(buffer)); });
     };
     pipe(child.stdout, "stdout");
     pipe(child.stderr, "stderr");
@@ -125,5 +127,5 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     return { checkpointId: newId("CKPT"), artifact: this.artifacts.put(r.stdout, "text/x-diff") };
   }
   async terminate(rt: RuntimeHandle): Promise<void> { await run("docker", ["rm", "-f", rt.runtimeId]); }
-  async release(rt: RuntimeHandle): Promise<void> { await removeRuntimeResources(rt.runtimeId); }
+  async release(rt: RuntimeHandle): Promise<void> { releaseHarnessCredentials(rt); await removeRuntimeResources(rt.runtimeId); }
 }

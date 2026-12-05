@@ -61,7 +61,7 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     limitations: [HEADLESS_NOTE, "Shell access is limited to the package's verification command and read-only inspection on native runs; web tools are denied."],
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], credentialFiles: [".claude/.credentials.json"],
+  credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY"], credentialFiles: [".claude/.credentials.json"],
   buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
   sessionRef: (e) => (e.data as any)?.session_id,
   normalize(line): AgentEvent[] {

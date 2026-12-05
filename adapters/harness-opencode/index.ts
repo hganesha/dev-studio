@@ -14,7 +14,7 @@ export const opencodeAdapter = () => new CliHarnessAdapter({
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"], credentialFiles: [".local/share/opencode/auth.json"],
-  buildArgs: (prompt) => ["run", "--format", "json", prompt],
+  buildArgs: (prompt) => ["run", "--format", "json", ...(process.env.DEVSTUDIO_OPENCODE_MODEL ? ["--model", process.env.DEVSTUDIO_OPENCODE_MODEL] : []), prompt],
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();
     if (!j) return [{ type: "message", at, text: line }];
