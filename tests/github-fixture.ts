@@ -91,7 +91,7 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const mintRequests: { installationId: number; repository_ids?: number[]; permissions: Record<string, string> }[] = [];
   const calls: string[] = [];
   const pushes: { repoId: number; args: string[] }[] = [];
-  const faults: { afterPush?: boolean; failPush?: boolean; afterCreatePull?: boolean } = {};
+  const faults: { afterPush?: boolean; lostPushReply?: boolean; failPush?: boolean; afterCreatePull?: boolean } = {};
   let nextPull = 1;
 
   async function addRepo(id: number, owner: string, name: string, files: Record<string, string> = { "readme.txt": "baseline" }, defaultBranch = "main") {
@@ -231,7 +231,8 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
         const pull: FixturePull = { number: nextPull++, node_id: `PR_kw${randomBytes(6).toString("hex")}`, repoId: repo.id, head: body.head, base: body.base,
           title: body.title, body: body.body, state: "open", draft: body.draft };
         pulls.push(pull);
-        if (faults.afterCreatePull) { faults.afterCreatePull = false; return json({ message: "Bad gateway" }, 502); }
+        // the draft exists on GitHub, but the controller goes down before it reads the reply
+        if (faults.afterCreatePull) { faults.afterCreatePull = false; throw new Error("controller stopped after the draft was opened"); }
         return json(await pullView(pull), 201);
       }
       const pull = pulls.find(p => p.repoId === repo.id && p.number === Number(m![3]));
@@ -268,7 +269,10 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
     const result = await run("git", mapped, { ...options, env: { ...env, GIT_ALLOW_PROTOCOL: "file" } });
     if (verb === "push") {
       pushes.push({ repoId: repoId!, args });
-      if (faults.afterPush) { faults.afterPush = false; return { code: 128, stdout: "", stderr: "fatal: the remote end hung up unexpectedly" }; }
+      // the push landed on GitHub, but the controller goes down before it hears back
+      if (faults.afterPush) { faults.afterPush = false; throw new Error("controller stopped after the push"); }
+      // the push landed, but the reply was lost: Studio must read the branch before deciding
+      if (faults.lostPushReply) { faults.lostPushReply = false; return { code: 128, stdout: "", stderr: "fatal: the remote end hung up unexpectedly" }; }
     }
     return result;
   };

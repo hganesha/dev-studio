@@ -144,7 +144,9 @@ export class GitHubAppPublisher implements PullRequestPublisher {
     const r = this.resolve(target, branch);
     return this.serial(`${r.binding.id}:${branch}`, async () => {
       const key = `pull-request:${r.binding.id}:${branch}:${head}`;
-      const wasIntended = this.store.state.githubOperations[key]?.state === "intended";
+      // an earlier attempt whose outcome Studio never learned (a crash, a lost reply) may have opened the draft
+      const prior = this.store.state.githubOperations[key];
+      const wasIntended = !!prior && prior.state !== "succeeded";
       const entry = this.begin({ key, kind: "pull-request.create", bindingId: r.binding.id, githubRepositoryId: r.binding.githubRepositoryId, branch, head });
       const scope = r.scope("pull-request");
       const query = new URLSearchParams({ state: "open", head: `${r.binding.owner}:${branch}`, base: target.base });
@@ -166,7 +168,8 @@ export class GitHubAppPublisher implements PullRequestPublisher {
           pull = await existing(); // another request created it: reconcile with GitHub before going on
           created = wasIntended && !!pull && (pull.body ?? "").includes(`\`${head}\``);
         } else if (!response.ok) {
-          this.settle(entry, "failed", { detail: `GitHub refused the draft pull request (HTTP ${response.status})` });
+          // a 4xx is a refusal; a 5xx is an unknown outcome, so the entry stays intended and the retry looks on GitHub first
+          if (response.status < 500) this.settle(entry, "failed", { detail: `GitHub refused the draft pull request (HTTP ${response.status})` });
           throw new Error(`could not create draft pull request (HTTP ${response.status})`);
         } else { pull = await response.json() as Pull; created = true; }
       }

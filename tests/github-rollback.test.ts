@@ -1,7 +1,12 @@
-import "./helpers.ts";
+import { DATA } from "./helpers.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { GitHubPublisher } from "../packages/integration-engine/github.ts";
+import { checkedGit } from "../packages/common/fsutil.ts";
+import { GitHubAppPublisher } from "../packages/github-app/index.ts";
+import { ALICE, connectedStudio } from "./github-fixture.ts";
 
 // GitHubPublisher.rollback against a small in-memory model of the GitHub REST endpoints it uses (refs and pull requests).
 // It exercises the publisher's own code and URLs; it is not the real service.
@@ -109,4 +114,77 @@ test("rollback only ever touches a Dev Studio delivery branch", async () => {
   await assert.rejects(publisher.rollback({ target, branch: "main", head: HEAD }), /Dev Studio delivery branch/);
   await assert.rejects(publisher.rollback({ target, branch: "feature/mine", head: HEAD }), /Dev Studio delivery branch/);
   assert.deepEqual(state.calls, []);
+});
+
+// ───────── wave1-B5: App-mode undo, through a bound repository with a Git ref lease (fixture HTTP and Git transports) ─────────
+
+async function appDelivery(name: string) {
+  const studio = await connectedStudio(join(DATA, name));
+  const { p } = studio;
+  const [binding] = await p.github.importRepositories({ connectionId: studio.connection.id, installationId: 77, githubRepositoryIds: [101] }, ALICE);
+  const publisher = new GitHubAppPublisher(p.github, p.store, p.ledger, p.dataDir);
+  const target = await publisher.targetFor(binding.repositoryId);
+  // a local copy of the managed clone to make delivery commits in (the managed clone itself stays Studio's)
+  const work = join(DATA, name, "work");
+  await checkedGit(join(DATA, name), "clone", "--quiet", p.store.state.repositories[binding.repositoryId].path, work);
+  const commit = async (file: string) => {
+    writeFileSync(join(work, file), file);
+    await checkedGit(work, "add", "-A");
+    await checkedGit(work, "-c", "user.name=f", "-c", "user.email=f@f.test", "commit", "--quiet", "-m", file);
+    return checkedGit(work, "rev-parse", "HEAD");
+  };
+  return { ...studio, binding, publisher, target, work, commit, branch: "devstudio/delivery/init-app1" };
+}
+
+test("App undo: a draft and branch the delivery created are closed and deleted under a lease on the published head", { timeout: 60_000 }, async () => {
+  const { fx, publisher, target: appTarget, work, commit, branch } = await appDelivery("app-undo-created");
+  const head = await commit("one.txt");
+  const pr = await publisher.publish({ checkout: work, target: appTarget, branch, head, title: "App delivery" });
+  assert.deepEqual([pr.number, pr.created], [1, true]);
+  assert.equal(await fx.refOf(101, branch), head);
+  await publisher.rollback({ target: appTarget, branch, head, number: pr.number, created: true });
+  assert.equal(fx.pulls[0].state, "closed");
+  assert.equal(await fx.refOf(101, branch), undefined);
+  const deletions = fx.pushes.filter(push => push.args.includes(`:refs/heads/${branch}`));
+  assert.equal(deletions.length, 1, "the branch is deleted by a Git push");
+  assert.ok(deletions[0].args.includes(`--force-with-lease=refs/heads/${branch}:${head}`), "under a lease naming the exact published head");
+  await publisher.rollback({ target: appTarget, branch, head, number: pr.number, created: true });
+  assert.equal(await fx.refOf(101, branch), undefined, "repeating the undo is harmless");
+});
+
+test("App undo: a branch that existed before is put back to its earlier commit, and a draft that was already there stays open", { timeout: 60_000 }, async () => {
+  const { fx, publisher, target: appTarget, work, commit, branch } = await appDelivery("app-undo-previous");
+  const first = await commit("one.txt");
+  const pr = await publisher.publish({ checkout: work, target: appTarget, branch, head: first, title: "First delivery" });
+  const second = await commit("two.txt");
+  const again = await publisher.publish({ checkout: work, target: appTarget, branch, head: second, expected: first, title: "Second delivery" });
+  assert.equal(again.number, pr.number, "the open draft is reused");
+  assert.equal(again.created, false);
+  await publisher.rollback({ target: appTarget, branch, head: second, number: again.number, previous: first, created: false });
+  assert.equal(await fx.refOf(101, branch), first, "restored under a lease");
+  assert.equal(fx.pulls[0].state, "open");
+});
+
+test("App undo: a branch someone else moved is left exactly as it is, with the reason recorded", { timeout: 60_000 }, async () => {
+  const { fx, p, binding, publisher, target: appTarget, work, commit, branch } = await appDelivery("app-undo-moved");
+  const head = await commit("one.txt");
+  const pr = await publisher.publish({ checkout: work, target: appTarget, branch, head, title: "App delivery" });
+  const theirs = await fx.commitOnGitHub(101, branch, "theirs.txt", "a human pushed here");
+  await assert.rejects(publisher.rollback({ target: appTarget, branch, head, number: pr.number, created: true }), /moved to [0-9a-f]{12} after Studio published/);
+  assert.equal(await fx.refOf(101, branch), theirs);
+  assert.equal(fx.pulls[0].state, "open", "the draft is not closed either");
+  const op = p.store.state.githubOperations[`undo:${binding.id}:${branch}:${head}`];
+  assert.equal(op.state, "blocked");
+  assert.match(op.detail!, /left it and its pull request alone/);
+});
+
+test("App undo: a binding that is no longer usable refuses the undo instead of falling back to another credential", { timeout: 60_000 }, async () => {
+  const { fx, p, connection, publisher, target: appTarget, work, commit, branch } = await appDelivery("app-undo-removed");
+  const head = await commit("one.txt");
+  const pr = await publisher.publish({ checkout: work, target: appTarget, branch, head, title: "App delivery" });
+  fx.installations.get(77)!.repoIds.delete(101);
+  await p.github.refresh(connection.id, ALICE);
+  await assert.rejects(publisher.rollback({ target: appTarget, branch, head, number: pr.number, created: true }), /removed from the GitHub App installation/);
+  assert.equal(await fx.refOf(101, branch), head);
+  assert.equal(fx.pulls[0].state, "open");
 });
