@@ -150,7 +150,7 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     integration: { preferred: "App Server (JSON-RPC)", fallback: "Headless CLI (codex exec --json)" },
     session: "Thread", eventTransport: "Structured RPC / JSONL", permissions: "Sandbox / approval policy", context: "Instructions / config (AGENTS.md)",
     modelSelection: "Supported OpenAI models", customTools: "Supported integrations (MCP)",
-    supports: { steer: false, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["OPENAI_API_KEY", "CODEX_API_KEY"], credentialFiles: [".codex/auth.json"],
   buildArgs: (prompt, cwd, runtime) => {

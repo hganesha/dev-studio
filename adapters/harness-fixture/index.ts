@@ -20,7 +20,7 @@ class FixtureHarnessAdapter extends CliHarnessAdapter {
         integration: { preferred: "Fixture RPC (stdio JSONL)", fallback: "Fixture RPC (stdio JSONL)" },
         session: "Session", eventTransport: "JSONL", permissions: "Platform policy only", context: ".devstudio/context.json",
         modelSelection: "None (deterministic script)", customTools: "None",
-        supports: { steer: true, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: false },
+        supports: { steer: true, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
       },
       credentialEnv: [], credentialFiles: [],
       buildArgs: () => [resolve(ROOT, "adapters/harness-fixture/agent.mjs")],

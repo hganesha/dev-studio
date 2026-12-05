@@ -1,4 +1,4 @@
-import { CliHarnessAdapter, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentContextBundle, AgentEvent, RuntimeHandle } from "../../packages/contracts/index.ts";
 
@@ -50,7 +50,8 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     integration: { preferred: "Claude Agent SDK", fallback: "Streaming CLI (claude -p --output-format stream-json)" },
     session: "Session", eventTransport: "SDK stream / stream-json", permissions: "Permissions / hooks", context: "Instructions / skills (CLAUDE.md)",
     modelSelection: "Supported Claude models", customTools: "SDK / MCP",
-    supports: { steer: false, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    limitations: [HEADLESS_NOTE, "Shell access is limited to the package's verification command and read-only inspection on native runs; web tools are denied."],
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], credentialFiles: [".claude/.credentials.json"],
   buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeToolPolicy(runtime, context)],

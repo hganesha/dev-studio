@@ -11,7 +11,9 @@ Goal: a **calm but powerful** Studio. One obvious path for the common job, with 
 | C1 verifiers | **Done**; `tests_added` is a warning by decision; legacy names still load |
 | C2 network consent | **Done**; offered before dispatch and on a blocked run; consent recorded in the ledger |
 | C3 Claude tool policy | **Done**; verified live (the agent runs its own `npm test`) |
-| C4, U3, U4, U5, U6, T1, C5, C6, U7 | Not started |
+| C6 harness capability honesty | **Done**; `supports.resume` is now false for every adapter (resume always restores the portable checkpoint, and capability output says so); headless harnesses carry `limitations` that Governance shows; finished sessions are evicted once collected or cancelled, keeping the last 20 |
+| U7 inspectors | **Done**; Registry actions live in a selected-component panel, Environment Center opens on a plain-language summary with the detail behind a disclosure, Runners states the what-if in words, Governance leads with the harness matrix and a readable policy; Changes, Repositories and Scanners tidied; clipping check clean at 1024/1280/1440 in both themes |
+| C4, U3, U4, U5, U6, T1, C5 | Not started |
 
 ## Decisions (recorded)
 

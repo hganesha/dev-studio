@@ -11,7 +11,12 @@ import type {
 import { run, git } from "../../packages/common/fsutil.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 
-interface Session { handle: SessionHandle; runtime: RuntimeHandle; adapter: RuntimeAdapter; events: AgentEvent[]; waiters: (() => void)[]; done: boolean; status: SessionStatus["state"]; log: string[] }
+/** Finished sessions kept so late events() / inspect() calls still work. Older ones are dropped from memory. */
+export const SESSION_RETENTION = 20;
+export const PORTABLE_RESUME_NOTE = "Resume restores work from the portable checkpoint, not the provider's own session.";
+export const HEADLESS_NOTE = "Headless: cannot ask for approval; actions outside the pre-approved set are refused.";
+
+interface Session { handle: SessionHandle; runtime: RuntimeHandle; adapter: RuntimeAdapter; events: AgentEvent[]; waiters: (() => void)[]; done: boolean; status: SessionStatus["state"]; log: string[]; collected: boolean; retired: boolean }
 
 /** Renders the canonical context bundle into a harness-neutral task brief (§28 hydration). */
 export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" | "reply" = "file"): string {
@@ -80,6 +85,9 @@ export interface CliHarnessConfig {
 export class CliHarnessAdapter implements CodingHarnessAdapter {
   readonly id: HarnessId;
   protected sessions = new Map<string, Session>();
+  /** Sessions that are finished and collected or cancelled, oldest first. Only the newest SESSION_RETENTION stay in memory. */
+  private retired: string[] = [];
+  protected retention = SESSION_RETENTION;
   private cached?: HarnessCapabilities;
   constructor(protected cfg: CliHarnessConfig) { this.id = cfg.id; }
 
@@ -90,6 +98,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
     this.cached = {
       harness: this.id, available, version: available ? (r.stdout.match(/\d+\.\d+\.\d+/)?.[0] ?? r.stdout.trim().slice(0, 40)) : undefined,
       ...this.cfg.capabilities,
+      limitations: [...(this.cfg.capabilities.limitations ?? []), ...(this.cfg.capabilities.supports.resume ? [] : [PORTABLE_RESUME_NOTE])],
       integration: { preferred: this.cfg.capabilities.integration.preferred, fallback: this.cfg.capabilities.integration.fallback, active: available ? this.cfg.capabilities.integration.fallback : null },
       unsupportedReason: available ? undefined : `'${this.cfg.binary}' executable not found on runner`,
     };
@@ -127,13 +136,20 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
     return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: creds.env, cwd: runtime.workspacePath };
   }
 
+  /** Called when a session may no longer be needed: once it has finished and been collected or cancelled it joins the bounded recent window. */
+  private retire(s: Session) {
+    if (s.retired || !s.done || !(s.collected || s.status === "cancelled")) return;
+    s.retired = true; this.retired.push(s.handle.sessionId);
+    while (this.retired.length > this.retention) this.sessions.delete(this.retired.shift()!);
+  }
+
   protected push(s: Session, ev: AgentEvent) { s.events.push(ev); const w = s.waiters.splice(0); w.forEach((f) => f()); }
 
   async start(req: HarnessExecutionRequest, adapter: RuntimeAdapter): Promise<SessionHandle> {
     const caps = await this.discover();
     if (!caps.available && !req.launch.remoteHarness && req.runtime.runtime !== "docker") throw new Error(`harness ${this.id} unavailable: ${caps.unsupportedReason}`);
     const handle: SessionHandle = { sessionId: newId("SES"), harness: this.id };
-    const s: Session = { handle, runtime: req.runtime, adapter, events: [], waiters: [], done: false, status: "running", log: [] };
+    const s: Session = { handle, runtime: req.runtime, adapter, events: [], waiters: [], done: false, status: "running", log: [], collected: false, retired: false };
     this.sessions.set(handle.sessionId, s);
     this.push(s, { type: "session.started", at: nowIso(), text: `${this.id} ${caps.integration.active} session`, data: { integration: caps.integration.active } });
     const p = await adapter.launch(req.runtime, req.launch, (stream, line) => {
@@ -144,6 +160,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
       if (s.status === "running") s.status = code === 0 ? "completed" : "failed";
       this.push(s, { type: s.status === "completed" ? "completed" : "error", at: nowIso(), text: `process exited with code ${code}` });
       s.done = true; const w = s.waiters.splice(0); w.forEach((f) => f());
+      this.retire(s);
     });
     handle.pid = p.pid;
     return handle;
@@ -170,15 +187,17 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   }
   async cancel(session: SessionHandle): Promise<void> {
     const s = this.sessions.get(session.sessionId); if (!s) return;
-    s.status = "cancelled"; await s.adapter.terminate(s.runtime);
+    s.status = "cancelled"; await s.adapter.terminate(s.runtime); this.retire(s);
   }
   async resume(req: ResumeRequest, adapter: RuntimeAdapter): Promise<SessionHandle> {
-    // provider-native resume is only valid within the same harness; otherwise portable checkpoint hydration is used (§29)
+    // Always portable: the work is rebuilt from the checkpoint and the provider session reference is not used, which is why
+    // capabilities report supports.resume = false. Provider-native resume would need each CLI's session flag and a test per CLI.
     const launch = await this.prepare(req.context, req.runtime);
     return this.start({ execution: req.execution, context: req.context, launch, runtime: req.runtime }, adapter);
   }
   async collect(session: SessionHandle, runtime: RuntimeHandle): Promise<ExecutionArtifacts> {
     const s = this.sessions.get(session.sessionId);
+    if (s) { s.collected = true; this.retire(s); }
     await git(runtime.workspacePath, ...STAGE_ALL);
     const diff = (await git(runtime.workspacePath, "diff", "--cached", "HEAD")).stdout;
     const files = (await git(runtime.workspacePath, "diff", "--cached", "--name-only", "HEAD")).stdout.split("\n").filter(Boolean);
