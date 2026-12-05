@@ -9,11 +9,15 @@ import { checkedGit } from "../../packages/common/fsutil.ts";
 import { newId } from "../../packages/common/canonical.ts";
 import type { ArtifactStore } from "../../packages/artifact-store/cas.ts";
 import { RunnerJobs, type JobOperations, type Operation } from "../../packages/runner-transport/jobs.ts";
+import { scrubSecrets } from "../../packages/persistence/secrets.ts";
 import { applyTransportPatch, checkPatch, exportWorkspace } from "../../packages/runner-transport/workspace.ts";
+
+/** The secrets one remote runtime's commands receive, resolved when each command is sent (see SecretStore.forRunner). */
+export type RunnerSecrets = (plan: { runnerId: string; poolId?: string }) => Record<string, string>;
 
 export class PullRuntimeAdapter implements RuntimeAdapter {
   readonly kind = "remote" as const;
-  constructor(private jobs: RunnerJobs, private artifacts: ArtifactStore) {}
+  constructor(private jobs: RunnerJobs, private artifacts: ArtifactStore, private secrets: RunnerSecrets = () => ({})) {}
 
   async discover(): Promise<RuntimeCapabilities> {
     return { runtime: "remote", available: true, isolation: ["runner-authenticated-pull", "private-workspace"], platform: { os: "linux", architecture: "amd64" } };
@@ -28,7 +32,13 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
     const runtime: RuntimeHandle = {
       runtime: "remote", runtimeId: newId("RJOB"), runnerId: plan.runnerId, executionRuntime: plan.runtime, workspacePath,
       readOnlySource: options?.readOnlySource, env: {},
-      runCommand: (command, timeout = 600_000) => this.call(runtime, "command", { command, timeoutMs: timeout }, timeout + 10_000),
+      // secrets go with a step's checks only, looked up at the point of use, for this runner only, and never kept on the handle
+      runCommand: async (command, timeout = 600_000, opts) => {
+        const secrets = opts?.purpose === "check" ? this.secrets({ runnerId: plan.runnerId, poolId: plan.poolId }) : {};
+        const result = await this.call(runtime, "command", { command, timeoutMs: timeout, ...(Object.keys(secrets).length && { secrets }) }, timeout + 10_000);
+        const values = Object.values(secrets);
+        return values.length ? { ...result, stdout: scrubSecrets(result.stdout, values), stderr: scrubSecrets(result.stderr, values) } : result;
+      },
     };
     try {
       const source = await exportWorkspace(workspacePath);

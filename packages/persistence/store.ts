@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
 import type {
   Repository, RepositoryProfile, RepositorySnapshot, RepositoryKnowledge, Initiative, ExecutionPlan, ExecutionAttempt, EnvironmentRecord,
-  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint, ModelTierTable,
+  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint, ModelTierTable, RunEnvironment,
 } from "../contracts/index.ts";
 
 /**
@@ -30,8 +30,13 @@ export interface OperationalState {
   deliveries: Record<string, DeliveryRecord>;
   deliveryGroups: Record<string, DeliveryGroup>;
   idempotency: Record<string, string>;
-  /** Server-side settings a person changes in Settings. `modelTiers` holds only what differs from the default table. */
-  settings: { modelTiers?: ModelTierTable };
+  /**
+   * Server-side settings a person changes in Settings. `modelTiers` holds only what differs from the default table.
+   * `environments` are the named places work runs (with their model-tier defaults); `runnerModelTiers` are a runner's own
+   * defaults, kept here because a runner's registration is replaced each time its daemon registers. Secrets are never here:
+   * they live encrypted in `secrets.json` (packages/persistence/secrets.ts).
+   */
+  settings: { modelTiers?: ModelTierTable; environments?: Record<string, RunEnvironment>; runnerModelTiers?: Record<string, ModelTierTable> };
   meta: { createdAt: string; restarts: number; lastStart?: string };
 }
 

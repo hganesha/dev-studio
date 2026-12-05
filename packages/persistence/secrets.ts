@@ -1,0 +1,211 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve, sep } from "node:path";
+import { nowIso } from "../common/canonical.ts";
+
+/**
+ * Per-environment and per-runner secrets (remediation item 7.4).
+ *
+ * Values are write-only: they can be set, replaced and removed, and the server reads them only at the point of use. Nothing
+ * here returns a value to a caller other than `resolve`, which the delivery and remote-runner code use.
+ *
+ * Storage: `secrets.json` in the data directory, apart from `operational.json`, written 0600. Each value is encrypted with
+ * AES-256-GCM under a key that lives OUTSIDE the data directory (`DEVSTUDIO_SECRETS_KEY_FILE`, default
+ * `~/.config/devstudio/secrets.key`, 0600), with the slot (scope, owner, name) as associated data so a value cannot be moved
+ * to another slot. The data directory is what gets copied, backed up, attached to bug reports and read by agents working
+ * inside it, so a copy of it alone reveals no secret. Only whether a secret is set, when and by whom is stored in clear.
+ */
+
+/**
+ * One named secret and where it may be used. `reach` defaults to "controller": the value is read on this server only and never
+ * leaves it, so a new kind cannot leak to a runner by accident. "runner-checks" opts a kind in to remote runners: it is handed
+ * to the step's checks there (never to the agent's environment, readiness probes or anything else) as the variable `runnerEnv`,
+ * with each check's `command` job, and scrubbed from what comes back.
+ */
+export interface SecretKind { label: string; use: string; reach?: "controller" | "runner-checks"; runnerEnv?: string }
+
+/** The named secrets the server knows. A new kind is one entry here plus the code that uses it. */
+export const SECRET_NAMES: Record<string, SecretKind> = {
+  // controller-only: a token that can publish must not reach code the agent wrote, which is what a runner's checks run
+  "registry-token": {
+    label: "Package registry token",
+    use: "Publishes a delivered package to its registry, and takes it back down if the delivery is undone. Used on this server only; it is never sent to a runner.",
+  },
+};
+/** A key of the kinds a store knows (SECRET_NAMES unless the platform was given others). */
+export type SecretName = string;
+export type SecretScopeKind = "environment" | "runner";
+export interface SecretScope { kind: SecretScopeKind; id: string }
+/** What anyone may see about a secret. There is deliberately no value field. */
+export interface SecretInfo { name: SecretName; label: string; scope: SecretScope; updatedAt: string; updatedBy: string }
+/** Where a resolved value came from, for records and messages. Never the value. */
+export type SecretSource = { kind: SecretScopeKind; id: string } | { kind: "server-env"; id: string };
+
+interface Entry { iv: string; tag: string; data: string; updatedAt: string; updatedBy: string }
+interface FileShape { version: 1; entries: Record<string, Entry> }
+
+const slot = (scope: SecretScope, name: SecretName) => `${scope.kind}:${scope.id}:${name}`;
+const OWNER = /^[a-zA-Z0-9_.-]{1,128}$/;
+
+/** Replaces every given value in a text. Used on anything that leaves a process that held a secret. */
+export function scrubSecrets(text: string, values: Iterable<string>): string {
+  let out = text;
+  for (const value of values) if (value.length >= 4) out = out.split(value).join("[secret]");
+  return out;
+}
+
+export function defaultSecretsKeyFile(env: NodeJS.ProcessEnv = process.env) {
+  return env.DEVSTUDIO_SECRETS_KEY_FILE ? resolve(env.DEVSTUDIO_SECRETS_KEY_FILE) : resolve(homedir(), ".config", "devstudio", "secrets.key");
+}
+
+/** Throws in plain words when a value cannot be stored. The message never contains the value. */
+export function checkSecretValue(value: unknown): string {
+  if (typeof value !== "string" || !value.length) throw new Error("Give the secret's value");
+  if (value.length > 4096) throw new Error("The secret is longer than 4096 characters");
+  if (/\s/.test(value)) throw new Error("The secret contains spaces or line breaks; paste the token alone");
+  return value;
+}
+
+export class SecretStore {
+  readonly path: string;
+  private file: FileShape;
+  private key?: Buffer;
+
+  /** `kinds`: the named secrets this store accepts; SECRET_NAMES unless a caller (a test) adds an opted-in kind. */
+  constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile(), readonly kinds: Record<string, SecretKind> = SECRET_NAMES) {
+    for (const [name, kind] of Object.entries(kinds)) {
+      if (!/^[a-z][a-z0-9-]{1,47}$/.test(name)) throw new Error(`invalid secret name ${name}`);
+      if (kind.reach === "runner-checks" && !/^[A-Z][A-Z0-9_]{1,63}$/.test(kind.runnerEnv ?? "")) throw new Error(`secret ${name} reaches runners but names no variable`);
+    }
+    this.path = resolve(dataDir, "secrets.json");
+    const data = realDir(dataDir), keyDir = realDir(dirname(keyFile));
+    if (keyDir === data || keyDir.startsWith(data + sep)) throw new Error("the secrets key must be kept outside the data directory (set DEVSTUDIO_SECRETS_KEY_FILE)");
+    this.file = existsSync(this.path) ? JSON.parse(readFileSync(this.path, "utf8")) as FileShape : { version: 1, entries: {} };
+    if (existsSync(this.path)) chmodSync(this.path, 0o600);
+  }
+
+  isKnown(name: unknown): name is SecretName { return typeof name === "string" && Object.hasOwn(this.kinds, name); }
+
+  /** Metadata only: which secrets are set, for which environment or runner, and when they last changed. */
+  list(scope?: SecretScope): SecretInfo[] {
+    return Object.entries(this.file.entries).flatMap(([key, entry]) => {
+      const [kind, id, name] = key.split(":") as [SecretScopeKind, string, SecretName];
+      if (scope && (scope.kind !== kind || scope.id !== id) || !this.isKnown(name)) return [];
+      return [{ name, label: this.kinds[name].label, scope: { kind, id }, updatedAt: entry.updatedAt, updatedBy: entry.updatedBy }];
+    });
+  }
+
+  has(scope: SecretScope, name: SecretName) { return Boolean(this.file.entries[slot(scope, name)]); }
+
+  /** Sets or replaces a value. Returns whether one was there before. */
+  set(scope: SecretScope, name: SecretName, value: unknown, by: string): { replaced: boolean; info: SecretInfo } {
+    if (!OWNER.test(scope.id)) throw new Error("invalid environment or runner identifier");
+    if (!this.isKnown(name)) throw new Error("unknown secret");
+    const plain = checkSecretValue(value);
+    const key = this.loadKey(true)!;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(Buffer.from(slot(scope, name)));
+    const data = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+    const replaced = this.has(scope, name);
+    this.file.entries[slot(scope, name)] = { iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64"), updatedAt: nowIso(), updatedBy: by };
+    this.flush();
+    return { replaced, info: this.list(scope).find(s => s.name === name)! };
+  }
+
+  remove(scope: SecretScope, name: SecretName): boolean {
+    if (!this.has(scope, name)) return false;
+    delete this.file.entries[slot(scope, name)];
+    this.flush();
+    return true;
+  }
+
+  /** Removes every secret of one environment or runner (when it is deleted). Returns the names removed. */
+  removeAll(scope: SecretScope): SecretName[] {
+    const gone = this.list(scope).map(s => s.name);
+    for (const name of gone) delete this.file.entries[slot(scope, name)];
+    if (gone.length) this.flush();
+    return gone;
+  }
+
+  /**
+   * The value to use, in this order: the environment's secret, then the runner's, then the server's own environment
+   * variable (what publishing always used, so existing `tokenEnv` setups keep working). Undefined when none is set.
+   */
+  resolve(name: SecretName, where: { environmentId?: string; runnerId?: string }, serverEnv?: { variable: string; env?: NodeJS.ProcessEnv }):
+    { value: string; source: SecretSource } | undefined {
+    for (const scope of [where.environmentId && { kind: "environment" as const, id: where.environmentId }, where.runnerId && { kind: "runner" as const, id: where.runnerId }]) {
+      if (!scope || !this.has(scope, name)) continue;
+      return { value: this.decrypt(scope, name), source: scope };
+    }
+    const value = serverEnv && (serverEnv.env ?? process.env)[serverEnv.variable];
+    return value ? { value, source: { kind: "server-env", id: serverEnv!.variable } } : undefined;
+  }
+
+  /**
+   * What a remote runner's check receives: the secrets of its own environment and its own runner, for kinds whose reach is
+   * "runner-checks", keyed by their variable; the environment's value wins as in `resolve`. Never a controller-only kind, never
+   * the server's own variables and never another runner's or environment's secrets.
+   */
+  forRunner(where: { environmentId?: string; runnerId: string }, kinds: Record<string, SecretKind> = this.kinds): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [name, kind] of Object.entries(kinds)) {
+      if (kind.reach !== "runner-checks" || !kind.runnerEnv) continue;
+      for (const scope of [where.environmentId && { kind: "environment" as const, id: where.environmentId }, { kind: "runner" as const, id: where.runnerId }]) {
+        if (!scope || !this.file.entries[slot(scope, name as SecretName)]) continue;
+        out[kind.runnerEnv] = this.decrypt(scope, name as SecretName);
+        break;
+      }
+    }
+    return out;
+  }
+
+  /** Every stored value, decrypted, for scrubbing outbound text. Empty when nothing is stored (no key is needed then). */
+  values(): string[] {
+    return this.list().map(info => this.decrypt(info.scope, info.name));
+  }
+
+  private decrypt(scope: SecretScope, name: SecretName): string {
+    const entry = this.file.entries[slot(scope, name)];
+    const key = this.loadKey(false);
+    if (!key) throw new Error(`the secrets key ${this.keyFile} is missing, so stored secrets cannot be read; set them again`);
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(entry.iv, "base64"));
+      decipher.setAAD(Buffer.from(slot(scope, name)));
+      decipher.setAuthTag(Buffer.from(entry.tag, "base64"));
+      return Buffer.concat([decipher.update(Buffer.from(entry.data, "base64")), decipher.final()]).toString("utf8");
+    } catch {
+      throw new Error(`the ${(this.kinds[name]?.label ?? name).toLowerCase()} for ${scope.kind} ${scope.id} cannot be read with the current secrets key; set it again`);
+    }
+  }
+
+  private loadKey(create: boolean): Buffer | undefined {
+    if (this.key) return this.key;
+    if (!existsSync(this.keyFile)) {
+      if (!create) return undefined;
+      mkdirSync(dirname(this.keyFile), { recursive: true, mode: 0o700 });
+      writeFileSync(this.keyFile, randomBytes(32).toString("base64") + "\n", { mode: 0o600, flag: "wx" });
+    }
+    if (process.platform !== "win32" && statSync(this.keyFile).mode & 0o077) throw new Error(`the secrets key ${this.keyFile} must be readable by its owner only (chmod 600)`);
+    const key = Buffer.from(readFileSync(this.keyFile, "utf8").trim(), "base64");
+    if (key.length !== 32) throw new Error(`the secrets key ${this.keyFile} is not a 32-byte base64 key`);
+    return (this.key = key);
+  }
+
+  private flush() {
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.file, null, 2), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, this.path);
+  }
+}
+
+function realDir(path: string) {
+  let dir = resolve(path);
+  // the key directory may not exist yet: compare its nearest existing ancestor's real path, plus the rest
+  const rest: string[] = [];
+  while (!existsSync(dir) && dirname(dir) !== dir) { rest.unshift(dir.slice(dirname(dir).length + 1)); dir = dirname(dir); }
+  return resolve(realpathSync(dir), ...rest);
+}
