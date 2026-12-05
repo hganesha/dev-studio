@@ -1,6 +1,6 @@
 ---
 id: planning.decompose
-version: 1.0.0
+version: 1.1.0
 description: Planning prompt. Asks a read-only coding harness to split a request into work packages and reply with JSON.
 view: planning
 requiredPartials: [planning.read-only, planning.output-contract]
@@ -41,5 +41,6 @@ Rules:
 - "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel.
 - "acceptance" is optional and may only use: {{acceptanceNames}}.
 - Every package needs a specific title and an objective an engineer could act on without reading the others.
+- Rate each package's "complexity" as "low", "medium" or "high", and give a one-line "complexityReason". It picks how capable a model the package's agent runs on. low: a contained, mechanical change in a few files with an obvious approach (a rename, a config value, a small function and its test). medium: ordinary feature or fix work across a handful of files. high: design decisions, subtle logic (concurrency, security, data migration), or changes that must stay consistent across many files. Rate the package, not the whole request, and prefer medium when unsure.
 
 {{> planning.output-contract}}

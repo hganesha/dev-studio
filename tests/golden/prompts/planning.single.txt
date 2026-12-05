@@ -21,6 +21,7 @@ Rules:
 - "dependsOn" lists package ids that must be integrated first, for example when a package imports code another package creates. Leave it empty when packages are independent so they can run in parallel.
 - "acceptance" is optional and may only use: no_scope_violations, tests_pass, tests_added, no_secrets_added, contracts_untouched.
 - Every package needs a specific title and an objective an engineer could act on without reading the others.
+- Rate each package's "complexity" as "low", "medium" or "high", and give a one-line "complexityReason". It picks how capable a model the package's agent runs on. low: a contained, mechanical change in a few files with an obvious approach (a rename, a config value, a small function and its test). medium: ordinary feature or fix work across a handful of files. high: design decisions, subtle logic (concurrency, security, data migration), or changes that must stay consistent across many files. Rate the package, not the whole request, and prefer medium when unsure.
 
 Reply with only a JSON object, no commentary, in this shape:
-{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01","title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"]}]}
+{"rationale":"one or two sentences on why the work is split this way","packages":[{"id":"WP-01","title":"...","objective":"...","writable":["src/example.ts","tests/example.test.ts"],"dependsOn":[],"acceptance":["tests_pass"],"complexity":"medium","complexityReason":"one line on why"}]}

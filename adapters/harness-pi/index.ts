@@ -1,6 +1,12 @@
 import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
-import type { AgentEvent } from "../../packages/contracts/index.ts";
+import type { AgentContextBundle, AgentEvent } from "../../packages/contracts/index.ts";
+
+/** `--model <pattern>` and `--thinking <level>` from the attempt's model tier (pi: off, minimal, low, medium, high, xhigh, max). */
+export function piTierArgs(context?: AgentContextBundle): string[] {
+  const { model, effort } = context?.workPackage.spec.execution ?? {};
+  return [...(model ? ["--model", model] : []), ...(effort ? ["--thinking", effort] : [])];
+}
 
 /** Native Pi adapter (HAR-05). Preferred: Pi SDK / RPC mode. Active fallback: `pi --mode json -p`. */
 export const piAdapter = () => new CliHarnessAdapter({
@@ -13,7 +19,7 @@ export const piAdapter = () => new CliHarnessAdapter({
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"], credentialFiles: [".pi/agent/auth.json"],
-  buildArgs: (prompt) => ["--mode", "json", "-p", prompt],
+  buildArgs: (prompt, _cwd, _runtime, context) => ["--mode", "json", ...piTierArgs(context), "-p", prompt],
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();
     if (!j) return [{ type: "raw", at, text: line }];

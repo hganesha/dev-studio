@@ -122,6 +122,7 @@ export class ModelSupervisor implements PiSupervisor {
     w.spec.dependencies = item.dependsOn.map(dep => ({ package: dep, kind: "artifact" as const, condition: "integrated" }));
     // The model may add criteria, never remove the ones the heuristic plan requires; tests_pass needs a verification command.
     w.spec.acceptance = [...new Set([...template.spec.acceptance, ...item.acceptance.filter(name => verifiable || name !== "tests_pass")])];
+    w.spec.complexity = { ...item.complexity };
     return w;
   }
 }

@@ -111,7 +111,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const planView = (id: string) => {
     const plan = S().plans[id]; if (!plan) throw new Error("unknown plan");
     return { ...plan, layers: layerPlan(plan.packages), readiness: p.engine.readiness(id), states: Object.fromEntries(plan.packages.map((w) => [w.metadata.id, S().packageStates[packageKey(id, w.metadata.id)] ?? { state: "Planned" }])),
-      executions: Object.values(S().executions).filter((e) => e.planId === id) };
+      executions: Object.values(S().executions).filter((e) => e.planId === id), modelTiers: p.plannedTiers(id) };
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
   app.post("/api/plans/:id/approve", wrap(async (req) => { p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by); return planView(req.params.id); }));
@@ -120,6 +120,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
     { registry: req.body?.registry, tokenEnv: req.body?.tokenEnv || undefined, tag: req.body?.tag || undefined, repositories: req.body?.repositories }, req.studioIdentity?.id)));
   app.delete("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg, null, req.studioIdentity?.id)));
+  // a step's complexity picks its model tier; chosen before approval
+  app.post("/api/plans/:id/packages/:pkg/complexity", wrap(async (req) => { p.setComplexity(req.params.id, req.params.pkg, req.body?.level, req.body?.reason, req.studioIdentity?.id); return planView(req.params.id); }));
+  app.get("/api/settings/model-tiers", wrap(async () => p.modelTiers()));
+  app.put("/api/settings/model-tiers", wrap(async (req) => p.setModelTiers(req.body?.table ?? null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
   app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {

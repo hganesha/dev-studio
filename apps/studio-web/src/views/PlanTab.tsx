@@ -60,6 +60,30 @@ function PublishSection({ planId, pkgId, reload }: { planId: string; pkgId: stri
   </section>;
 }
 
+const LEVELS = ["low", "medium", "high"] as const;
+const SOURCE: Record<string, string> = { planner: "rated by the planner", default: "standard plan", person: "set by a person" };
+/** What a step's tier means for its planned agent, in words: "Claude Code runs it on opus, effort high". */
+const tierRuns = (t?: { harness: string; model?: string; effort?: string; ignored?: string }) => !t ? "" : t.ignored ? t.ignored
+  : `${t.harness} runs it on ${t.model ?? "its default model"}${t.effort ? `, effort ${t.effort}` : ""}`;
+
+/** The step's complexity, which is its model tier. Changeable until the plan is approved; the approved plan covers it. */
+function TierSection({ wp, plan, planId, reload }: { wp: WorkPackage; plan: any; planId: string; reload: () => void }) {
+  const { busy, run } = useAction();
+  const complexity = wp.spec.complexity;
+  const level = complexity?.level ?? "medium";
+  const planned = plan?.modelTiers?.[wp.metadata.id];
+  return <section><h4 style={{ marginTop: 0 }}>Model tier</h4>
+    <p style={{ marginTop: 0 }}><b>{level[0].toUpperCase() + level.slice(1)}</b>{complexity ? <span className="dim"> · {SOURCE[complexity.source] ?? complexity.source}</span> : null}
+      {complexity?.reason ? <> — {complexity.reason}</> : null}</p>
+    {planned && <p className="muted" style={{ marginTop: 0 }}>{tierRuns(planned)}. {level === "high" ? "If its checks fail, another agent is tried." : "If its checks fail, it is retried once a tier higher before another agent is tried."}</p>}
+    {plan?.approved ? <p className="dim">The tier is chosen before the plan is approved.</p>
+      : <div className="row gap wrap" role="group" aria-label="Model tier for this step">
+        {LEVELS.map(l => <Btn key={l} small kind={l === level ? "primary" : "default"} disabled={l === level} busy={busy === `Tier ${l}`}
+          onClick={() => run(`Tier ${l}`, () => api(`/plans/${planId}/packages/${wp.metadata.id}/complexity`, { level: l }), reload)}>{l[0].toUpperCase() + l.slice(1)}</Btn>)}
+      </div>}
+  </section>;
+}
+
 function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, close }: {
   pkg: PackageSummary; wp?: WorkPackage; plan: any; planId: string; overrides: Overrides; summaryId: string; reload: () => void; go: (to: string) => void; close: () => void;
 }) {
@@ -84,12 +108,15 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
           <div className="col">{wp.spec.acceptance.map((a: string) => <span key={a}>✓ {checkLabel(a)}</span>)}</div>
         </section>
       </>}
+      {wp && <TierSection wp={wp} plan={plan} planId={planId} reload={reload} />}
       {wp && <PublishSection planId={planId} pkgId={pkg.id} reload={reload} />}
       {waitsFor.length > 0 && <p className="muted">Waits for: {waitsFor.join(", ")}</p>}
       {ready && !ready.ready && pkg.state === "Planned" && <div className="warnbox">{ready.reasons.map((r: string) => <div key={r}>{r}</div>)}</div>}
       {attempts.length > 0 && <section><h4 style={{ marginTop: 0 }}>Attempts</h4>
         <Table rows={attempts} onRow={(e) => go(`work/${summaryId}/run?ex=${e.executionId}`)} cols={[
           { k: "attempt", h: "#" }, { k: "state", h: "Result", r: (e) => <Badge>{e.state}</Badge> },
+          { k: "modelTier", h: "Tier", r: (e) => e.modelTier ? <span title={e.modelTier.ignored ?? `${e.harness}: ${e.modelTier.model ?? "default model"}${e.modelTier.effort ? `, effort ${e.modelTier.effort}` : ""}`}>
+            {e.modelTier.tier}{e.modelTier.escalated ? " ↑" : ""}</span> : <span className="dim">—</span> },
           { k: "startedAt", h: "Started", r: (e) => time(e.startedAt) }, { k: "error", h: "Note", r: (e) => <span className="dim">{e.error ?? ""}</span> }]} />
       </section>}
       <section className="row gap wrap">
@@ -154,6 +181,7 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
             {note && <div className="dim">{note}</div>}
           </span>
           {p.attempts > 1 && <span className="dim nowrap">{p.attempts} attempts</span>}
+          {wp?.spec.complexity && <span className="chip nowrap" title={wp.spec.complexity.reason}>{wp.spec.complexity.level} tier</span>}
           <Badge tone={packageTone(p.state)}>{p.label}</Badge>
         </button>;
       })}</div>

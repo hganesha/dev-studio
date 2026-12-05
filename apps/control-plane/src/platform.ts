@@ -26,6 +26,7 @@ import { IntegrationEngine } from "../../../packages/integration-engine/integrat
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
 import { HarnessPlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
+import { DEFAULT_MODEL_TIERS, TIER_SUPPORT, effectiveTierTable, isComplexity, resolveTier, validateTierTable } from "../../../packages/planning-engine/model-tiers.ts";
 import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
@@ -321,6 +322,42 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return plan;
   }
 
+  /**
+   * Change a step's complexity, and so its model tier, before the plan is approved. The tier is part of the package, so the
+   * approved digest covers it; after approval it is fixed, like every other part of the plan.
+   */
+  function setComplexity(planId: string, packageId: string, level: unknown, reason?: unknown, by = "studio-user") {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
+    if (plan.approved || plan.approvedDigest) throw new Error("The model tier is chosen before the plan is approved. Make a new plan to change it.");
+    if (!isComplexity(level)) throw new Error("Choose low, medium or high");
+    const why = typeof reason === "string" ? reason.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+    const before = wp.spec.complexity;
+    store.mutate(() => { wp.spec.complexity = { level, reason: why || (before?.level === level ? before.reason : `Changed from ${before?.level ?? "medium"} to ${level} by ${by}.`), source: "person" }; });
+    ledger.emitEvent({ eventType: "plan.package.complexity", initiativeId: plan.initiativeId, workPackageId: packageId, actor: { type: "human", identity: by },
+      payload: { planId, from: before?.level ?? null, to: level } });
+    return wp.spec.complexity;
+  }
+
+  /** The model tier table: the defaults, what Settings changed, the merged result, and what each harness accepts. */
+  function modelTiers() {
+    const stored = store.state.settings?.modelTiers ?? {};
+    return { defaults: DEFAULT_MODEL_TIERS, stored, effective: effectiveTierTable(stored), support: TIER_SUPPORT };
+  }
+  function setModelTiers(raw: unknown, by = "studio-user") {
+    const table = raw === null ? {} : validateTierTable(raw);
+    store.mutate(s => { s.settings = { ...s.settings, modelTiers: table }; });
+    ledger.emitEvent({ eventType: "settings.model_tiers.updated", initiativeId: "-", actor: { type: "human", identity: by }, payload: { harnesses: Object.keys(table) } });
+    return modelTiers();
+  }
+  /** What each step's agent would run with on its planned harness, for the plan view. */
+  function plannedTiers(planId: string) {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const table = effectiveTierTable(store.state.settings?.modelTiers);
+    return Object.fromEntries(plan.packages.map(w => [w.metadata.id, { harness: w.spec.execution.preferredHarness,
+      ...resolveTier(table, w.spec.execution.preferredHarness, w.spec.complexity?.level ?? "medium", { model: w.spec.execution.model, effort: w.spec.execution.effort }) }]));
+  }
+
   /** The package a repository declares at the commit a step starts from, if any. */
   async function packageAtBaseline(repositoryId: string, commit: string) {
     const repo = store.state.repositories[repositoryId];
@@ -477,5 +514,5 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       if (!repo) throw new Error("unknown repository");
       return sourceOptions(repo, branch);
     },
-    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, setPublishing, publishing, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
+    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, setPublishing, publishing, setComplexity, modelTiers, setModelTiers, plannedTiers, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
 }

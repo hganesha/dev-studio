@@ -1,16 +1,21 @@
 import React from "react";
-import { Tabs } from "../ui";
+import { EmbeddedPage, Tabs } from "../ui";
 import { Repositories } from "./Repositories";
 import { Registry } from "./Registry";
 import { Governance } from "./Governance";
+import { ModelTiers } from "./ModelTiers";
 
 const TABS = [
   { id: "repositories", label: "Repositories" },
   { id: "registry", label: "Registry and scanners" },
+  { id: "model-tiers", label: "Model tiers" },
   { id: "governance", label: "Governance" },
 ];
 
-/** Where the rarely used inspectors live: repositories, the component registry and scanners, policy and the event ledger. */
+/**
+ * Where the rarely used inspectors live: repositories, the component registry and scanners, model tiers, policy and the event
+ * ledger. The page heading is "Settings"; each tab shows its description without a second heading.
+ */
 export function Settings({ section, q, go }: { section?: string; q: Record<string, string>; go: (to: string) => void }) {
   const tab = TABS.some(t => t.id === section) ? section! : "repositories";
   return (
@@ -19,11 +24,12 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
         <h1>Settings</h1>
         <Tabs value={tab} onChange={id => go(`settings/${id}`)} tabs={TABS} />
       </div>
-      <div className="settings-body">
+      <div className="settings-body"><EmbeddedPage.Provider value={true}>
         {tab === "repositories" && <Repositories q={q} go={go} />}
         {tab === "registry" && <Registry q={q} go={go} />}
+        {tab === "model-tiers" && <ModelTiers />}
         {tab === "governance" && <Governance />}
-      </div>
+      </EmbeddedPage.Provider></div>
     </div>
   );
 }

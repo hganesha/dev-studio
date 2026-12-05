@@ -1,6 +1,7 @@
 import { canonicalCriterion } from "../verification-engine/verify.ts";
 import { matchesAny } from "../common/glob.ts";
 import { directoryNames } from "../common/names.ts";
+import { COMPLEXITY_LEVELS, type PackageComplexity } from "../contracts/index.ts";
 
 /**
  * Validation for a model-proposed decomposition. Everything here is a pure function of the proposal and the file list
@@ -29,6 +30,8 @@ export interface ProposedPackage {
   protected: string[];
   dependsOn: string[];
   acceptance: string[];
+  /** The planner's rating; a package it did not rate gets medium, with a reason saying so. */
+  complexity: PackageComplexity;
 }
 export interface ValidProposal { rationale?: string; packages: ProposedPackage[] }
 export type ProposalCheck = { ok: true; proposal: ValidProposal } | { ok: false; reason: string };
@@ -194,8 +197,10 @@ export function validateProposal(raw: unknown, ctx: { paths: string[] } | { repo
       if (!canonical || !(PROPOSABLE_CRITERIA as readonly string[]).includes(canonical)) return fail(`${item.id} names an unknown acceptance criterion (${JSON.stringify(name)})`);
       if (!acceptance.includes(canonical)) acceptance.push(canonical);
     }
+    const complexity = checkComplexity(item.complexity, item.complexityReason);
+    if ("reason" in complexity) return fail(`${item.id} ${complexity.reason}`);
     packages.push({ id: item.id, repositoryId, ...(spans && { repositoryIds }), title: item.title.trim(), objective: item.objective.trim(), writable: writable.globs, protected: prot.globs,
-      dependsOn: [...new Set(deps as string[])], acceptance });
+      dependsOn: [...new Set(deps as string[])], acceptance, complexity: complexity.value });
   }
   for (const pkg of packages) for (const dep of pkg.dependsOn) {
     if (dep === pkg.id) return fail(`${pkg.id} depends on itself`);
@@ -207,6 +212,24 @@ export function validateProposal(raw: unknown, ctx: { paths: string[] } | { repo
   const cycle = findCycle(packages);
   if (cycle) return fail(`dependency cycle: ${cycle.join(" -> ")}`);
   return { ok: true, proposal: { rationale: text(raw.rationale) ? raw.rationale.trim() : undefined, packages } };
+}
+
+const MAX_REASON = 200;
+
+/**
+ * A package's complexity rating: low, medium or high (any letter case), with a one-line reason. A missing rating is not an
+ * error (older replies and terse models omit it): the package gets medium and says it was not rated. A value outside the
+ * three levels is an error, like any other field the reply contract does not allow.
+ */
+export function checkComplexity(level: unknown, reason: unknown): { value: PackageComplexity } | { reason: string } {
+  const why = typeof reason === "string" ? reason.replace(/\s+/g, " ").trim() : "";
+  if (reason !== undefined && reason !== null && typeof reason !== "string") return { reason: "has a complexityReason that is not text" };
+  if (level === undefined || level === null || level === "") return { value: { level: "medium", reason: "The planner did not rate this step; treated as medium.", source: "planner" } };
+  const named = typeof level === "string" ? level.trim().toLowerCase() : "";
+  const found = COMPLEXITY_LEVELS.find(l => l === named);
+  if (!found) return { reason: `has an unknown complexity (${JSON.stringify(level).slice(0, 40)}; expected low, medium or high)` };
+  const clipped = why.length > MAX_REASON ? why.slice(0, MAX_REASON - 1) + "…" : why;
+  return { value: { level: found, reason: clipped || `Rated ${found} by the planner.`, source: "planner" } };
 }
 
 /** First dependency cycle as a path of ids, or undefined when the graph is acyclic. */

@@ -44,6 +44,12 @@ export function claudeToolPolicy(runtime?: RuntimeHandle, context?: AgentContext
   return ["--permission-mode", "acceptEdits", "--allowedTools", ...allowed, "--disallowedTools", ...WEB_TOOLS];
 }
 
+/** `--model` and `--effort` from the attempt's model tier (claude 2.x: effort is low, medium, high, xhigh or max). */
+export function claudeTierArgs(context?: AgentContextBundle): string[] {
+  const { model, effort } = context?.workPackage.spec.execution ?? {};
+  return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+}
+
 /** Claude Code adapter (HAR-03). Preferred: Agent SDK. Active fallback: streaming CLI (stream-json). */
 export const claudeAdapter = () => new CliHarnessAdapter({
   id: "claude", binary: "claude", versionArgs: ["--version"],
@@ -55,7 +61,7 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], credentialFiles: [".claude/.credentials.json"],
-  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeToolPolicy(runtime, context)],
+  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
   sessionRef: (e) => (e.data as any)?.session_id,
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();

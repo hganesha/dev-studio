@@ -226,6 +226,8 @@ export interface WorkPackage {
     skills: string[];
     capabilities: string[];
     acceptance: string[];
+    /** How hard the step is: picks the model tier its agent runs on. The planner rates it; a person may change it before approval. */
+    complexity?: PackageComplexity;
     execution: {
       preferredHarness: HarnessId;
       fallbackHarnesses: HarnessId[];
@@ -234,6 +236,12 @@ export interface WorkPackage {
       workloadProfile?: WorkloadProfileId;
       isolation?: "standard" | "dedicated";
       network?: "restricted" | "approved-registry" | "approved-model-endpoints" | "open";
+      /**
+       * Model and effort the agent runs with. Normally left unset on a plan: each attempt fills them from the model tier
+       * table for its harness and tier, and the adapter passes them on the command line. A value set on the plan wins over the table.
+       */
+      model?: string;
+      effort?: string;
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
@@ -244,6 +252,21 @@ export interface WorkPackage {
     verifyCommand?: string;
   };
 }
+
+/** Complexity of a work package, which is also the model tier its agent runs on. */
+export const COMPLEXITY_LEVELS = ["low", "medium", "high"] as const;
+export type ComplexityLevel = typeof COMPLEXITY_LEVELS[number];
+export interface PackageComplexity {
+  level: ComplexityLevel;
+  /** one line on why */
+  reason: string;
+  /** who set it: the model planner, the standard (heuristic) plan, or a person before approval */
+  source: "planner" | "default" | "person";
+}
+/** Model and effort for one harness at one tier. An empty field means the harness's own default. */
+export interface ModelTierChoice { model?: string; effort?: string }
+/** The model tier table: per harness, the model and effort for each complexity level. */
+export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<ComplexityLevel, ModelTierChoice>>>>;
 
 export type WorkPackageState =
   | "Planned" | "Ready" | "Provisioning" | "Running" | "Verifying" | "IntegrationQueued" | "Integrated" | "Delivered"
@@ -771,7 +794,12 @@ export interface ExecutionAttempt {
     upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
-  dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string };
+  dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel };
+  /**
+   * The model tier this attempt ran on and what reached the harness. `escalated` marks an automatic retry one tier up after a
+   * failed verification. `ignored` says why the harness ran on its own default instead (it takes no model or effort setting).
+   */
+  modelTier?: { tier: ComplexityLevel; model?: string; effort?: string; escalated?: boolean; ignored?: string };
 }
 
 /** §29 portable checkpoint */

@@ -9,6 +9,15 @@ import type {
   AgentContextBundle, AgentEvent, AgentInteractionResponse, ApprovalDecision, HarnessExecutionRequest, RuntimeAdapter, RuntimeHandle, SessionHandle,
 } from "../../packages/contracts/index.ts";
 
+/**
+ * Model tier as Codex config overrides: `-c model="…"` and `-c model_reasoning_effort="…"` (TOML strings). The same keys work
+ * for `codex exec` and `codex app-server`; `exec` also has `--model`, but one form for both keeps them in step.
+ */
+export function codexTierArgs(context?: AgentContextBundle): string[] {
+  const { model, effort } = context?.workPackage.spec.execution ?? {};
+  return [...(model ? ["-c", `model=${JSON.stringify(model)}`] : []), ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : [])];
+}
+
 interface CodexOptions {
   mockProviderUrl?: string;
   approvalCommands?: string[];
@@ -80,6 +89,9 @@ class CodexCliAdapter extends CliHarnessAdapter {
         `prefix_rule(pattern=[${JSON.stringify(command)}], decision="prompt")\n`).join(""), { mode: 0o600 });
     }
     const args = ["app-server", "--stdio", "--enable", "default_mode_request_user_input"];
+    // the disposable mock provider serves one fixed model, so only the effort can follow the tier there
+    args.push(...codexTierArgs(mockProviderUrl ? { ...context, workPackage: { ...context.workPackage, spec: { ...context.workPackage.spec,
+      execution: { ...context.workPackage.spec.execution, model: undefined } } } } : context));
     if (mockProviderUrl) {
       const provider = "model_providers.devstudio_mock";
       args.push(
@@ -154,13 +166,13 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["OPENAI_API_KEY", "CODEX_API_KEY"], credentialFiles: [".codex/auth.json"],
-  buildArgs: (prompt, cwd, runtime) => {
+  buildArgs: (prompt, cwd, runtime, context) => {
     const report = runtime?.readOnlySource;
     // Native read-only execution already applies an OS sandbox to the entire CLI process tree.
     // Codex cannot install a second Seatbelt or bwrap sandbox from inside it.
     const sandbox = report && runtime?.runtime === "native" ? ["--dangerously-bypass-approvals-and-sandbox"] :
       ["--sandbox", report ? "read-only" : "workspace-write"];
-    return ["exec", "--json", ...sandbox, "--skip-git-repo-check", "-C", cwd,
+    return ["exec", "--json", ...codexTierArgs(context), ...sandbox, "--skip-git-repo-check", "-C", cwd,
       ...(report ? ["--output-last-message", ".devstudio/findings.json"] : []),
       report ? renderCodexReportPrompt(prompt) : prompt];
   },

@@ -3,11 +3,15 @@ import { useToasts } from "./hooks";
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
 
+/** True inside a page that already has its own heading (Settings tabs): a nested Page then shows its description but no second heading. */
+export const EmbeddedPage = React.createContext(false);
+
 export function Page({ title, subtitle, actions, children }: { title: string; subtitle?: React.ReactNode; actions?: React.ReactNode; children: React.ReactNode }) {
+  const embedded = React.useContext(EmbeddedPage);
   return (
     <div className="page">
       <header className="page-head">
-        <div><h1>{title}</h1>{subtitle && <p className="muted">{subtitle}</p>}</div>
+        <div>{!embedded && <h1>{title}</h1>}{subtitle && <p className={embedded ? "muted embedded-lead" : "muted"}>{subtitle}</p>}</div>
         {actions && <div className="row gap">{actions}</div>}
       </header>
       {children}
