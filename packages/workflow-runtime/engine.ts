@@ -2,12 +2,14 @@ import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
 import { serviceEnvironmentPrefix } from "../contracts/index.ts";
 import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
 import { git, STAGE_ALL } from "../common/fsutil.ts";
+import { repositoryDirectories } from "../common/names.ts";
+import { buildComposite, inSharedWorkspace, movableChecks, splitComposite, type CompositeMember } from "../workspace-manager/composite.ts";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type {
   ExecutionAttempt, ExecutionPlan, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
   RuntimeAdapter, CodingHarnessAdapter, EnvironmentLease, PortableCheckpoint, ChangeSet, ExecutionEvidence, ExecutionRequest, RuntimeKind, AgentEvent,
-  AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile,
+  AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile, Repository,
 } from "../contracts/index.ts";
 import { newId, nowIso, digestOf } from "../common/canonical.ts";
 import type { OperationalStore } from "../persistence/store.ts";
@@ -84,8 +86,9 @@ export class WorkflowEngine {
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
     const r = this.readiness(planId).find((x) => x.packageId === wpId)!;
     if (!plan.approved || r.blockedBy.length || !r.ready && !opts.force) throw new Error(`work package not dispatchable: ${r.reasons.join("; ")}`);
-    const repo = this.d.store.state.repositories[wp.spec.repositories[0].id];
-    if (repo.readOnly && wp.spec.output !== "report") throw new Error("repository policy requires report-only execution");
+    for (const source of wp.spec.repositories) {
+      if (this.d.store.state.repositories[source.id]?.readOnly && wp.spec.output !== "report") throw new Error("repository policy requires report-only execution");
+    }
     const prior = Object.values(this.d.store.state.executions).filter((e) => e.workPackageId === wpId && e.planId === planId);
     if (prior.some((e) => !EXEC_TERMINAL.includes(e.state))) throw new Error(`an attempt for ${wpId} is already active`);
     const attempt = prior.length + 1;
@@ -142,12 +145,13 @@ export class WorkflowEngine {
       return repositoryId && acceptedHead ? [{ ...batch, repositoryId, acceptedHead, candidatePath: s.repositories[repositoryId].path }] : [];
     });
     const requestedBase = checkpoint?.sourceBaseline;
-    if (requestedBase && requestedBase !== original.commitSha) {
+    if (requestedBase && requestedBase !== original.commitSha && !origin?.workspaceMembers) {
       const batch = accepted.find(b => b.repositoryId === target.id && b.acceptedHead === requestedBase);
       if (!batch) throw new Error("checkpoint source is no longer available");
       snapshot = { ...original, commitSha: batch.acceptedHead!, sourcePath: batch.candidatePath };
     }
-    if (origin?.dependencyInputs) return { snapshot, dependencyInputs: origin.dependencyInputs, checkpoint };
+    if (origin?.dependencyInputs) return { snapshot, dependencyInputs: origin.dependencyInputs, checkpoint, members: origin.workspaceMembers?.map(m => ({ ...m, sourcePath: this.sourceFor(m.repositoryId, m.commit) })) };
+    const mounts = new Map<string, { commit: string; sourcePath: string }>();
     for (const edge of wp.spec.dependencies) {
       if (isContractGate(edge)) {
         for (const contract of requiredContracts(plan, edge)) {
@@ -166,7 +170,15 @@ export class WorkflowEngine {
       const commit = batch ? batch.acceptedHead : s.changeSets[execution.changeSetId ?? ""]?.commit ?? execution.sourceBaseline;
       const verifierEvidence = edge.kind === "artifact" && execution.evidenceRef
         ? this.d.artifacts.getJson<ExecutionEvidence>(execution.evidenceRef)?.workflowEvidence?.uri : undefined;
-      dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef });
+      const otherRepository = predecessor && predecessor.spec.repositories[0].id !== target.id ? s.repositories[predecessor.spec.repositories[0].id] : undefined;
+      const upstreamRepository = predecessor?.spec.repositories[0].id;
+      if (batch && batch.acceptedHead && batch.candidatePath && upstreamRepository && !wp.spec.repositories.some(r => r.id === upstreamRepository)) {
+        mounts.set(upstreamRepository, { commit: batch.acceptedHead, sourcePath: batch.candidatePath }); // its integrated code is mounted read-only
+      }
+      const published = batch ? Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created")?.package : undefined;
+      dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef,
+        ...otherRepository && { upstream: { repository: otherRepository.name, title: predecessor!.spec.title, changedFiles: (s.changeSets[execution.changeSetId ?? ""]?.changedFiles ?? []).slice(0, 40),
+          ...(published?.state === "published" && { package: { name: published.name, version: published.version, registry: published.registry } }) } } });
       if (batch && predecessor?.spec.repositories[0].id === target.id && batch.acceptedHead !== snapshot.commitSha) {
         const containsPrior = await git(batch.candidatePath!, "merge-base", "--is-ancestor", snapshot.commitSha, batch.acceptedHead!);
         if (containsPrior.code === 0) {
@@ -177,7 +189,55 @@ export class WorkflowEngine {
         }
       }
     }
-    return { snapshot, dependencyInputs, checkpoint };
+    return { snapshot, dependencyInputs, checkpoint, members: this.sharedMembers(wp, plan, snapshot, mounts) };
+  }
+
+  /** A shared-workspace change is delivered per repository: one change set (and commit) for each repository that changed. */
+  private async recordMemberChanges(ex: ExecutionAttempt, wp: WorkPackage, ws: { workspaceId: string; path: string }, commit: string, members: CompositeMember[], parent: string) {
+    const root = join(this.d.workspaces.root, `${ws.workspaceId}.members`);
+    const parts = await splitComposite(ws.path, commit, members, root, `${wp.metadata.id}: ${wp.spec.title}\n\nExecution: ${ex.executionId}`);
+    for (const part of parts) {
+      const diff = await git(part.path, "diff", "--binary", part.member.commit, part.commit);
+      if (diff.code) throw new Error(diff.stderr);
+      const ref = this.d.artifacts.put(diff.stdout, "text/x-diff");
+      const change: ChangeSet = { id: newId("CS"), executionId: ex.executionId, workPackageId: wp.metadata.id, baseline: part.member.commit, commit: part.commit,
+        changedFiles: part.files, diffRef: ref.uri, createdAt: nowIso(), repositoryId: part.member.repositoryId, derivedFrom: parent, memberDir: part.member.dir };
+      this.d.store.mutate(st => { st.changeSets[change.id] = change; });
+    }
+  }
+
+  /** A git checkout that holds `commit` of a repository, for laying out a shared workspace. */
+  private sourceFor(repositoryId: string, commit: string) {
+    const s = this.d.store.state;
+    const snap = Object.values(s.snapshots).find(x => x.repositoryId === repositoryId && x.commitSha === commit && x.sourcePath);
+    return snap?.sourcePath ?? s.repositories[repositoryId].path;
+  }
+
+  /**
+   * The repositories laid out side by side when a step changes several repositories, or needs another repository's
+   * integrated code (a dependency in a different repository). Undefined for the ordinary one-repository step.
+   */
+  private sharedMembers(wp: WorkPackage, plan: ExecutionPlan, primary: RepositorySnapshot, mounts: Map<string, { commit: string; sourcePath: string }>): CompositeMember[] | undefined {
+    // Comparison workflows (migration, conversion, performance) can run inside the repository's directory. Other kinds of
+    // workflow-specific checks (previews, audits, service checks) name files and run commands from the repository root and
+    // keep working one repository at a time.
+    const specialised = !movableChecks(wp.spec.checks);
+    if (wp.spec.repositories.length === 1 && (!mounts.size || specialised)) return undefined;
+    if (specialised) throw new Error("a step that changes several repositories together cannot use workflow-specific checks; split it into one step per repository");
+    const s = this.d.store.state;
+    const task = s.initiatives[plan.initiativeId];
+    const dirs = repositoryDirectories((task?.repositoryIds ?? wp.spec.repositories.map(r => r.id)).map(id => ({ id, name: s.repositories[id]?.name ?? id })));
+    const dirOf = (id: string) => dirs[id] ?? s.repositories[id].name;
+    const members: CompositeMember[] = wp.spec.repositories.map((source, index) => {
+      const repo = s.repositories[source.id];
+      const snap = index === 0 ? primary : (source.snapshotId ? s.snapshots[source.snapshotId] : Object.values(s.snapshots).find(x => x.repositoryId === source.id && x.commitSha === source.baseline));
+      if (!snap || snap.repositoryId !== source.id || snap.commitSha !== source.baseline && index > 0) throw new Error(`baseline snapshot not found for ${repo?.name ?? source.id}`);
+      return { repositoryId: source.id, name: repo.name, dir: dirOf(source.id), access: "write" as const, commit: snap.commitSha, sourcePath: snap.sourcePath ?? repo.path };
+    });
+    for (const [repositoryId, mount] of mounts) {
+      members.push({ repositoryId, name: s.repositories[repositoryId].name, dir: dirOf(repositoryId), access: "read", commit: mount.commit, sourcePath: mount.sourcePath });
+    }
+    return members;
   }
 
   private envRequestFor(wp: WorkPackage, harness: HarnessId, opts: { approvals?: string[]; network?: string; runnerId?: string }, commit: string): EnvironmentRequest {
@@ -195,12 +255,26 @@ export class WorkflowEngine {
   private async runAttempt(ex: ExecutionAttempt, wp: WorkPackage, plan: ExecutionPlan, opts: { harness?: HarnessId; checkpointId?: string; approvals?: string[]; network?: string; runnerId?: string }) {
     const live = this.live.get(ex.executionId)!;
     const s = this.d.store.state;
-    const repo = s.repositories[wp.spec.repositories[0].id];
+    let repo = s.repositories[wp.spec.repositories[0].id];
     for (const { digest, ...skill } of wp.spec.skillLock ?? []) {
       if (digestOf(skill) !== digest) throw new Error(`approved skill digest mismatch: ${skill.id}`);
     }
-    const { snapshot, dependencyInputs, checkpoint } = await this.executionSource(wp, plan, opts.checkpointId);
-    this.d.store.mutate(() => { ex.sourceBaseline = snapshot.commitSha; ex.dependencyInputs = dependencyInputs; });
+    let { snapshot, dependencyInputs, checkpoint, members } = await this.executionSource(wp, plan, opts.checkpointId);
+    // several repositories, or upstream code to build against: one shared workspace, treated as a single tree from here on
+    const sharedMembers = members;
+    if (sharedMembers) {
+      const built = await buildComposite(join(dirname(this.d.workspaces.root), "composites", ex.executionId), sharedMembers);
+      const shared: Repository = { id: `SHARED-${ex.executionId}`, name: `${wp.metadata.id} workspace`, path: built.path, kind: "git", registeredAt: nowIso(), internal: true };
+      snapshot = { ...snapshot, id: `SNAP-${ex.executionId}`, repositoryId: shared.id, commitSha: built.commit, treeDigest: built.commit, includesUncommitted: false,
+        sourcePath: built.path, profile: undefined, branch: undefined };
+      this.d.store.mutate(st => { st.repositories[shared.id] = shared; });
+      repo = shared;
+      wp = inSharedWorkspace(wp, { repositoryId: shared.id, commit: built.commit, snapshotId: snapshot.id }, sharedMembers);
+    }
+    this.d.store.mutate(() => {
+      ex.sourceBaseline = snapshot.commitSha; ex.dependencyInputs = dependencyInputs;
+      if (sharedMembers) ex.workspaceMembers = sharedMembers.map(({ sourcePath: _source, ...member }) => member);
+    });
 
     // 1 ── compile environment
     this.exTo(ex, "Provisioning");
@@ -208,11 +282,15 @@ export class WorkflowEngine {
     const env: EnvironmentRecord = { environmentId, revision: 1, state: "Requested", workPackageId: wp.metadata.id, executionId: ex.executionId, compiled: null as any, readiness: [], history: [{ at: nowIso(), from: null, to: "Requested" }], revisions: [] };
     this.d.store.mutate((st) => { st.environments[environmentId] = env; ex.environmentId = environmentId; });
     this.envTo(env, "Resolving");
-    const profile: RepositoryProfile | undefined = snapshot.commitSha !== wp.spec.repositories[0].baseline && snapshot.sourcePath
+    const profile: RepositoryProfile | undefined = (sharedMembers || snapshot.commitSha !== wp.spec.repositories[0].baseline) && snapshot.sourcePath
       ? await scanRepository(repo.id, snapshot.sourcePath)
       : snapshot.profile ?? s.profiles[repo.id];
     live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
+    // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
+    if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
+      this.emit("policy.network.consent", ex, { network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId ?? null });
+    }
     let compiled = this.d.factory.compile(live.envRequest);
     if (compiled.status === "blocked" && !opts.runnerId && !live.envRequest.platform && compiled.graph.platform.os === "linux") {
       for (const runner of this.d.runnerInventory().filter(r => this.d.isLocalRunner(r.runnerId))) {
@@ -225,7 +303,7 @@ export class WorkflowEngine {
     this.emit("environment.requirements.extracted", ex, { count: compiled.requirements.length, sources: [...new Set(compiled.requirements.map((r) => r.source?.kind))] });
     if (compiled.status === "blocked") {
       this.envTo(env, "Blocked", compiled.blockedReasons.join("; "));
-      this.exTo(ex, "Failed", { error: `environment blocked: ${compiled.blockedReasons.join("; ")}` });
+      this.exTo(ex, "Failed", { error: `environment blocked: ${compiled.blockedReasons.join("; ")}`, blocked: { reasons: compiled.blockedReasons, remedy: compiled.remedy } });
       this.wpForce(plan.id, wp.metadata.id, compiled.policy.decisions.some((d) => d.effect === "require-approval" && d.rule !== "inferred.requires-approval") ? "ApprovalRequired" : "Blocked", compiled.blockedReasons.join("; "));
       this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: compiled.blockedReasons });
       this.live.delete(ex.executionId);
@@ -239,6 +317,16 @@ export class WorkflowEngine {
     if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
     // executions bound to another runner never run in-process: they go through the remote dispatch adapter
     const offHost = !this.d.isLocalRunner(pp.runnerId) && (pp.runtime === "native" || pp.runtime === "docker");
+    if (offHost && sharedMembers) {
+      // the shared workspace is built on this machine; a remote runner would not see the other repositories
+      const reason = "A step across several repositories, or one that builds against another repository's code, can only run on this machine, not on a remote runner";
+      this.envTo(env, "Released", reason);
+      this.exTo(ex, "Failed", { error: `environment blocked: ${reason}`, blocked: { reasons: [reason] } });
+      this.wpForce(plan.id, wp.metadata.id, "Blocked", reason);
+      this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: [reason] });
+      this.live.delete(ex.executionId);
+      return;
+    }
     const runtimeAdapter = offHost ? this.d.runtimes.remote : this.d.runtimes[pp.runtime];
     if (!runtimeAdapter) throw new Error(`no runtime adapter for ${pp.runtime}`);
     live.runtimeAdapter = runtimeAdapter;
@@ -264,7 +352,7 @@ export class WorkflowEngine {
     this.emit("environment.provisioned", ex, { runtimeId: runtime.runtimeId, imageId: runtime.imageId, workspace: ws.workspaceId, strategy: ws.strategy });
     this.envTo(env, "Hydrating");
     const policyRef = compiled.policy.id;
-    const { bundle, ref: contextRef } = compileContext({ wp, plan, profile, snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
+    const { bundle, ref: contextRef } = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
     // enforce the security boundary BEFORE any repository-controlled code or harness runs (§19)
     const enforcement = await runtimeAdapter.enforce(runtime, { network: compiled.logicalPlan!.security.network, allowPaths: [ws.path], denyPaths: [repo.path], privileged: false, cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB });
     const enfRef = this.d.artifacts.putJson(enforcement);
@@ -412,7 +500,7 @@ export class WorkflowEngine {
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
       policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
       testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
-      buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_new_critical_findings"))],
+      buildResults: [], securityResults: [this.d.artifacts.putJson(acc.result.checks.filter((c) => c.name === "no_secrets_added"))],
       scopeValidation: scope, acceptanceValidation: acc.result,
       resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
       eventLedgerRef: `ledger://${ex.executionId}`,
@@ -448,6 +536,7 @@ export class WorkflowEngine {
         });
         this.emit("delivery.findings.created", ex, { deliveryId }, { artifactRefs: [acc.report.uri, evRef.uri] });
       } else {
+        if (sharedMembers && changes.commit) await this.recordMemberChanges(ex, wp, ws, changes.commit, sharedMembers, cs.id);
         this.exTo(ex, "Succeeded");
         this.wpTo(plan.id, wp.metadata.id, "IntegrationQueued", "evidence passed");
       }

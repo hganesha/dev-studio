@@ -7,6 +7,7 @@ import { API_VERSION, EVENT_CATALOG } from "../../../packages/contracts/index.ts
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
+import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -40,12 +41,12 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     return {
       edition: "local-developer", apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
       counts: { repositories: Object.keys(s.repositories).length, initiatives: Object.keys(s.initiatives).length, executions: Object.keys(s.executions).length, activeExecutions: p.engine.activeCount(), environments: Object.keys(s.environments).length, events: p.ledger.size, components: p.registry.list().length },
-      harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name,
+      harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name, network: p.factory.networkReadiness(),
     };
   }));
 
   // ── repositories ──
-  app.get("/api/repositories", async () => Object.values(S().repositories).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
+  app.get("/api/repositories", async () => Object.values(S().repositories).filter((r) => !r.internal).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
   app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted }); await p.inspectRepository(repo.id); return repo; }));
   app.post("/api/repositories/:id/inspect", wrap(async (req) => p.inspectRepository(req.params.id)));
   app.get("/api/repositories/:id/source-options", wrap(async (req) => p.repositorySourceOptions(req.params.id, req.query?.branch)));
@@ -99,10 +100,14 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   // ── initiatives & plans ──
   app.get("/api/initiatives", async () => Object.values(S().initiatives).reverse());
   app.post("/api/initiatives", wrap(async (req) => p.createInitiative(req.body.title, req.body.objective ?? req.body.title,
-    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target)));
+    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose)));
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id)
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
+  const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
+  app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
+  app.get("/api/summaries", wrap(async () => summarizeAll(summaryDeps())));
+  app.get("/api/attention", wrap(async () => attentionList(summaryDeps())));
   const planView = (id: string) => {
     const plan = S().plans[id]; if (!plan) throw new Error("unknown plan");
     return { ...plan, layers: layerPlan(plan.packages), readiness: p.engine.readiness(id), states: Object.fromEntries(plan.packages.map((w) => [w.metadata.id, S().packageStates[packageKey(id, w.metadata.id)] ?? { state: "Planned" }])),
@@ -110,11 +115,16 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
   app.post("/api/plans/:id/approve", wrap(async (req) => { p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by); return planView(req.params.id); }));
+  // publishing a step's repository as a package: chosen before approval, never carries a credential value
+  app.get("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.publishing(req.params.id, req.params.pkg)));
+  app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
+    { registry: req.body?.registry, tokenEnv: req.body?.tokenEnv || undefined, tag: req.body?.tag || undefined, repositories: req.body?.repositories }, req.studioIdentity?.id)));
+  app.delete("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg, null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
   app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {
     const out = [];
-    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { network: req.body?.network, runnerId: req.body?.runnerId }).catch((e) => ({ error: e.message, packageId: r.packageId })));
+    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId }).catch((e) => ({ error: e.message, packageId: r.packageId })));
     return out;
   }));
 
@@ -187,22 +197,41 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     const latest = new Map<string, string>();
     for (const e of queued.sort((a, b) => a.attempt - b.attempt)) latest.set(e.workPackageId, e.changeSetId!);
     const groups = new Map<string, string[]>();
+    const add = (repo: string, change: string) => { if (!req.body.repositoryId || req.body.repositoryId === repo) groups.set(repo, [...(groups.get(repo) ?? []), change]); };
     for (const [id, change] of latest) {
-      const repo = plan.packages.find(w => w.metadata.id === id)!.spec.repositories[0].id;
-      if (!req.body.repositoryId || req.body.repositoryId === repo) groups.set(repo, [...(groups.get(repo) ?? []), change]);
+      // a step that ran in a shared workspace is delivered as one change per repository it changed
+      const parts = Object.values(S().changeSets).filter(c => c.derivedFrom === change && c.repositoryId);
+      if (parts.length) for (const part of parts) add(part.repositoryId!, part.id);
+      else add(plan.packages.find(w => w.metadata.id === id)!.spec.repositories[0].id, change);
     }
     if (!groups.size) throw new Error("no verified change sets awaiting integration");
     const batches = [...groups.values()].map(changes => p.integration.enqueue(ini, changes));
-    const process = (batch: typeof batches[number]) => p.integration.process(batch.id, req.body.strategy).catch(e => p.store.mutate(() => {
+    const record = (batch: typeof batches[number], e: Error) => p.store.mutate(() => {
       batch.steps.push({ step: "publish", ok: false, detail: e.message, at: new Date().toISOString() });
-    }));
-    if (plan.packages.some(work => work.spec.target)) {
-      void (async () => { for (const batch of batches) await process(batch); })();
-    } else for (const batch of batches) void process(batch);
+    });
+    if (batches.length > 1) {
+      // repositories are delivered all-or-nothing: checked together, published together, undone together
+      p.integration.group(ini, batches.map(b => b.id), req.body.strategy);
+      void p.integration.processGroup(ini, batches.map(b => b.id), req.body.strategy).catch(e => record(batches[0], e));
+    } else {
+      void p.integration.process(batches[0].id, req.body.strategy).catch(e => record(batches[0], e));
+    }
     return batches.length === 1 ? batches[0] : batches;
   }));
   app.get("/api/integration/batches", async () => Object.values(S().batches).reverse());
-  app.post("/api/delivery/:id/publish", wrap(async (req) => p.integration.process(req.params.id, req.body?.strategy)));
+  app.get("/api/integration/groups", async () => Object.values(S().deliveryGroups).reverse().map(group => ({ ...group,
+    batches: group.batchIds.flatMap(id => S().batches[id] ? [{ id, state: S().batches[id].state, repository: p.integration.repositoryName(S().batches[id]) }] : []) })));
+  app.post("/api/delivery/:id/publish", wrap(async (req) => {
+    const batch = S().batches[req.params.id];
+    const group = batch?.groupId ? S().deliveryGroups[batch.groupId] : undefined;
+    // a batch that belongs to a group is never published on its own: retrying it retries the whole group
+    if (group) {
+      const done = p.integration.processGroup(group.initiativeId, group.batchIds, req.body?.strategy ?? group.strategy);
+      void done.catch(() => undefined);
+      return group;
+    }
+    return p.integration.process(req.params.id, req.body?.strategy);
+  }));
   app.get("/api/deliveries", async () => Object.values(S().deliveries).reverse());
 
   // ── runners, capacity, registry, governance ──

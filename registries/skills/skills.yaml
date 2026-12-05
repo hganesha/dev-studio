@@ -41,14 +41,14 @@
   output: change
   description: Deliver a behavior change against repository conventions.
   procedure: [Trace the affected call paths and existing contracts., Implement the smallest complete change and its acceptance tests., Run the approved clean-checkout verification command.]
-  verifier: new_tests_pass
+  verifier: tests_pass
 - id: workflow.bootstrap
   version: 1.0.0
   workflow: bootstrap
   output: change
   description: Establish a runnable project from an empty baseline.
   procedure: [Choose the stack from the objective and record setup instructions., Implement one complete user-visible slice with its dependencies and tests., Exercise installation and the acceptance scenario from a clean checkout.]
-  verifier: new_tests_pass
+  verifier: tests_pass
 - id: workflow.fix
   version: 1.0.0
   workflow: fix

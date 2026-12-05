@@ -62,9 +62,17 @@ export function useToasts() {
   return t;
 }
 
-export function useHashRoute(): [string, Record<string, string>, (to: string) => void] {
-  const parse = () => { const h = location.hash.replace(/^#\/?/, ""); const [p, q] = h.split("?"); return [p || "launchpad", Object.fromEntries(new URLSearchParams(q ?? ""))] as const; };
+/** Hash router. `route` is the first path segment, `rest` the remaining segments, `q` the query string. */
+export function useHashRoute(): [string, Record<string, string>, (to: string) => void, string[]] {
+  const parse = () => {
+    const h = location.hash.replace(/^#\/?/, ""); const [p, q] = h.split("?");
+    const [route, ...rest] = (p || "work").split("/").filter(Boolean);
+    return [route ?? "work", Object.fromEntries(new URLSearchParams(q ?? "")), rest.map(decodeURIComponent)] as const;
+  };
   const [r, setR] = useState(parse);
   useEffect(() => { const f = () => setR(parse()); addEventListener("hashchange", f); return () => removeEventListener("hashchange", f); }, []);
-  return [r[0], r[1], (to: string) => { location.hash = "/" + to; }];
+  return [r[0], r[1], (to: string) => { location.hash = "/" + to; }, r[2]];
 }
+
+/** Move to another route without leaving the old one in the browser history (used by redirects). */
+export const replaceRoute = (to: string) => { location.replace(`#/${to}`); };

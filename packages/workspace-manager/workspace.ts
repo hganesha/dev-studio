@@ -83,6 +83,7 @@ export class WorkspaceManager {
     const meta = JSON.parse(readFileSync(this.ownerFile(workspaceId), "utf8"));
     if (meta.strategy === "worktree" && repoPath) { await git(repoPath, "worktree", "remove", "--force", meta.path); await git(repoPath, "worktree", "prune"); }
     if (existsSync(meta.path)) rmSync(meta.path, { recursive: true, force: true });
+    rmSync(`${meta.path}.members`, { recursive: true, force: true }); // per-repository results of a shared workspace
     rmSync(this.ownerFile(workspaceId), { force: true });
     return true;
   }

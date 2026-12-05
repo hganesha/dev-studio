@@ -1,4 +1,4 @@
-import { CliHarnessAdapter, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentEvent } from "../../packages/contracts/index.ts";
 
@@ -9,7 +9,8 @@ export const piAdapter = () => new CliHarnessAdapter({
     integration: { preferred: "Pi SDK / RPC", fallback: "CLI (pi --mode json -p)" },
     session: "Session", eventTransport: "Native events", permissions: "Tool policies", context: "Skills / extensions",
     modelSelection: "Multiple providers", customTools: "Native tools / extensions",
-    supports: { steer: false, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: false },
+    limitations: [HEADLESS_NOTE],
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"], credentialFiles: [".pi/agent/auth.json"],
   buildArgs: (prompt) => ["--mode", "json", "-p", prompt],

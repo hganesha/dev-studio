@@ -104,7 +104,8 @@ test("cross-repository migration waits for reconciled and recovered producer evi
   const ini = await p.createInitiative("Migrate records", "Prove reconciliation and recovery for each stage", [consumer.id, producer.id], "migration", checks);
   const plan = await p.planInitiative(ini.id);
   const edits = [{ path: "migrate.sh", content: "mv .devstudio/source.json .devstudio/target.json\n" }];
-  const first = fixture(plan, 0, edits), second = fixture(plan, 1, edits);
+  // the consumer builds against the producer's integrated code, so it works in a shared workspace where its files sit under its directory
+  const first = fixture(plan, 0, edits), second = fixture(plan, 1, edits.map(edit => ({ ...edit, path: `consumer/${edit.path}` })));
   p.approvePlan(plan.id);
   assert.equal(first.spec.repositories[0].id, producer.id);
   await assert.rejects(p.engine.dispatch(plan.id, second.metadata.id, { harness: "fixture" }), /must be integrated/);
@@ -117,6 +118,7 @@ test("cross-repository migration waits for reconciled and recovered producer evi
   assert.equal(input?.commit, batch.acceptedHead);
   assert.equal(p.artifacts.getJson<any>(input!.evidenceRef!).verifier, "rehearsal@1");
   assert.equal(p.store.state.packageStates[packageKey(plan.id, second.metadata.id)].state, "IntegrationQueued");
+  assert.deepEqual(secondRun.workspaceMembers?.map(m => [m.name, m.access]), [["consumer", "write"], ["producer", "read"]], "the migration check ran with the producer's code mounted");
 });
 
 test("audit publishes source-checked control evidence and rejects missing controls", async () => {

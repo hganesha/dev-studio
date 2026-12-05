@@ -24,15 +24,39 @@ export function Card({ title, extra, children, className, pad = true }: { title?
   );
 }
 
-const TONE: Record<string, string> = {
-  Succeeded: "ok", Delivered: "ok", Integrated: "ok", published: "ok", ready: "ok", certified: "ok", active: "ok", compiled: "ok", Released: "ok", passed: "ok", allow: "ok", created: "ok", Ready: "ok",
-  Running: "run", Provisioning: "run", Hydrating: "run", integrating: "run", busy: "run", Verifying: "run", IntegrationQueued: "info", Checkpointing: "run", Active: "run", Planned: "muted",
-  Failed: "bad", blocked: "bad", deny: "bad", offline: "bad", failed: "bad", Cancelled: "muted", Interrupted: "warn", draining: "warn", proposed: "warn", validated: "info", require_approval: "warn", inferred: "warn",
-  declared: "info", observed: "muted", approved: "ok", deprecated: "warn", retired: "muted", AwaitingApproval: "warn", Blocked: "bad",
+/** Three tones only: neutral, needs-you, done. Running is neutral with a pulse. */
+export type Tone = "neutral" | "attention" | "done";
+const STATE: Record<string, { tone: Tone | "live"; label?: string }> = {
+  // done
+  Succeeded: { tone: "done", label: "Done" }, Delivered: { tone: "done" }, Integrated: { tone: "done" }, published: { tone: "done", label: "Published" },
+  ready: { tone: "done", label: "Ready" }, Ready: { tone: "done" }, certified: { tone: "done", label: "Certified" }, active: { tone: "done", label: "Active" },
+  compiled: { tone: "done", label: "Compiled" }, Released: { tone: "done", label: "Finished" }, passed: { tone: "done", label: "Passed" }, allow: { tone: "done", label: "Allowed" },
+  created: { tone: "done", label: "Created" }, approved: { tone: "done", label: "Approved" },
+  // in motion
+  Running: { tone: "live" }, Provisioning: { tone: "live", label: "Starting" }, Hydrating: { tone: "live", label: "Preparing" }, integrating: { tone: "live", label: "Integrating" },
+  busy: { tone: "live", label: "Busy" }, Verifying: { tone: "live", label: "Checking" }, Checkpointing: { tone: "live", label: "Saving progress" }, Active: { tone: "live", label: "Running" },
+  preparing: { tone: "live", label: "Checking" }, publishing: { tone: "live", label: "Delivering" }, queued: { tone: "neutral", label: "Waiting" },
+  Requested: { tone: "neutral", label: "Queued" }, IntegrationQueued: { tone: "attention", label: "Ready to integrate" },
+  // needs a person
+  Failed: { tone: "attention" }, failed: { tone: "attention", label: "Failed" }, blocked: { tone: "attention", label: "Blocked" }, Blocked: { tone: "attention" },
+  "rolled-back": { tone: "attention", label: "Undone" }, partial: { tone: "attention", label: "Needs cleanup" }, conflict: { tone: "attention", label: "Conflict" },
+  deny: { tone: "attention", label: "Denied" }, offline: { tone: "attention", label: "Offline" }, Interrupted: { tone: "attention" }, draining: { tone: "attention", label: "Draining" },
+  AwaitingApproval: { tone: "attention", label: "Waiting for you" }, require_approval: { tone: "attention", label: "Needs approval" }, inferred: { tone: "attention", label: "Needs approval" },
+  proposed: { tone: "attention", label: "Proposed" }, deprecated: { tone: "attention", label: "Deprecated" },
+  // quiet
+  Planned: { tone: "neutral", label: "Not started" }, Cancelled: { tone: "neutral" }, retired: { tone: "neutral", label: "Retired" }, validated: { tone: "neutral", label: "Validated" },
+  declared: { tone: "neutral", label: "Declared" }, observed: { tone: "neutral", label: "Observed" },
 };
+/** Legacy tone names still accepted by call sites; folded into the three real tones. */
+const LEGACY: Record<string, Tone | "live"> = { ok: "done", warn: "attention", bad: "attention", info: "neutral", muted: "neutral", run: "live" };
+export const humanState = (state: string) => STATE[state]?.label ?? state;
 export function Badge({ children, tone }: { children: React.ReactNode; tone?: string }) {
-  const t = tone ?? TONE[String(children)] ?? "muted";
-  return <span className={`badge ${t}`}>{children}</span>;
+  const raw = typeof children === "string" ? children : undefined;
+  const known = raw ? STATE[raw] : undefined;
+  const t = (tone ? (LEGACY[tone] ?? tone) : known?.tone) ?? "neutral";
+  const cls = t === "live" ? "neutral live" : t;
+  const label = known?.label ?? children;
+  return <span className={`badge ${cls}`} title={raw && known?.label && known.label !== raw ? raw : undefined}>{label}</span>;
 }
 
 export function Stat({ label, value, hint }: { label: string; value: React.ReactNode; hint?: React.ReactNode }) {
@@ -103,4 +127,83 @@ export function Toasts() {
 export function Bar({ value, max, tone = "info" }: { value: number; max: number; tone?: string }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
   return <div className="bar"><div className={`bar-f ${tone}`} style={{ width: `${pct}%` }} /></div>;
+}
+
+/** Secondary controls tucked behind a button; closes on outside click. */
+export function Popover({ label, children, kind, align = "right" }: { label: React.ReactNode; children: React.ReactNode; kind?: "ghost"; align?: "left" | "right" }) {
+  const ref = React.useRef<HTMLDetailsElement>(null);
+  React.useEffect(() => {
+    const close = (e: MouseEvent) => { if (ref.current?.open && !ref.current.contains(e.target as Node)) ref.current.open = false; };
+    document.addEventListener("mousedown", close); return () => document.removeEventListener("mousedown", close);
+  }, []);
+  return <details className="pop" ref={ref}><summary className={cx("btn", kind)}>{label}</summary><div className={cx("pop-panel", align === "left" && "left")}>{children}</div></details>;
+}
+
+export const STAGES = [{ id: "plan", label: "Plan" }, { id: "run", label: "Run" }, { id: "review", label: "Review" }, { id: "deliver", label: "Deliver" }] as const;
+
+/** Where a task is, in one word, using the server-derived summary. */
+export function StageBadge({ summary: s }: { summary: { stage: string; headline: string; planId?: string; attention: { kind: string }[]; progress: { running: number } } }) {
+  const needsYou = s.attention.length > 0;
+  const [label, tone] =
+    s.stage === "done" ? [/cancelled/i.test(s.headline) ? "Cancelled" : "Delivered", /cancelled/i.test(s.headline) ? "neutral" : "done"]
+    : s.attention.some(a => a.kind === "integration-failed") ? ["Delivery failed", "attention"]
+    : s.stage === "plan" ? [s.planId ? "Needs your OK" : "Planning", "attention"]
+    : s.stage === "review" ? ["Ready to review", "attention"]
+    : needsYou ? ["Needs attention", "attention"]
+    : s.stage === "deliver" ? ["Delivering", "live"]
+    : s.progress.running > 0 ? ["Working", "live"] : ["Waiting", "neutral"];
+  return <Badge tone={tone}>{label}</Badge>;
+}
+
+/** Side panel for one item's detail; Escape or the backdrop closes it. */
+export function Drawer({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
+  React.useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", key); return () => document.removeEventListener("keydown", key);
+  }, [onClose]);
+  return <div className="drawer-wrap">
+    <div className="drawer-back" onClick={onClose} />
+    <aside className="drawer" role="dialog" aria-label="Step details">
+      <header className="drawer-head"><h2>{title}</h2><button className="btn sm ghost" onClick={onClose} aria-label="Close details">Close</button></header>
+      <div className="drawer-body">{children}</div>
+    </aside>
+  </div>;
+}
+
+/** Advanced options: closed by default. */
+export function Disclosure({ summary, children, open }: { summary: React.ReactNode; children: React.ReactNode; open?: boolean }) {
+  return <details className="disclosure" open={open}><summary>{summary}</summary>{children}</details>;
+}
+
+const CHECK_LABEL: Record<string, string> = {
+  tests_pass: "Tests pass", new_tests_pass: "Tests pass", tests_added: "Tests added", no_secrets_added: "No secrets added", no_new_critical_findings: "No secrets added",
+  contracts_untouched: "Contracts untouched", api_contract_conformance: "Contracts untouched", no_scope_violations: "Stayed in scope", build_passes: "Build passes", version_raised: "Version raised",
+};
+/** Plain-language name for a verification criterion; unknown names pass through. */
+export const checkLabel = (name: string) => CHECK_LABEL[name] ?? name;
+
+/** One verification result: ✓ passed, ⚠ passed with a warning, ✗ failed. */
+export function CheckMark({ check }: { check: { passed: boolean; level?: string } }) {
+  const warn = check.passed && check.level === "warn";
+  return <span className={warn ? "check-warn" : check.passed ? "check-ok" : "check-bad"} aria-label={warn ? "warning" : check.passed ? "passed" : "failed"}>{warn ? "⚠" : check.passed ? "✓" : "✗"}</span>;
+}
+
+/** "3 VMs", "1 VM". */
+export const plural = (n: number, word: string, many = word + "s") => `${n} ${n === 1 ? word : many}`;
+/** 248 → "about 4 min"; short durations stay in seconds. */
+export const approxDuration = (seconds?: number) => (seconds == null ? "" : seconds < 90 ? `about ${Math.round(seconds)}s` : `about ${Math.round(seconds / 60)} min`);
+
+/** A row of at-a-glance numbers, quieter than a row of stat tiles. */
+export function Glance({ items }: { items: { label: React.ReactNode; value: React.ReactNode; title?: string }[] }) {
+  return <div className="glance">{items.map((i, n) => <div key={n} title={i.title}><b>{i.value}</b><span>{i.label}</span></div>)}</div>;
+}
+
+/** One plain-language sentence that answers the question the page is about. */
+export function Verdict({ tone = "done", children }: { tone?: "done" | "attention" | "neutral"; children: React.ReactNode }) {
+  return <div className={cx("verdict", tone)} role="status">{children}</div>;
+}
+
+/** A text-style button for a table cell, so a row can be opened with the keyboard. */
+export function LinkBtn({ children, onClick, title, pressed }: { children: React.ReactNode; onClick: () => void; title?: string; pressed?: boolean }) {
+  return <button type="button" className="linkish" title={title} aria-pressed={pressed} onClick={(e) => { e.stopPropagation(); onClick(); }}>{children}</button>;
 }

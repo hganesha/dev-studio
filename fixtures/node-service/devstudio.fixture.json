@@ -133,9 +133,9 @@
       ],
       "verifyCommand": "npm test --silent",
       "acceptance": [
-        "new_tests_pass",
+        "tests_pass",
         "no_scope_violations",
-        "no_new_critical_findings"
+        "no_secrets_added"
       ],
       "execution": {
         "network": "approved-registry",

@@ -39,6 +39,8 @@ export interface Repository {
   registeredAt: string;
   readOnly?: boolean;
   restricted?: boolean;
+  /** Platform-created (for example a shared workspace); never listed to users or offered for tasks. */
+  internal?: boolean;
 }
 
 export interface GitTopology {
@@ -196,7 +198,11 @@ export interface WorkPackage {
   spec: {
     title: string;
     type: "implementation" | "analysis" | "testing" | "e2e" | "data" | "bootstrap" | "repair";
-    repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string }[];
+    /**
+     * The first entry is the primary repository. A step with more than one entry changes all of them in one shared workspace
+     * (scope globs are then prefixed with each repository's directory); `verifyCommand` here is that repository's own check.
+     */
+    repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string; verifyCommand?: string; /** directory in the shared workspace; set when the step spans repositories */ dir?: string }[];
     target?: PinnedTaskTarget;
     objective: string;
     dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
@@ -206,6 +212,17 @@ export interface WorkPackage {
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
+    /**
+     * Publish this step's repository as a package once it is delivered (the package.json at its root). The registry is named
+     * here and nowhere else; nothing is published without it. The version in package.json must not already exist.
+     */
+    publish?: {
+      registry: string; tokenEnv?: string; tag?: string;
+      /** For a step over several repositories: which of them are packages. Omitted for a one-repository step. */
+      repositories?: string[];
+      /** Set only while the step runs in a shared workspace: the directories that hold the packages. */
+      dirs?: string[];
+    };
     skills: string[];
     capabilities: string[];
     acceptance: string[];
@@ -259,6 +276,8 @@ export interface WorkflowChecks {
   byRepository?: Record<string, Omit<WorkflowChecks, "byRepository" | "migrationOrder">>;
 }
 export interface Initiative {
+  /** opt in to model-assisted decomposition into several work packages (change-producing workflows only) */
+  decompose?: boolean;
   workflow?: Workflow;
   checks?: WorkflowChecks;
   rkp?: RkpOptions;
@@ -493,6 +512,12 @@ export interface PhysicalRuntimePlan {
   estimatedProvisioningSeconds: number;
 }
 
+/**
+ * A way to unblock a run whose only obstacle is the network profile. Always an explicit, recorded choice: the default
+ * policy is never loosened silently. `plainText` is written for the person asked to consent.
+ */
+export interface NetworkRemedy { kind: "network"; network: string; runnerId: string; plainText: string }
+
 export interface CompiledEnvironment {
   requirements: Requirement[];
   graph: DependencyGraph;
@@ -502,6 +527,7 @@ export interface CompiledEnvironment {
   physicalPlan?: PhysicalRuntimePlan;
   status: "compiled" | "blocked";
   blockedReasons: string[];
+  remedy?: NetworkRemedy;
   compiledAt: string;
 }
 
@@ -615,7 +641,13 @@ export interface HarnessCapabilities {
   context: string;
   modelSelection: string;
   customTools: string;
+  /**
+   * `resume` means the provider continues its own session from a stored reference. It is false for every adapter that
+   * restores work from the portable checkpoint instead, which is how the engine resumes today.
+   */
   supports: Record<"steer" | "resume" | "approvals" | "cancel" | "structuredEvents" | "mcp", boolean>;
+  /** Plain-language limits of the active integration that a capability flag cannot express. Shown in Governance. */
+  limitations?: string[];
   unsupportedReason?: string;
   supportsUserReplies?: boolean;
 }
@@ -629,6 +661,8 @@ export interface AgentContextBundle {
   decisionRefs: string[];
   dependencyArtifactRefs: string[];
   dependencyInputs?: ExecutionAttempt["dependencyInputs"];
+  /** Present when the workspace holds several repositories side by side. */
+  workspaceLayout?: { dir: string; repository: string; access: "write" | "read" }[];
   codingStandards: string[];
   acceptanceCriteria: string[];
   allowedCapabilities: string[];
@@ -723,12 +757,18 @@ export interface ExecutionAttempt {
   startedAt: string;
   endedAt?: string;
   error?: string;
+  /** Why the environment could not start, and the recorded choice that would unblock it, if there is one. */
+  blocked?: { reasons: string[]; remedy?: NetworkRemedy };
   evidenceRef?: string;
   checkpointRef?: string;
   changeSetId?: string;
   reportRef?: string;
   sourceBaseline?: string;
-  dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string }[];
+  /** Set when the step ran in a shared workspace: what was laid out, so a retry rebuilds the identical tree. */
+  workspaceMembers?: { repositoryId: string; name: string; dir: string; access: "write" | "read"; commit: string }[];
+  dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string;
+    /** Set when the upstream package belongs to a different repository: what it changed there, which this checkout does not contain. */
+    upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string };
@@ -769,9 +809,18 @@ export type EnvironmentState =
   | "Requested" | "Resolving" | "Compiled" | "Blocked" | "Provisioning" | "Hydrating" | "Verifying" | "Ready" | "Leased" | "Running"
   | "Checkpointing" | "Releasing" | "Released" | "Failed";
 
-export interface ChangeSet { id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string }
+export interface ChangeSet {
+  id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string;
+  /** Set on the part of a shared-workspace change that belongs to one repository; `derivedFrom` is the whole change. */
+  repositoryId?: string;
+  derivedFrom?: string;
+  /** directory of this repository in the shared workspace, and where its commit lives (see `splitComposite`) */
+  memberDir?: string;
+}
 
-export interface VerificationResult { passed: boolean; checks: { name: string; passed: boolean; detail: string }[] }
+/** `level: "warn"` marks an advisory check: it passed, but a person should look (it never fails the result). */
+export interface VerificationCheck { name: string; passed: boolean; detail: string; level?: "warn" }
+export interface VerificationResult { passed: boolean; checks: VerificationCheck[] }
 export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: number }
 
 /** §39 */
@@ -805,7 +854,7 @@ export interface IntegrationBatch {
   id: string;
   initiativeId: string;
   changeSetIds: string[];
-  state: "queued" | "integrating" | "validated" | "conflict" | "failed" | "published";
+  state: "queued" | "integrating" | "validated" | "conflict" | "failed" | "published" | "rolled-back";
   steps: { step: "collect" | "verify" | "reconcile" | "integrate" | "validate" | "review" | "publish" | "deliver"; ok: boolean; detail: string; at: string }[];
   integrationBranch?: string;
   acceptedHead?: string;
@@ -818,7 +867,26 @@ export interface IntegrationBatch {
   destinationBranch?: string;
   /** integration-branch HEAD before this batch was applied (review range start; stable across retries) */
   baseHead?: string;
+  /** Set when this batch is delivered together with batches in other repositories (all-or-nothing). */
+  groupId?: string;
   createdAt: string;
+}
+
+/** Several repositories delivered as one unit: either every batch is published, or everything published is undone. */
+export interface DeliveryGroup {
+  id: string;
+  initiativeId: string;
+  batchIds: string[];
+  state: "preparing" | "publishing" | "published" | "rolled-back" | "failed" | "partial";
+  /** One plain sentence: the repository that failed and why, or what could not be undone. */
+  detail: string;
+  strategy?: Exclude<DeliveryRecord["strategy"], "findings-report">;
+  /** Batches already published, in publication order (rollback undoes them in reverse). */
+  published?: string[];
+  /** Set once a publication failed and the group is undoing what it published (survives a restart). */
+  rollingBack?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface DeliveryRecord {
@@ -827,11 +895,15 @@ export interface DeliveryRecord {
   executionId?: string;
   strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
   pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string };
-  outcome: "created" | "failed" | "not-configured";
+  outcome: "created" | "failed" | "not-configured" | "rolled-back";
   ref?: string;
   artifact?: ArtifactRef;
   detail: string;
   destinationPath?: string;
+  /** What the destination held before publication, so a failed group delivery can restore it. */
+  undo?: { previousRef?: string; createdFile?: boolean; createdPullRequest?: boolean };
+  /** A package published to a registry with this delivery. `ready` means checked and waiting; `unpublished` means taken back down. */
+  package?: { name: string; version: string; registry: string; tag?: string; tokenEnv?: string; state: "ready" | "publishing" | "published" | "unpublished" };
   idempotencyKey: string;
   createdAt: string;
 }
@@ -861,7 +933,7 @@ export const EVENT_CATALOG = [
   "environment.requirements.extracted", "environment.compiled", "environment.resolved", "environment.image.cache_hit",
   "environment.image.built", "environment.provisioned", "environment.hydrated", "environment.verified",
   "environment.lease.acquired", "environment.expansion.requested", "environment.revised", "environment.released",
-  "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
+  "policy.network.consent", "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
   "agent.execution.started", "agent.tool.started", "agent.tool.completed", "agent.approval.requested", "agent.user_input.requested", "agent.interaction.resolved", "agent.interaction.responded",
   "agent.execution.interrupted", "agent.checkpoint.created", "agent.execution.completed",
   "verification.completed", "change.scope.violation", "integration.conflict.detected", "integration.completed",
@@ -870,4 +942,5 @@ export const EVENT_CATALOG = [
   "agent.message", "agent.steering.submitted", "environment.expansion.denied", "environment.expansion.failed",
   "control-plane.operation",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
+  "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
 ] as const;

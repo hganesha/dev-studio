@@ -1,6 +1,48 @@
-import { CliHarnessAdapter, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
-import type { AgentEvent } from "../../packages/contracts/index.ts";
+import type { AgentContextBundle, AgentEvent, RuntimeHandle } from "../../packages/contracts/index.ts";
+
+const FILE_TOOLS = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"];
+const WEB_TOOLS = ["WebFetch", "WebSearch"];
+/**
+ * Inspection a coding agent needs in any workspace. cat, head and tail are left out because Claude Code already
+ * auto-approves its read-only commands; file creation goes through the Write tool. Verified against claude 2.1 with
+ * these exact flags: a shell redirect to a path outside the working directory is refused ("needs approval"), so the
+ * agent cannot write outside its checkout through the shell. What the allowlist cannot constrain is what the permitted
+ * verification command itself does: `npm test` runs project code with the user's privileges. Containing that needs an
+ * OS sandbox or Docker, which is why Docker gets the broader shell and native stays trusted-local.
+ */
+const SAFE_SHELL = ["ls", "pwd", "wc", "git status", "git diff", "git log", "git show"];
+/** Commands whose second word selects the action, so the rule keeps both ("npm test", "go test", "./gradlew test"). */
+const TWO_WORD = new Set(["npm", "npx", "pnpm", "yarn", "python", "python3", "pip", "mvn", "gradle", "./gradlew", "go", "cargo", "dotnet", "swift", "node", "make", "uv", "pytest"]);
+
+/** `cd x && npm test --silent | tail` → ["npm test", "tail"]. Shell builtins that only move around are dropped. */
+export function commandPrefixes(command?: string): string[] {
+  const out = new Set<string>();
+  // a step over several repositories checks each in a subshell: (cd 'api' && npm test) && (cd 'web' && npm test)
+  for (const part of (command ?? "").replace(/[(){}]/g, " ").split(/&&|\|\||;|\|/)) {
+    const words = part.trim().split(/\s+/).filter(Boolean);
+    if (!words.length || ["cd", "export", "set", "env"].includes(words[0])) continue;
+    const second = words[1] && !words[1].startsWith("-") ? words[1] : undefined;
+    out.add(TWO_WORD.has(words[0]) && second ? `${words[0]} ${second}` : words[0]);
+  }
+  return [...out];
+}
+
+/**
+ * Tool policy by trust boundary. Headless `claude -p` cannot ask a person, so anything not pre-approved is silently
+ * refused; with only acceptEdits the agent could not run its own tests. Docker is the isolation boundary, so the agent
+ * gets a full shell there. A native run shares the developer's machine, so the shell is limited to the package's own
+ * verification commands plus read-only inspection, and web tools are denied. Review packages stay read-only as before.
+ */
+export function claudeToolPolicy(runtime?: RuntimeHandle, context?: AgentContextBundle): string[] {
+  const spec = context?.workPackage.spec;
+  if (spec?.output === "report") return ["--permission-mode", "acceptEdits"];
+  const allowed = runtime?.runtime === "docker"
+    ? [...FILE_TOOLS, "Bash"]
+    : [...FILE_TOOLS, ...[...SAFE_SHELL, ...commandPrefixes(spec?.verifyCommand)].map((c) => `Bash(${c}:*)`)];
+  return ["--permission-mode", "acceptEdits", "--allowedTools", ...allowed, "--disallowedTools", ...WEB_TOOLS];
+}
 
 /** Claude Code adapter (HAR-03). Preferred: Agent SDK. Active fallback: streaming CLI (stream-json). */
 export const claudeAdapter = () => new CliHarnessAdapter({
@@ -9,10 +51,11 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     integration: { preferred: "Claude Agent SDK", fallback: "Streaming CLI (claude -p --output-format stream-json)" },
     session: "Session", eventTransport: "SDK stream / stream-json", permissions: "Permissions / hooks", context: "Instructions / skills (CLAUDE.md)",
     modelSelection: "Supported Claude models", customTools: "SDK / MCP",
-    supports: { steer: false, resume: true, approvals: false, cancel: true, structuredEvents: true, mcp: true },
+    limitations: [HEADLESS_NOTE, "Shell access is limited to the package's verification command and read-only inspection on native runs; web tools are denied."],
+    supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: true },
   },
   credentialEnv: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"], credentialFiles: [".claude/.credentials.json"],
-  buildArgs: (prompt) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
+  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeToolPolicy(runtime, context)],
   sessionRef: (e) => (e.data as any)?.session_id,
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();

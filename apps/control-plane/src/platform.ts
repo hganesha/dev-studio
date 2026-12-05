@@ -7,6 +7,8 @@ import { resolve, basename } from "node:path";
 import type { HarnessId, Initiative, PlanEvidenceRevision, PlanEvidenceSource, Repository, RepositoryKnowledge, RepositorySnapshot, RkpOptions, RkpScannerFinding,
   RkpScannerRunIndex, RunnerRegistration, RuntimeKind, RuntimeAdapter, HarnessCapabilities } from "../../../packages/contracts/index.ts";
 import { DATA_DIR, ROOT, ensureDir, checkedGit, git, run } from "../../../packages/common/fsutil.ts";
+import { matchesAny } from "../../../packages/common/glob.ts";
+import { validateTarget } from "../../../packages/integration-engine/registry.ts";
 import { digestOf, newId, nowIso } from "../../../packages/common/canonical.ts";
 import { OperationalStore } from "../../../packages/persistence/store.ts";
 import { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
@@ -22,6 +24,8 @@ import { createTreeVerifier } from "../../../packages/verification-engine/runtim
 import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
+import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
+import { HarnessPlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
 import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
@@ -96,10 +100,13 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
+  const decomposer = new ModelSupervisor(supervisor, new HarnessPlanProposer());
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id) });
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
   const reconciled = opts.reconcile === false ? [] : await engine.reconcile();
+  // a delivery to several repositories that was mid-way when the controller stopped is finished (or its undo is) in the background
+  const groupsResumed: Promise<string[]> = opts.reconcile === false ? Promise.resolve([]) : integration.resumeGroups().catch(() => []);
 
   async function harnessAvailability(force = false): Promise<Record<HarnessId, HarnessCapabilities>> {
     const out: any = {};
@@ -162,9 +169,10 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
 
   // ───────── planning ─────────
   async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
-      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown) {
+      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean) {
     if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
     if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
+    if (decompose !== undefined && typeof decompose !== "boolean") throw new Error("decompose must be true or false");
     validateChecks(checks);
     const rkp = validateRkpOptions(rkpOptions);
     const { sources, target } = taskSelections(requestedSources, requestedTarget, repositoryIds);
@@ -175,7 +183,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
       throw new Error("verification inputs must reference repositories in this initiative");
     }
-    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target,
+    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target, ...decompose ? { decompose } : {},
       repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const };
     store.mutate((s) => { s.initiatives[ini.id] = ini; });
     return ini;
@@ -193,7 +201,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       }
       repos.push({ repo, profile: snapshot.profile ?? profile, snapshot });
     }
-    const proposed = await supervisor.plan({ initiative: ini, repos, availability: await harnessAvailability() });
+    const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability() });
     for (const work of proposed.packages) {
       const source = work.spec.repositories[0];
       const selected = ini.sources?.[source.id];
@@ -313,6 +321,71 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return plan;
   }
 
+  /** The package a repository declares at the commit a step starts from, if any. */
+  async function packageAtBaseline(repositoryId: string, commit: string) {
+    const repo = store.state.repositories[repositoryId];
+    const shown = repo ? await git(repo.path, "show", `${commit}:package.json`) : undefined;
+    if (!shown || shown.code) return undefined;
+    try { const m = JSON.parse(shown.stdout) as { name?: string; version?: string; private?: boolean }; return { name: m.name, version: m.version, private: Boolean(m.private) }; }
+    catch { return undefined; }
+  }
+
+  /**
+   * Choose, before the plan is approved, whether a step's repository is published as a package when it is delivered.
+   * Returns what would be published and whether the credential is available on this server (never its value).
+   */
+  async function setPublishing(planId: string, packageId: string, publish: { registry: string; tokenEnv?: string; tag?: string; repositories?: string[] } | null, by = "studio-user") {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
+    if (plan.approved) throw new Error("Publishing is chosen before the plan is approved. Make a new plan to change it.");
+    const spans = wp.spec.repositories.length > 1;
+    let chosen: string[] | undefined;
+    if (publish) {
+      validateTarget(publish);
+      chosen = spans ? [...new Set(publish.repositories ?? [])] : undefined;
+      if (spans && !chosen!.length) throw new Error("Choose which of this step's repositories are published as packages");
+      for (const source of wp.spec.repositories) {
+        if (spans && !chosen!.includes(source.id)) continue;
+        const name = store.state.repositories[source.id]?.name ?? source.id;
+        const found = await packageAtBaseline(source.id, source.baseline);
+        if (!found?.name) throw new Error(`${name} has no package.json with a name at its root, so there is no package to publish`);
+        if (found.private) throw new Error(`${name}: package.json is marked private, so it cannot be published`);
+      }
+      if (spans && chosen!.some(id => !wp.spec.repositories.some(r => r.id === id))) throw new Error("That repository is not part of this step");
+      if (wp.spec.scope.protected.some(glob => glob === "package.json" || glob === "**" || glob.endsWith("/package.json"))) throw new Error("package.json is off limits for this step, but the step has to raise the version");
+    }
+    store.mutate(() => {
+      if (!publish) {
+        delete wp.spec.publish;
+        wp.spec.acceptance = wp.spec.acceptance.filter(a => a !== "version_raised");
+        return;
+      }
+      wp.spec.publish = { registry: publish.registry.replace(/\/+$/, ""), ...(publish.tokenEnv && { tokenEnv: publish.tokenEnv }), ...(publish.tag && { tag: publish.tag }), ...(chosen && { repositories: chosen }) };
+      // the step has to raise the version, so it may change package.json, and it is not done until it has
+      const dirs = spans ? wp.spec.repositories.filter(r => chosen!.includes(r.id)).map(r => r.dir ? `${r.dir}/package.json` : "package.json") : ["package.json"];
+      for (const path of dirs) if (!matchesAny(path, wp.spec.scope.writable)) wp.spec.scope.writable.push(path);
+      if (!wp.spec.acceptance.includes("version_raised")) wp.spec.acceptance.push("version_raised");
+    });
+    ledger.emitEvent({ eventType: "plan.package.publishing", initiativeId: plan.initiativeId, workPackageId: packageId, actor: { type: "human", identity: by },
+      payload: { planId, registry: publish?.registry ?? null } });
+    return publishing(planId, packageId);
+  }
+
+  async function publishing(planId: string, packageId: string) {
+    const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
+    const spans = wp.spec.repositories.length > 1;
+    const repositories = await Promise.all(wp.spec.repositories.map(async source => {
+      const found = await packageAtBaseline(source.id, source.baseline);
+      return { id: source.id, name: store.state.repositories[source.id]?.name ?? source.id, eligible: Boolean(found?.name) && !found?.private,
+        package: found?.name ? { name: found.name, version: found.version } : null,
+        selected: spans ? Boolean(wp.spec.publish?.repositories?.includes(source.id)) : Boolean(wp.spec.publish) };
+    }));
+    const tokenEnv = wp.spec.publish?.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
+    return { publish: wp.spec.publish ?? null, spans, repositories, eligible: repositories.some(r => r.eligible), editable: !plan.approved,
+      package: !spans ? repositories[0].package : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]) };
+  }
+
   // ───────── conformance fixtures ─────────
   async function bootstrapFixtures(names = ["node-service", "customer-platform", "python-app", "conflicting-deps", "swift-app", "legacy-dotnet", "empty-repo"]) {
     const root = ensureDir(resolve(dataDir, "repos"));
@@ -395,7 +468,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled,
+  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
@@ -404,5 +477,5 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       if (!repo) throw new Error("unknown repository");
       return sourceOptions(repo, branch);
     },
-    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
+    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, setPublishing, publishing, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
 }
