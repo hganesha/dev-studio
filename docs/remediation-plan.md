@@ -46,5 +46,16 @@ Today nothing rates a work package's difficulty, and no adapter passes `--model`
 - Read-only native tests need `bubblewrap`.
 - Done when: you have said which of these matter enough to build.
 
+## 7. Environments (where work runs)
+Today `native` (bubblewrap), `docker` and `remote` (the pull runner daemon) can run work. The rest is missing.
+1. **Shared workspaces on remote runners.** Ship the composite workspace to the runner, run the step there, split the result back per repository. Until then a service-and-client step is refused on a remote runner. Do this first: it closes a gap in M3.
+2. **Real agents through a remote runner.** The remote path has only run the fixture harness. Run Claude and Pi through it with `live-check`.
+3. **Network consent without Docker.** Confirm the guided consent for `restricted` (plan item C2) is finished: a first-time local user should reach a running agent with one confirmation.
+4. **Per-environment secrets.** The registry token comes from a server environment variable. Add a way to give a runner or environment its own credential, never shown in the UI.
+5. **Windows and macOS.** Native isolation is Linux bubblewrap only; other hosts need Docker. Decide whether to support them and with what sandbox.
+6. **Cloud runtimes** (`vmss-docker`, `dedicated-vm`, `kubernetes`). These are placeholders that throw "no live runner daemon transport". The compiler already writes a Kubernetes `job.yaml` and a VM provisioning artifact, but nothing applies them. Build only the one you will use, and only with an account to test against.
+7. **Runtime and model pairing.** Tie a runtime to model-tier defaults once item 4 exists.
+- Done when: 1 passes a shared-workspace step on a remote runner with a test; 2 and 3 are verified by a real run; 4 to 7 are each built or recorded as not needed.
+
 ## Order
-1 → 2 → 3 can run in parallel with 5; do 4 after 2, so the tier choices can be judged on real runs.
+1 → 2 → 3 can run in parallel with 5; do 4 after 2, so the tier choices can be judged on real runs. In section 7, do 7.1 first; 7.6 only once you pick a cloud target.
