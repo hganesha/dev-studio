@@ -17,6 +17,8 @@ export const DISPATCH_PROMPTS: PromptId[] = ["dispatch.task-brief", "dispatch.se
  */
 export function renderDispatchBrief(ctx: AgentContextBundle, opts: {
   harness: HarnessId; prompts?: PromptResolver; pins?: Pick<PromptRef, "id" | "revision">[]; bindings?: ResourceBinding[]; retry?: RetryNoteInput | null;
+  /** Text appended after the services note: the skills note for bundled skills (packages/skills). Empty or absent leaves the brief unchanged. */
+  extraNote?: string;
 }): RenderedBrief {
   const resolver = opts.prompts ?? promptRegistry();
   const partials = resolver.partials();
@@ -24,7 +26,7 @@ export function renderDispatchBrief(ctx: AgentContextBundle, opts: {
   const render = (id: PromptId, view: object) => renderTemplate(resolved[id].body, view, partials);
   const retryNote = opts.retry ? render("dispatch.retry-note", retryNoteView(opts.retry)).trimEnd() || null : null;
   const services = render("dispatch.services-note", servicesNoteView(opts.bindings ?? []));
-  const brief = (reportDelivery: "file" | "reply") => render("dispatch.task-brief", taskBriefView(ctx, { reportDelivery, retryNote })) + services;
+  const brief = (reportDelivery: "file" | "reply") => render("dispatch.task-brief", taskBriefView(ctx, { reportDelivery, retryNote })) + services + (opts.extraNote ?? "");
   const text = brief("file");
   const launchPrompt = render("dispatch.launch-wrapper", launchWrapperView(text));
   const codexReport = opts.harness === "codex" && ctx.workPackage.spec.output === "report";

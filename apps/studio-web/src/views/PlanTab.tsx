@@ -6,6 +6,7 @@ import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, Field, KV, Seg
 import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { PlanRevisions } from "./PromptVariants";
+import { StepSkills } from "./StepSkills";
 
 export interface Overrides { network?: string; runnerId?: string; harness?: string; briefVariant?: string }
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
@@ -134,6 +135,7 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
         </section>
       </>}
       {wp && <TierSection wp={wp} plan={plan} planId={planId} reload={reload} />}
+      {wp && <StepSkills wp={wp} plan={plan} planId={planId} reload={reload} />}
       {wp && <PublishSection planId={planId} pkgId={pkg.id} reload={reload} />}
       {waitsFor.length > 0 && <p className="muted">Waits for: {waitsFor.join(", ")}</p>}
       {ready && !ready.ready && pkg.state === "Planned" && <div className="warnbox">{ready.reasons.map((r: string) => <div key={r}>{r}</div>)}</div>}
