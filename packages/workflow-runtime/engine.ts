@@ -22,6 +22,7 @@ import type { WorkspaceManager } from "../workspace-manager/workspace.ts";
 import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
+import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -42,6 +43,9 @@ export interface EngineDeps {
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
   /** Prompt revisions (the Studio overlay); the seeds in git when absent. */
   prompts?: PromptResolver;
+  // wave1-B: the tier table a task inherits from its repository, project and Studio workspace (apps/control-plane/src/scope.ts)
+  scopedTiers?: (initiativeId: string) => { table: ModelTierTable;
+    sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
 }
 
 /**
@@ -279,9 +283,13 @@ export class WorkflowEngine {
     const environment = placement?.environmentId ? settings.environments?.[placement.environmentId] : undefined;
     const layers: TierLayer[] = placement ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
       ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
-    const choice = resolveTierAt(settings.modelTiers, layers, ex.harness, tier, pinned);
+    // wave1-B: the task's scoped table stands in for the Settings table (it already includes it); runner and environment defaults still win
+    const scoped = this.d.scopedTiers?.(ex.initiativeId);
+    const choice = resolveTierAt(scoped?.table ?? settings.modelTiers, layers, ex.harness, tier, pinned);
+    const from = choice.source === "table" ? scoped?.sourceOf(ex.harness, tier) : undefined; // wave1-B
     this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),
-      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: choice.source, ...(choice.sourceId && { sourceId: choice.sourceId }) }; });
+      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: from?.source ?? choice.source,
+      ...((from?.id ?? choice.sourceId) && { sourceId: from?.id ?? choice.sourceId }) }; });
     const copy = structuredClone(wp);
     delete copy.spec.execution.model; delete copy.spec.execution.effort;
     if (choice.model) copy.spec.execution.model = choice.model;

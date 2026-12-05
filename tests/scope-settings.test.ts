@@ -1,0 +1,228 @@
+import { DATA } from "./helpers.ts";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import Fastify from "fastify";
+import { createPlatform, type Platform } from "../apps/control-plane/src/platform.ts";
+import { registerRoutes } from "../apps/control-plane/src/routes.ts";
+import { OperationalStore } from "../packages/persistence/store.ts";
+import { approvedPlanDigest } from "../packages/planning-engine/supervisor.ts";
+import { DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID } from "../packages/contracts/index.ts";
+import type { PlanProposer, PlanProposerInput } from "../packages/planning-engine/plan-proposer.ts";
+
+/**
+ * Wave 1, track B2: Studio workspaces, projects and effective settings. A setting resolves from the task's explicit choice,
+ * then its repository, project, workspace, the installation and the shipped seed; writes are guarded by revisions.
+ */
+const human = { type: "human", identity: "tester" } as const;
+
+/** Records what the planner was asked and declines, so the plan falls back to one step without a model. */
+class RecordingProposer implements PlanProposer {
+  calls: PlanProposerInput[] = [];
+  async propose(input: PlanProposerInput): Promise<{ raw: unknown; via: string }> { this.calls.push(input); throw new Error("no model in this test"); }
+}
+
+async function serve(p: Platform) {
+  const app = Fastify();
+  await registerRoutes(app, p);
+  const call = async (method: "GET" | "POST" | "PUT" | "DELETE", url: string, payload?: unknown) => {
+    const res = await app.inject({ method, url, ...(payload !== undefined && { payload: payload as object }) });
+    return { status: res.statusCode, body: res.body ? res.json<any>() : undefined };
+  };
+  return { app, call };
+}
+
+/** Names a variant of a prompt: a saved copy of its active revision. */
+function variant(p: Platform, id: "planning.decompose" | "dispatch.task-brief", name: string) {
+  const active = p.prompts.resolve(id);
+  const saved = p.prompts.save(id, { body: active.body, params: active.params, note: `${name} variant` }, human);
+  p.prompts.setVariant(id, name, saved.revision, human);
+}
+
+test("legacy data migrates into the default workspace and project, and approved plans keep their digests", async () => {
+  const dir = join(DATA, "legacy");
+  const before = await createPlatform({ dataDir: dir, reconcile: false });
+  const [repo] = await before.bootstrapFixtures(["node-service"]);
+  const ini = await before.createInitiative("Legacy task", "Demo", [repo.id], "demo");
+  const plan = await before.planInitiative(ini.id);
+  before.approvePlan(plan.id, "approver");
+
+  // the file as an older Studio wrote it: no workspaces, no projects, tasks without a project
+  const file = join(dir, "operational.json");
+  const raw = JSON.parse(readFileSync(file, "utf8"));
+  delete raw.studioWorkspaces; delete raw.projects; delete raw.repositorySettings; delete raw.settings.installation;
+  for (const task of Object.values<any>(raw.initiatives)) delete task.projectId;
+  writeFileSync(file, JSON.stringify(raw));
+
+  const store = new OperationalStore(dir);
+  assert.equal(store.state.studioWorkspaces[DEFAULT_STUDIO_WORKSPACE_ID]?.id, "default");
+  const project = store.state.projects[DEFAULT_PROJECT_ID];
+  assert.equal(project.studioWorkspaceId, DEFAULT_STUDIO_WORKSPACE_ID);
+  assert.deepEqual(project.repositoryIds, [repo.id], "every registered repository joins the default project");
+  assert.equal(store.state.initiatives[ini.id].projectId, undefined, "legacy tasks are read as default, not rewritten");
+  const legacy = store.state.plans[plan.id];
+  assert.equal(approvedPlanDigest(legacy), legacy.approvedDigest, "the approved plan digest is unchanged");
+
+  const after = await createPlatform({ dataDir: dir, reconcile: false });
+  const { app, call } = await serve(after);
+  try {
+    const effective = await call("GET", `/api/effective-settings?initiativeId=${ini.id}`);
+    assert.equal(effective.status, 200);
+    assert.deepEqual(effective.body.scope, { studioWorkspaceId: "default", projectId: "default", repositoryIds: [repo.id], initiativeId: ini.id });
+    assert.equal(effective.body.settings.decompose.source, "seed");
+    assert.equal(effective.body.settings.decompose.value, false);
+    assert.equal(effective.body.settings.briefVariant.value, null);
+    const projects = await call("GET", "/api/projects");
+    assert.deepEqual(projects.body.map((p: any) => p.id), ["default"]);
+    assert.deepEqual(projects.body[0].repositories, [{ id: repo.id, name: repo.name }]);
+    // the approved legacy plan is still dispatchable as it was
+    assert.ok(after.engine.readiness(plan.id).some(r => r.ready));
+    const tasks = await call("GET", "/api/initiatives?projectId=default");
+    assert.ok(tasks.body.some((t: any) => t.id === ini.id), "a legacy task is listed under the default project");
+  } finally {
+    await app.close();
+  }
+});
+
+test("after a restart one project's choices still apply and another project's defaults stay isolated", async () => {
+  const dir = join(DATA, "restart");
+  const proposer = new RecordingProposer();
+  let studio = await createPlatform({ dataDir: dir, reconcile: false, planProposer: proposer });
+  const [repo] = await studio.bootstrapFixtures(["node-service"]);
+  variant(studio, "planning.decompose", "wide");
+  variant(studio, "dispatch.task-brief", "terse");
+  let { app, call } = await serve(studio);
+  // the same repository in two projects: only the project decides
+  assert.equal((await call("POST", "/api/projects", { id: "alpha", name: "Alpha", repositoryIds: [repo.id] })).status, 201);
+  assert.equal((await call("POST", "/api/projects", { id: "beta", name: "Beta", repositoryIds: [repo.id] })).status, 201);
+  assert.equal((await call("POST", "/api/projects", { id: "gamma", name: "alpha" })).status, 409, "project names are unique in a workspace");
+  const saved = await call("PUT", "/api/scopes/project/alpha/settings", { revision: 0,
+    set: { decompose: true, planningVariant: "wide", briefVariant: "terse", modelTiers: { fixture: { high: { model: "alpha-large" } } } } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.revision, 1);
+  assert.equal((await call("PUT", "/api/scopes/project/alpha/settings", { revision: 1, set: { briefVariant: "no-such-variant" } })).status, 400);
+  await app.close();
+
+  // restart: a new controller over the same data directory
+  studio = await createPlatform({ dataDir: dir, reconcile: false, planProposer: proposer });
+  ({ app, call } = await serve(studio));
+  try {
+    const alpha = (await call("GET", "/api/effective-settings?projectId=alpha")).body;
+    const beta = (await call("GET", "/api/effective-settings?projectId=beta")).body;
+    assert.deepEqual([alpha.settings.decompose.value, alpha.settings.decompose.source, alpha.settings.decompose.sourceId, alpha.settings.decompose.revision],
+      [true, "project", "alpha", "project:alpha:1"]);
+    assert.equal(alpha.settings.decompose.inherited.source, "seed");
+    assert.equal(alpha.settings.planningVariant.value, "wide");
+    assert.equal(alpha.settings.briefVariant.value, "terse");
+    assert.equal(alpha.settings.modelTiers.source, "project");
+    assert.equal(alpha.settings.modelTiers.value.fixture.high.model, "alpha-large");
+    assert.deepEqual([beta.settings.decompose.value, beta.settings.decompose.source], [false, "seed"]);
+    assert.deepEqual([beta.settings.planningVariant.value, beta.settings.briefVariant.value], [null, null]);
+    assert.equal(beta.settings.modelTiers.source, "seed");
+    assert.notEqual(beta.settings.modelTiers.value.fixture.high?.model, "alpha-large");
+
+    const make = async (projectId: string, extra: object = {}) => {
+      const res = await call("POST", "/api/initiatives", { title: `Task in ${projectId}`, objective: "Add a farewell helper", repositoryIds: [repo.id], workflow: "feature", projectId, ...extra });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      return res.body;
+    };
+    const inAlpha = await make("alpha"), inBeta = await make("beta");
+    assert.equal(inAlpha.projectId, "alpha");
+    assert.equal(inAlpha.decompose, undefined, "an inherited default is not copied onto the task");
+
+    // planning: alpha's task is broken into steps with alpha's planning variant; beta's is planned as one step
+    const planA = (await call("POST", `/api/initiatives/${inAlpha.id}/plan`, {})).body;
+    assert.equal(proposer.calls.length, 1, "only the alpha task asked the planner to split it");
+    assert.equal(planA.promptVariant, "wide");
+    const planB = (await call("POST", `/api/initiatives/${inBeta.id}/plan`, {})).body;
+    assert.equal(proposer.calls.length, 1);
+    assert.equal(planB.promptVariant, undefined);
+
+    // dispatch: alpha's steps get alpha's brief variant and tier table; beta's get neither
+    assert.equal(studio.briefChoice(undefined, planA.id)?.variant, "terse");
+    assert.equal(studio.briefChoice(undefined, planB.id), undefined);
+    assert.equal(studio.briefChoice("terse", planB.id)?.variant, "terse", "an explicit choice still applies anywhere");
+    const tiersA = studio.scope.tierTableFor(inAlpha.id)!, tiersB = studio.scope.tierTableFor(inBeta.id)!;
+    assert.equal(tiersA.table.fixture?.high?.model, "alpha-large");
+    assert.deepEqual(tiersA.sourceOf("fixture", "high"), { source: "project", id: "alpha" });
+    assert.notEqual(tiersB.table.fixture?.high?.model, "alpha-large");
+    assert.equal(tiersB.sourceOf("fixture", "high"), undefined);
+
+    // an explicit task choice beats the project default, and says what it overrides
+    const explicit = await make("alpha", { decompose: false });
+    const forTask = (await call("GET", `/api/effective-settings?initiativeId=${explicit.id}`)).body;
+    assert.deepEqual([forTask.settings.decompose.value, forTask.settings.decompose.source], [false, "task"]);
+    assert.deepEqual([forTask.settings.decompose.inherited.value, forTask.settings.decompose.inherited.source], [true, "project"]);
+
+    // a repository default sits between the task and the project
+    const repoWrite = await call("PUT", `/api/scopes/repository/${repo.id}/settings`, { revision: 0, set: { briefVariant: "terse" } });
+    assert.equal(repoWrite.status, 200);
+    const withRepo = (await call("GET", `/api/effective-settings?initiativeId=${inBeta.id}`)).body;
+    assert.deepEqual([withRepo.settings.briefVariant.value, withRepo.settings.briefVariant.source], ["terse", "repository"]);
+
+    // the Work list filter
+    const listed = (await call("GET", "/api/initiatives?projectId=beta")).body.map((t: any) => t.id);
+    assert.deepEqual(listed, [inBeta.id]);
+    const summaries = (await call("GET", "/api/summaries?projectId=alpha")).body.map((s: any) => s.initiativeId).sort();
+    assert.deepEqual(summaries, [inAlpha.id, explicit.id].sort());
+  } finally {
+    await app.close();
+  }
+});
+
+test("a stale write is rejected with the current value, and a policy lock holds against narrower scopes", async () => {
+  const dir = join(DATA, "stale");
+  const studio = await createPlatform({ dataDir: dir, reconcile: false });
+  const [repo] = await studio.bootstrapFixtures(["node-service"]);
+  const { app, call } = await serve(studio);
+  try {
+    assert.equal((await call("POST", "/api/projects", { id: "beta", name: "Beta", repositoryIds: [repo.id] })).status, 201);
+    const first = await call("PUT", "/api/scopes/project/beta/settings", { revision: 0, set: { decompose: true } });
+    assert.equal(first.status, 200);
+    // a second person saves against the revision they loaded before the first save
+    const stale = await call("PUT", "/api/scopes/project/beta/settings", { revision: 0, set: { decompose: false } });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, "stale-revision");
+    assert.match(stale.body.error, /Reload and compare/);
+    assert.equal(stale.body.current.revision, 1);
+    assert.equal(stale.body.current.defaults.decompose, true, "the response carries the value to compare against");
+    assert.equal(studio.store.state.projects.beta.settings.defaults.decompose, true, "the stale write changed nothing");
+    // clearing goes back to the inherited value
+    const cleared = await call("PUT", "/api/scopes/project/beta/settings", { revision: 1, clear: ["decompose"] });
+    assert.equal(cleared.status, 200);
+    assert.equal((await call("GET", "/api/effective-settings?projectId=beta")).body.settings.decompose.source, "seed");
+
+    // project membership changes are revision-guarded too
+    const project = (await call("GET", "/api/projects/beta")).body;
+    assert.equal((await call("PUT", "/api/projects/beta", { revision: project.revision, name: "Beta team" })).status, 200);
+    const staleProject = await call("PUT", "/api/projects/beta", { revision: project.revision, repositoryIds: [] });
+    assert.equal(staleProject.status, 409);
+    assert.equal(staleProject.body.current.name, "Beta team");
+
+    // the workspace locks decomposition off: the project cannot set it, and a task cannot choose otherwise
+    const workspace = (await call("GET", "/api/scopes/workspace/default/settings")).body;
+    const locked = await call("PUT", "/api/scopes/workspace/default/settings", { revision: workspace.revision, set: { decompose: false },
+      lock: { decompose: "Plans are reviewed as one step" } });
+    assert.equal(locked.status, 200);
+    const beta = (await call("GET", "/api/scopes/project/beta/settings")).body;
+    const refused = await call("PUT", "/api/scopes/project/beta/settings", { revision: beta.revision, set: { decompose: true } });
+    assert.equal(refused.status, 423);
+    assert.equal(refused.body.code, "policy-locked");
+    const effective = (await call("GET", "/api/effective-settings?projectId=beta")).body.settings.decompose;
+    assert.deepEqual([effective.value, effective.source, effective.lock.scope, effective.lock.reason], [false, "workspace", "workspace", "Plans are reviewed as one step"]);
+    const task = await call("POST", "/api/initiatives", { title: "Split me", objective: "Split me", repositoryIds: [repo.id], workflow: "feature", projectId: "beta", decompose: true });
+    assert.equal(task.status, 400);
+    assert.match(task.body.error, /Policy locked/);
+    // a repository in the project, not in the request's project, is refused
+    assert.equal((await call("POST", "/api/projects", { id: "empty", name: "Empty" })).status, 201);
+    const outside = await call("POST", "/api/initiatives", { title: "x", objective: "x", repositoryIds: [repo.id], workflow: "feature", projectId: "empty" });
+    assert.equal(outside.status, 400);
+    assert.match(outside.body.error, /not in project Empty/);
+    // projects with tasks are kept; the default project cannot be removed
+    assert.equal((await call("DELETE", "/api/projects/default")).status, 409);
+    assert.equal((await call("DELETE", "/api/projects/empty")).status, 200);
+  } finally {
+    await app.close();
+  }
+});

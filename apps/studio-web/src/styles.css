@@ -258,6 +258,9 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 .settings-body .page { padding-top: 8px; }
 .settings-body .page-head { margin-bottom: 18px; }
 .embedded-lead { margin: 0; }
+/* Settings → Agents: the tier table and the harness matrix read as one page */
+.agents > .page:first-child { padding-bottom: 8px; }
+.agents .section-h { margin-bottom: 12px; }
 .tier-table td, .tier-table th { vertical-align: middle; }
 .tier-table input { width: 140px; }
 .tier-table select { width: 140px; }

@@ -26,7 +26,7 @@ const RIGHT: Record<string, { label: string; tone: string }> = {
 };
 const list = (xs?: string[]) => (xs?.length ? xs.join(", ") : "none");
 
-function HarnessMatrix({ harnesses }: { harnesses: any[] }) {
+export function HarnessMatrix({ harnesses }: { harnesses: any[] }) {
   return <Card pad={false}>
     <div className="card-body" style={{ paddingBottom: 4 }}>
       <p className="muted">Every harness can resume a run by restoring the portable checkpoint. “Native resume” means the provider continues its own session, which none of the current integrations do. Hover a column heading for what it means. “Approvals” is whether the harness can stop and ask a person.</p>

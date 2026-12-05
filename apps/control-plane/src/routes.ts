@@ -10,6 +10,7 @@ import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
 import { attentionList, deliveryView, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 import { registerPromptRoutes } from "./prompt-routes.ts";
 import { registerEnvironmentRoutes } from "./environment-routes.ts";
+import { registerScopeRoutes } from "./scope-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -36,6 +37,7 @@ const err = (reply: FastifyReply, e: any, code = 400) => reply.code(code).send({
 export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
+  await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
   await registerEnvironmentRoutes(app, p);
 
   // ── overview ──
@@ -50,7 +52,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
 
   // ── repositories ──
   app.get("/api/repositories", async () => Object.values(S().repositories).filter((r) => !r.internal).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
-  app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted }); await p.inspectRepository(repo.id); return repo; }));
+  app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted, projectId: req.body.projectId || undefined }); await p.inspectRepository(repo.id); return repo; }));
   app.post("/api/repositories/:id/inspect", wrap(async (req) => p.inspectRepository(req.params.id)));
   app.get("/api/repositories/:id/source-options", wrap(async (req) => p.repositorySourceOptions(req.params.id, req.query?.branch)));
   app.post("/api/local-folders/browse", wrap(async (req) => p.folders(req.body?.path)));
@@ -103,7 +105,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   // ── initiatives & plans ──
   app.get("/api/initiatives", async () => Object.values(S().initiatives).reverse());
   app.post("/api/initiatives", wrap(async (req) => p.createInitiative(req.body.title, req.body.objective ?? req.body.title,
-    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose)));
+    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose, req.body.projectId)));
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id, { planningVariant: req.body?.planningVariant })
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
@@ -131,10 +133,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/settings/model-tiers", wrap(async () => p.modelTiers()));
   app.put("/api/settings/model-tiers", wrap(async (req) => p.setModelTiers(req.body?.table ?? null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
-  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId, brief: p.briefChoice(req.body.briefVariant) })));
+  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId, brief: p.briefChoice(req.body.briefVariant, req.body.planId) })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {
     const out = [];
-    const brief = p.briefChoice(req.body?.briefVariant);
+    const brief = p.briefChoice(req.body?.briefVariant, req.params.id);
     for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId, brief }).catch((e) => ({ error: e.message, packageId: r.packageId })));
     return out;
   }));
@@ -194,7 +196,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     req.raw.on("close", () => { p.ledger.off("event", on); clearInterval(ka); });
   };
   app.get("/api/executions/:id/events", (req: any, reply) => sse(req, reply, (e) => e.executionId === req.params.id, p.ledger.query({ executionId: req.params.id })));
-  app.get("/api/events/stream", (req: any, reply) => sse(req, reply, () => true, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 })));
+  app.get("/api/events/stream", (req: any, reply) => {
+    const visible = p.scope.eventVisible(req.studioIdentity); // only events of the identity's Studio workspaces
+    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 }).filter(visible));
+  });
   app.get("/api/events", async (req: any) => ({ catalog: EVENT_CATALOG, events: p.ledger.query({ limit: Number(req.query.limit ?? 300), type: req.query.type, initiativeId: req.query.initiativeId }) }));
 
   // ── integration & delivery ──

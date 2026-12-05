@@ -274,7 +274,9 @@ export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<Complexity
  * it landed on, the defaults of the environment (a runtime, optionally narrowed to one runner pool) it landed in, then the
  * tier table in Settings (or its built-in defaults).
  */
-export type ModelTierSource = "package" | "runner" | "environment" | "table";
+export type ModelTierSource = "package" | "runner" | "environment" | "table"
+  /** wave1-B: the table came from the task's repository, project or Studio workspace defaults (scoped settings) */
+  | "repository" | "project" | "workspace";
 
 /**
  * A named place where work runs: one runtime, optionally narrowed to one runner pool. A step lands in the environment that
@@ -327,7 +329,8 @@ export interface Initiative {
   decompose?: boolean;
   workflow?: Workflow;
   checks?: WorkflowChecks;
-  rkp?: RkpOptions;
+  /** `null` is an explicit "do not study the code", which overrides a project or workspace default */
+  rkp?: RkpOptions | null;
   sources?: Record<string, TaskSource>;
   target?: TaskTarget;
   id: string;
@@ -337,6 +340,81 @@ export interface Initiative {
   createdAt: string;
   status: "draft" | "planned" | "approved" | "executing" | "delivered" | "cancelled";
   planId?: string;
+  /** The project this task belongs to. Records made before projects existed have none and resolve to `DEFAULT_PROJECT_ID`. */
+  projectId?: string;
+}
+
+// ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────
+/**
+ * A Studio workspace owns projects, access and integration bindings. It is a control-plane scope, not an execution
+ * checkout: `ExecutionAttempt.workspaceId` already names the isolated checkout of an attempt, so scope records use
+ * `studioWorkspaceId`. The local edition starts with one workspace and one project, both with id "default"; records made
+ * before scopes existed belong to them.
+ */
+export const DEFAULT_STUDIO_WORKSPACE_ID = "default";
+export const DEFAULT_PROJECT_ID = "default";
+
+/** The settings that resolve through scopes, most specific first: task → repository → project → workspace → installation → seed. */
+export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose"] as const;
+export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
+/** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
+export interface ScopedDefaults {
+  /** a named variant of `planning.decompose`; unset means the active revision */
+  planningVariant?: string;
+  /** a named variant of `dispatch.task-brief`; unset means the active revision */
+  briefVariant?: string;
+  modelTiers?: ModelTierTable;
+  rkp?: RkpOptions | null;
+  decompose?: boolean;
+}
+export type SettingScope = "task" | "repository" | "project" | "workspace" | "installation" | "seed";
+/** A broader scope's policy: the key takes that scope's value and narrower scopes (and tasks) cannot change it. */
+export interface SettingLock { reason: string; by: string; at: string }
+/** Who last changed a scope's defaults; `revision` guards writes (a stale revision is rejected for reload-and-compare). */
+export interface ScopedSettingsRecord {
+  defaults: ScopedDefaults;
+  locks?: Partial<Record<ScopedSettingKey, SettingLock>>;
+  revision: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface StudioWorkspace {
+  id: string;
+  name: string;
+  createdAt: string;
+  createdBy: string;
+  settings: ScopedSettingsRecord;
+}
+
+/** A named, ordered set of repositories inside one Studio workspace, with defaults for the tasks made in it. */
+export interface Project {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  /** member repositories, in the order a person arranged them */
+  repositoryIds: string[];
+  createdAt: string;
+  createdBy: string;
+  /** guards changes to the name and membership */
+  revision: number;
+  settings: ScopedSettingsRecord;
+}
+
+/** One resolved setting, with where it came from (`GET /api/effective-settings`). */
+export interface EffectiveSetting<T = unknown> {
+  key: ScopedSettingKey;
+  value: T;
+  source: SettingScope;
+  /** the record that supplied it: a repository, project or workspace id, the initiative for "task" */
+  sourceId?: string;
+  /** that record's settings revision ("seed" for the shipped value) */
+  revision: string;
+  lock?: SettingLock & { scope: SettingScope; scopeId: string };
+  /** what the value would be without the most specific layer: shown as the inherited value beside an override */
+  inherited?: { value: T; source: SettingScope; sourceId?: string };
+  /** repositories of one task that disagree on this setting; the first in task order wins */
+  conflicts?: { repositoryId: string; value: T }[];
 }
 
 export interface PlanEvidenceSource {
@@ -1042,4 +1120,5 @@ export const EVENT_CATALOG = [
   "control-plane.operation", "prompt.revision.saved", "prompt.activated", "prompt.variant.named", "prompt.trial.ran", "prompt.seed.exported",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
+  "project.created", "project.updated", "project.deleted", "settings.scope.updated",
 ] as const;

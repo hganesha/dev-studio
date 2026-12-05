@@ -42,6 +42,7 @@ import { SecretStore, defaultSecretsKeyFile, type SecretKind } from "../../../pa
 import { tokenVariable } from "../../../packages/integration-engine/registry.ts";
 import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
+import { createScopeService } from "./scope.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
@@ -64,6 +65,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds);
+  // Studio workspaces, projects and scoped settings (wave 1, B2)
+  const scope = createScopeService({ store, ledger, prompts });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -120,7 +123,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const supervisor = new HeuristicSupervisor(registry);
   const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
-  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts });
+  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+    scopedTiers: id => scope.tierTableFor(id) });
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN), undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
@@ -136,16 +140,18 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   }
 
   // ───────── repository service ─────────
-  async function registerRepository(path: string, name?: string, flags: { readOnly?: boolean; restricted?: boolean } = {}): Promise<Repository> {
+  async function registerRepository(path: string, name?: string, { projectId, ...flags }: { readOnly?: boolean; restricted?: boolean; projectId?: string } = {}): Promise<Repository> {
+    if (projectId !== undefined) scope.project(projectId); // a repository added from a project joins it
     if (!existsSync(path)) throw new Error(`path not found: ${resolve(path)}`);
     const abs = realpathSync(path);
     if (!statSync(abs).isDirectory()) throw new Error("attach a repository or directory");
     const existing = Object.values(store.state.repositories).find((r) => r.path === abs);
-    if (existing) return existing;
+    if (existing) { if (projectId) scope.adoptRepository(existing.id, projectId); return existing; }
     const top = await git(abs, "rev-parse", "--show-toplevel");
     const isGit = top.code === 0 && realpathSync(top.stdout.trim()) === abs;
     const repo: Repository = { id: newId("REPO"), name: name ?? basename(abs), path: abs, kind: isGit ? "git" : "directory", registeredAt: nowIso(), ...flags };
     store.mutate((s) => { s.repositories[repo.id] = repo; });
+    scope.adoptRepository(repo.id, projectId);
     ledger.emitEvent({ eventType: "repository.registered", initiativeId: "-", payload: { repositoryId: repo.id, path: abs, kind: repo.kind } });
     return repo;
   }
@@ -190,12 +196,13 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
 
   // ───────── planning ─────────
   async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
-      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean) {
+      rkpOptions?: RkpOptions | null, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean, requestedProject?: unknown) {
     if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
     if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
     if (decompose !== undefined && typeof decompose !== "boolean") throw new Error("decompose must be true or false");
     validateChecks(checks);
-    const rkp = validateRkpOptions(rkpOptions);
+    // `null` is an explicit "do not study the code", which a project default cannot turn back on
+    const rkp = rkpOptions === null ? null : validateRkpOptions(rkpOptions);
     const { sources, target } = taskSelections(requestedSources, requestedTarget, repositoryIds);
     if (rkp && (workflow === "bootstrap" || workflow === "demo")) throw new Error("RKP analysis requires a brownfield workflow");
     if (workflow === "demo" && (Object.keys(sources ?? {}).length || target)) throw new Error("the conformance demo uses its fixture source and destination");
@@ -204,8 +211,13 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
       throw new Error("verification inputs must reference repositories in this initiative");
     }
-    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target, ...decompose ? { decompose } : {},
-      repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const };
+    const projectId = scope.projectForTask(repositoryIds, requestedProject);
+    const choices = { projectId, repositoryIds: [...new Set(repositoryIds)] };
+    scope.assertTaskChoice(choices, "decompose", decompose);
+    scope.assertTaskChoice(choices, "rkp", rkp);
+    // an explicit choice (either way) is kept so it wins over the project's default; left out, the task inherits it
+    const ini: Initiative = { id: newId("INIT"), title, objective, workflow, checks, ...rkp !== undefined && { rkp }, sources, target, ...decompose !== undefined ? { decompose } : {},
+      repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const, projectId };
     store.mutate((s) => { s.initiatives[ini.id] = ini; });
     return ini;
   }
@@ -230,9 +242,14 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
    * active revision (docs/prompt-plan.md §4.5); the plan records it, so plans made with different variants can be compared.
    */
   async function planInitiative(initiativeId: string, by?: string, opts: { planningVariant?: string } = {}) {
-    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
-    const variant = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
-    if (variant && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
+    const stored = store.state.initiatives[initiativeId]; if (!stored) throw new Error("unknown initiative");
+    const ini = scopedInitiative(stored);
+    const explicit = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
+    if (explicit && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
+    if (explicit) scope.assertTaskChoice({ initiativeId }, "planningVariant", explicit);
+    // no explicit variant: the repository's, project's or workspace's default, if one is set (else the active revision)
+    const inherited = !explicit && ini.decompose ? scope.value({ initiativeId }, "planningVariant").value ?? undefined : undefined;
+    const variant = explicit ?? inherited;
     const planning = variant ? { prompt: prompts.pick("planning.decompose", variant), variant } : undefined;
     const repos = await planningRepositories(ini);
     const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability(), planning });
@@ -266,7 +283,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
         }
       }
     }
-    return publishPlan(ini, proposed);
+    return publishPlan(stored, proposed); // the stored task (the plan id and status land on it), not the copy with inherited settings
   }
 
   /**
@@ -275,7 +292,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
    * changes. `harness` limits the planner to that agent; otherwise it picks as it does for a real plan.
    */
   async function trialPlanning(initiativeId: string, prompt: ResolvedPrompt, harness?: string) {
-    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    const stored = store.state.initiatives[initiativeId]; if (!stored) throw new Error("unknown initiative");
+    const ini = scopedInitiative(stored);
     const repos = await planningRepositories(ini);
     const availability = await harnessAvailability();
     if (harness) {
@@ -291,10 +309,29 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return (await decomposer.planningInput({ initiative: ini, repos: await planningRepositories(ini), availability: {} as Record<HarnessId, HarnessCapabilities> })).planningInput;
   }
 
-  /** The task-brief revision a dispatch uses when a named variant is chosen (docs/prompt-plan.md §4.5). */
-  function briefChoice(variant: unknown) {
-    if (typeof variant !== "string" || !variant.trim()) return undefined;
+  /**
+   * The task-brief revision a dispatch uses when a named variant is chosen (docs/prompt-plan.md §4.5). With no explicit
+   * choice, the variant the plan's task inherits from its repository, project or workspace, if any.
+   */
+  function briefChoice(variant: unknown, planId?: unknown) {
+    const initiativeId = typeof planId === "string" ? store.state.plans[planId]?.initiativeId : undefined;
+    if (typeof variant !== "string" || !variant.trim()) {
+      const inherited = initiativeId ? scope.value({ initiativeId }, "briefVariant").value : undefined;
+      return inherited ? { revision: prompts.pick("dispatch.task-brief", inherited).revision, variant: inherited } : undefined;
+    }
+    if (initiativeId) scope.assertTaskChoice({ initiativeId }, "briefVariant", variant.trim());
     return { revision: prompts.pick("dispatch.task-brief", variant.trim()).revision, variant: variant.trim() };
+  }
+
+  /**
+   * A task with the settings it inherits filled in (decomposition and repository study), for planning. Only what the task
+   * left out is inherited; the stored task keeps exactly what the person chose.
+   */
+  function scopedInitiative(ini: Initiative): Initiative {
+    const decompose = scope.value({ initiativeId: ini.id }, "decompose").value === true;
+    const rkp = ini.workflow === "bootstrap" || ini.workflow === "demo" ? undefined : scope.value({ initiativeId: ini.id }, "rkp").value ?? undefined;
+    const { decompose: _d, rkp: _r, ...rest } = ini;
+    return { ...rest, ...decompose && { decompose }, ...rkp && { rkp } };
   }
 
   function publishPlan(ini: Initiative, proposed: Parameters<typeof finalizePlan>[0], by?: string) {
@@ -408,13 +445,14 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   function setModelTiers(raw: unknown, by = "studio-user") {
     const table = raw === null ? {} : validateTierTable(raw);
     store.mutate(s => { s.settings = { ...s.settings, modelTiers: table }; });
+    scope.touchInstallation(by);
     ledger.emitEvent({ eventType: "settings.model_tiers.updated", initiativeId: "-", actor: { type: "human", identity: by }, payload: { harnesses: Object.keys(table) } });
     return modelTiers();
   }
   /** What each step's agent would run with on its planned harness, for the plan view. */
   function plannedTiers(planId: string) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
-    const table = effectiveTierTable(store.state.settings?.modelTiers);
+    const table = effectiveTierTable(scope.tierTableFor(plan.initiativeId)?.table ?? store.state.settings?.modelTiers);
     return Object.fromEntries(plan.packages.map(w => [w.metadata.id, { harness: w.spec.execution.preferredHarness,
       ...resolveTier(table, w.spec.execution.preferredHarness, w.spec.complexity?.level ?? "medium", { model: w.spec.execution.model, effort: w.spec.execution.effort }) }]));
   }
@@ -568,7 +606,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
