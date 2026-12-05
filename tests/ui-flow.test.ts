@@ -214,7 +214,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(tab("Projects and repositories"));
     for (const label of ["Prompts", "Agents", "Environments", "Registry and scanners", "Connections", "Governance"]) await see(tab(label));
     await tab("Connections").click();
-    await see(page.getByText(/GitHub App installations and the credential references Studio uses will appear here/));
+    await see(page.getByText("Register a GitHub App", { exact: true }));
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
