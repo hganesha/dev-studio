@@ -77,12 +77,12 @@ async function task(registry: { url: string }, names = ["api"], versions: Record
   const ini = await studio.createInitiative("Ship new versions", "Release new versions of the packages", ids, "feature");
   const plan = await studio.planInitiative(ini.id);
   const publish = { registry: registry.url, tokenEnv: "DEVSTUDIO_TEST_REGISTRY_TOKEN" };
-  plan.packages.forEach((w: any, i: number) => {
+  for (const [i, w] of plan.packages.entries() as Iterable<[number, any]>) {
     const name = names[i];
-    w.spec.publish = publish;
-    w.spec.scope = { writable: ["package.json", "src/index.js"], protected: [] };
+    w.spec.scope = { writable: ["src/index.js"], protected: [] };
+    await studio.setPublishing(plan.id, w.metadata.id, publish); // adds package.json to the scope and the version check to the acceptance criteria
     fixture(w, [{ path: "package.json", content: manifest(name, versions[name] ?? "1.0.1") }, { path: "src/index.js", content: "export const v = 2;\nexport const health = () => 'ok';\n" }]);
-  });
+  }
   return { studio, paths, ids, ini, plan, branch: `devstudio/delivery/${ini.id.toLowerCase()}` };
 }
 async function runAll(t: Awaited<ReturnType<typeof task>>) {
@@ -211,5 +211,66 @@ test("two packages in one task are published together, last, after both reposito
     assert.equal(group.state, "published", group.detail);
     assert.deepEqual([...registry.docs.keys()].sort(), ["api", "web"]);
     assert.ok(refOf(t.paths.api, t.branch) && refOf(t.paths.web, t.branch));
+  } finally { await registry.close(); }
+});
+
+test("a step that forgets to raise the version fails its own run, with a plain reason, instead of failing at delivery", { timeout: 300_000 }, async () => {
+  const registry = await startRegistry();
+  try {
+    const t = await task(registry, ["api"], { api: "1.0.0" });
+    assert.ok(t.plan.packages[0].spec.acceptance.includes("version_raised"));
+    t.plan.packages[0].spec.execution.maxAttempts = 1;
+    t.studio.approvePlan(t.plan.id);
+    const ex = await t.studio.engine.dispatch(t.plan.id, t.plan.packages[0].metadata.id, { network: "approved-registry" });
+    await waitFor(() => finished(t.studio, ex.executionId), 120_000);
+    const done = t.studio.store.state.executions[ex.executionId];
+    assert.equal(done.state, "Failed");
+    const check = t.studio.artifacts.getJson<any>(done.evidenceRef!).acceptanceValidation.checks.find((c: any) => c.name === "version_raised");
+    assert.equal(check.passed, false);
+    assert.match(check.detail, /package\.json: 1\.0\.0 → 1\.0\.0 \(the version must be raised\)/);
+    assert.equal(registry.docs.size, 0);
+  } finally { await registry.close(); }
+});
+
+test("one step over two repositories can publish just the one that is a package", { timeout: 300_000 }, async () => {
+  const registry = await startRegistry();
+  try {
+    const studio = await createPlatform({ dataDir: DATA, reconcile: false });
+    const apiPath = makeRepo("api"), webPath = makeRepo("web", "1.0.0");
+    const api = await studio.registerRepository(apiPath, "api", {}), web = await studio.registerRepository(webPath, "web", {});
+    await studio.inspectRepository(api.id); await studio.inspectRepository(web.id);
+    const ini = await studio.createInitiative("Health end to end", "Add health to api and show it in web", [api.id, web.id], "feature");
+    const plan = await studio.planInitiative(ini.id);
+    const [a, b] = plan.packages;
+    a.spec.repositories = [{ ...a.spec.repositories[0], dir: "api", verifyCommand: a.spec.verifyCommand }, { ...b.spec.repositories[0], dir: "web", verifyCommand: b.spec.verifyCommand }];
+    a.spec.scope = { writable: ["api/src/index.js", "web/src/status.js"], protected: [] };
+    a.spec.verifyCommand = `(cd 'api' && ${a.spec.repositories[0].verifyCommand}) && (cd 'web' && ${a.spec.repositories[1].verifyCommand})`;
+    plan.packages.splice(1, 1);
+    const publish = { registry: registry.url, tokenEnv: "DEVSTUDIO_TEST_REGISTRY_TOKEN" };
+    await assert.rejects(studio.setPublishing(plan.id, a.metadata.id, publish), /Choose which of this step's repositories/);
+    await studio.setPublishing(plan.id, a.metadata.id, { ...publish, repositories: [api.id] });
+    assert.deepEqual(a.spec.publish?.repositories, [api.id]);
+    assert.ok(a.spec.scope.writable.includes("api/package.json") && !a.spec.scope.writable.includes("web/package.json"));
+    fixture(a, [
+      { path: "api/package.json", content: manifest("api", "1.0.1") },
+      { path: "api/src/index.js", content: "export const health = () => 'ok';\n" },
+      { path: "web/src/status.js", content: "export const status = () => 'ok';\n" },
+    ]);
+    studio.approvePlan(plan.id);
+    const ex = await studio.engine.dispatch(plan.id, a.metadata.id, { network: "approved-registry" });
+    await waitFor(() => finished(studio, ex.executionId), 120_000);
+    const done = studio.store.state.executions[ex.executionId];
+    assert.equal(done.state, "Succeeded", done.error);
+    const check = studio.artifacts.getJson<any>(done.evidenceRef!).acceptanceValidation.checks.find((c: any) => c.name === "version_raised");
+    assert.equal(check.passed, true);
+    assert.equal(check.detail, "api/package.json: 1.0.0 → 1.0.1", "only the repository chosen as a package is checked");
+    const app = Fastify(); await registerRoutes(app, studio);
+    const res = await app.inject({ method: "POST", url: "/api/integration/enqueue", payload: { initiativeId: ini.id } });
+    const batches = res.json<any[]>();
+    assert.equal(batches.length, 2);
+    await waitFor(() => studio.store.state.deliveryGroups[batches[0].groupId]?.state === "published", 120_000);
+    assert.deepEqual([...registry.docs.keys()], ["api"], "web is part of the delivery but is not a package");
+    const info = await studio.publishing(plan.id, a.metadata.id);
+    assert.deepEqual(info.repositories.map(r => [r.name, r.selected]), [["api", true], ["web", false]]);
   } finally { await registry.close(); }
 });

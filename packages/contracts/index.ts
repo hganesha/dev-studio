@@ -216,7 +216,13 @@ export interface WorkPackage {
      * Publish this step's repository as a package once it is delivered (the package.json at its root). The registry is named
      * here and nowhere else; nothing is published without it. The version in package.json must not already exist.
      */
-    publish?: { registry: string; tokenEnv?: string; tag?: string };
+    publish?: {
+      registry: string; tokenEnv?: string; tag?: string;
+      /** For a step over several repositories: which of them are packages. Omitted for a one-repository step. */
+      repositories?: string[];
+      /** Set only while the step runs in a shared workspace: the directories that hold the packages. */
+      dirs?: string[];
+    };
     skills: string[];
     capabilities: string[];
     acceptance: string[];

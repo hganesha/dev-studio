@@ -90,6 +90,17 @@ class FakeGitHub implements PullRequestPublisher {
   openPulls() { return [...this.pulls].filter(([, s]) => s === "open").map(([n]) => n); }
 }
 
+/** The same, with the branch push separate from opening the pull request, as the real publisher does. */
+class StagedGitHub extends FakeGitHub {
+  pushCount = 0; failPushAt?: number;
+  async push(r: { target: { repository: string }; branch: string; head: string }) {
+    const n = ++this.pushCount;
+    this.log.push(`push ${r.target.repository}`);
+    if (n === this.failPushAt) throw new Error("GitHub branch publication failed or delivery head changed");
+    this.branches.set(`${r.target.repository}:${r.branch}`, r.head);
+  }
+}
+
 const groupOf = (t: Task) => Object.values(t.studio.store.state.deliveryGroups).find(g => g.initiativeId === t.ini.id)!;
 const deliveredCount = (t: Task) => Object.values(t.studio.store.state.deliveries).filter(d => d.outcome === "created").length;
 
@@ -432,4 +443,35 @@ test("one repository is delivered exactly as before: no group, one batch", { tim
   assert.equal(studio.store.state.initiatives[ini.id].status, "delivered");
   assert.equal(readFileSync(join(dataDir, "operational.json"), "utf8").includes("\"deliveryGroups\""), true, "the empty collection is persisted");
   await app.close();
+});
+
+test("pull requests open only after every repository's branch is up, so nobody hears about a delivery that falls over", { timeout: 240_000 }, async () => {
+  const ok = await twoRepositoryTask();
+  const github = new StagedGitHub();
+  const group = await engineFor(ok, { publisher: github }).processGroup(ok.ini.id, [ok.apiBatch.id, ok.webBatch.id], "pull-request");
+  assert.equal(group.state, "published", group.detail);
+  assert.deepEqual(github.log, ["push api", "push web", "publish api", "publish web"]);
+  assert.deepEqual(github.openPulls().length, 2);
+  const records = Object.values(ok.studio.store.state.deliveries).filter(d => d.strategy === "pull-request" && d.outcome === "created");
+  assert.ok(records.every(r => r.pullRequest?.number && r.undo?.createdPullRequest === true), "each record carries its pull request");
+
+  // the second branch cannot be pushed: no pull request was ever opened, and the first branch is removed again
+  const failedPush = await twoRepositoryTask();
+  const g2 = new StagedGitHub(); g2.failPushAt = 2;
+  const out = await engineFor(failedPush, { publisher: g2 }).processGroup(failedPush.ini.id, [failedPush.apiBatch.id, failedPush.webBatch.id], "pull-request");
+  assert.equal(out.state, "rolled-back", out.detail);
+  assert.deepEqual(g2.log, ["push api", "push web", "rollback web", "rollback api"]);
+  assert.equal(g2.pulls.size, 0, "no pull request was ever opened");
+  assert.equal(g2.branches.size, 0);
+
+  // a pull request cannot be opened for the second repository: the first is closed and both branches go
+  const failedOpen = await twoRepositoryTask();
+  const g3 = new StagedGitHub(); g3.failPublishAt = 2;
+  const late = await engineFor(failedOpen, { publisher: g3 }).processGroup(failedOpen.ini.id, [failedOpen.apiBatch.id, failedOpen.webBatch.id], "pull-request");
+  assert.equal(late.state, "rolled-back", late.detail);
+  assert.match(late.detail, /^web could not be delivered: could not create draft pull request/);
+  assert.deepEqual(g3.log, ["push api", "push web", "publish api", "publish web", "rollback web", "rollback api"]);
+  assert.deepEqual(g3.openPulls(), []);
+  assert.equal(g3.branches.size, 0);
+  assert.deepEqual(failedOpen.packageStates(), ["IntegrationQueued", "IntegrationQueued"]);
 });

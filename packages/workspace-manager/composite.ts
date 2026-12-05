@@ -117,5 +117,6 @@ export function inSharedWorkspace(wp: WorkPackage, shared: { repositoryId: strin
   scope.protected = [...scope.protected, ...members.filter(m => m.access === "read").map(m => `${m.dir}/**`)];
   const verifyCommand = spansRepositories ? wp.spec.verifyCommand : compositeCommand([{ dir: own.dir, command: wp.spec.verifyCommand }]);
   const checks = !spansRepositories && wp.spec.checks && movableChecks(wp.spec.checks) ? checksInDirectory(wp.spec.checks, own.dir) : wp.spec.checks;
-  return { ...wp, spec: { ...wp.spec, scope, verifyCommand, ...(checks && { checks }), repositories: [{ id: shared.repositoryId, baseline: shared.commit, snapshotId: shared.snapshotId }] } };
+  const publish = wp.spec.publish && { ...wp.spec.publish, dirs: members.filter(m => m.access === "write" && (!wp.spec.publish!.repositories || wp.spec.publish!.repositories.includes(m.repositoryId))).map(m => m.dir) };
+  return { ...wp, spec: { ...wp.spec, scope, verifyCommand, ...(checks && { checks }), ...(publish && { publish }), repositories: [{ id: shared.repositoryId, baseline: shared.commit, snapshotId: shared.snapshotId }] } };
 }

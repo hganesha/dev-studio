@@ -1,6 +1,6 @@
 import type { WorkPackage, VerificationResult } from "../contracts/index.ts";
 import { matchesAny } from "../common/glob.ts";
-import type { ExecResult } from "../common/fsutil.ts";
+import { git, type ExecResult } from "../common/fsutil.ts";
 import type { ArtifactRef } from "../contracts/index.ts";
 import { AUDIT_VERIFIER, FINDINGS_VERIFIER, verifyFindings, type VerifyContext } from "./workflows.ts";
 import { changeVerifiers } from "./comparison.ts";
@@ -40,6 +40,7 @@ const CRITERION_HELP: Record<string, string> = {
   tests_added: "add or update at least one test file (advisory: a warning, not a failure)",
   no_secrets_added: "do not add credentials or private keys",
   contracts_untouched: "do not modify approved contract files",
+  version_raised: "raise the version in package.json to one that has not been published",
 };
 /** One line a person or agent can read to know what a criterion requires. */
 export const describeCriterion = (name: string) => {
@@ -54,6 +55,40 @@ const TEST_FILE = [
 /** Paths touched by a unified diff (the post-image path of each file header). */
 export const changedPaths = (diff: string) => [...diff.matchAll(/^diff --git a\/.+? b\/(.+)$/gm)].map((m) => m[1]);
 export const isTestFile = (path: string) => TEST_FILE.some((p) => p.test(path));
+
+const semver = (text?: string) => {
+  const m = text?.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  return m ? { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] } : undefined;
+};
+/** True when `next` is a later version than `before`. A change of pre-release tag on the same numbers counts as new. */
+export function isLaterVersion(before?: string, next?: string) {
+  const a = semver(before), b = semver(next);
+  if (!b) return false;
+  if (!a) return true;
+  for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return b.core[i] > a.core[i];
+  // same numbers: a release after its pre-release, or a different pre-release tag, is new; a pre-release after the release is not
+  return a.pre !== b.pre && !(a.pre === undefined && b.pre !== undefined);
+}
+
+/** A step that publishes its package has to bring the version forward, or the registry would refuse it at delivery. */
+async function versionRaised(wp: WorkPackage, a: VerifyContext) {
+  const dirs = wp.spec.publish?.dirs?.length ? wp.spec.publish.dirs : ["."];
+  const read = async (commit: string, path: string) => {
+    const shown = await git(a.source, "show", `${commit}:${path}`);
+    if (shown.code) return undefined;
+    try { return (JSON.parse(shown.stdout) as { version?: string }).version; } catch { return undefined; }
+  };
+  const lines: string[] = [];
+  let passed = true;
+  for (const dir of dirs) {
+    const path = dir === "." ? "package.json" : `${dir}/package.json`;
+    const before = await read(a.baseline, path), now = a.candidate ? await read(a.candidate, path) : undefined;
+    const ok = isLaterVersion(before, now);
+    if (!ok) passed = false;
+    lines.push(`${dir === "." ? "package.json" : path}: ${before ?? "none"} → ${now ?? "unreadable"}${ok ? "" : " (the version must be raised)"}`);
+  }
+  return { passed, detail: lines.join("; ") };
+}
 
 /**
  * INT-03 independent verification. Runs in a separate process launched by the verification engine —
@@ -94,6 +129,11 @@ export async function verifyAcceptance(wp: WorkPackage, a: VerifyContext & { dif
       case "contracts_untouched": {
         const touchedContracts = a.diff.includes("+++ b/shared/contracts/");
         checks.push({ name: crit, passed: !touchedContracts, detail: touchedContracts ? "approved contract modified by implementation package" : "no contract files modified (does not check API compatibility)" });
+        break;
+      }
+      case "version_raised": {
+        const result = await versionRaised(wp, a);
+        checks.push({ name: crit, ...result });
         break;
       }
       case AUDIT_VERIFIER:

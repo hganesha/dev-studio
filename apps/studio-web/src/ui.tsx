@@ -177,7 +177,7 @@ export function Disclosure({ summary, children, open }: { summary: React.ReactNo
 
 const CHECK_LABEL: Record<string, string> = {
   tests_pass: "Tests pass", new_tests_pass: "Tests pass", tests_added: "Tests added", no_secrets_added: "No secrets added", no_new_critical_findings: "No secrets added",
-  contracts_untouched: "Contracts untouched", api_contract_conformance: "Contracts untouched", no_scope_violations: "Stayed in scope", build_passes: "Build passes",
+  contracts_untouched: "Contracts untouched", api_contract_conformance: "Contracts untouched", no_scope_violations: "Stayed in scope", build_passes: "Build passes", version_raised: "Version raised",
 };
 /** Plain-language name for a verification criterion; unknown names pass through. */
 export const checkLabel = (name: string) => CHECK_LABEL[name] ?? name;

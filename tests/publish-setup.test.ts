@@ -9,6 +9,7 @@ import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { renderTaskBrief } from "../adapters/harness-common/base.ts";
 import { compileContext } from "../packages/context-compiler/compile.ts";
+import { isLaterVersion, verifyAcceptance } from "../packages/verification-engine/verify.ts";
 
 let counter = 0;
 function makeRepo(name: string, files: Record<string, string>) {
@@ -87,4 +88,42 @@ test("publishing cannot be changed once the plan is approved, and is not offered
 
   const priv = await setup({ "package.json": JSON.stringify({ name: "api", version: "1.0.0", private: true }) }, { test: "true" });
   assert.match((await priv.app.inject({ method: "PUT", url: priv.url, payload: { registry: "https://registry.example.com/" } })).body, /private/);
+});
+
+test("choosing to publish adds the version check to the step, and choosing not to takes it away", async () => {
+  const t = await setup({ "package.json": lib, "src/index.js": "export const v = 1;\n" });
+  await t.app.inject({ method: "PUT", url: t.url, payload: { registry: "https://registry.example.com/" } });
+  assert.ok(t.wp.spec.acceptance.includes("version_raised"));
+  await t.app.inject({ method: "PUT", url: t.url, payload: { registry: "https://registry.example.com/" } });
+  assert.equal(t.wp.spec.acceptance.filter((a: string) => a === "version_raised").length, 1, "choosing twice does not add it twice");
+  await t.app.inject({ method: "DELETE", url: t.url });
+  assert.ok(!t.wp.spec.acceptance.includes("version_raised"));
+});
+
+test("which version counts as raised", () => {
+  assert.equal(isLaterVersion("1.0.0", "1.0.1"), true);
+  assert.equal(isLaterVersion("1.9.9", "2.0.0"), true);
+  assert.equal(isLaterVersion("1.2.3", "1.2.3"), false);
+  assert.equal(isLaterVersion("1.2.3", "1.2.2"), false);
+  assert.equal(isLaterVersion("1.0.0", "1.0.0-beta.1"), false, "a pre-release of the same numbers is not later than the release");
+  assert.equal(isLaterVersion("1.0.0-beta.1", "1.0.0"), true);
+  assert.equal(isLaterVersion("1.0.0-beta.1", "1.0.0-beta.2"), true);
+  assert.equal(isLaterVersion("1.0.0", "next"), false, "not a version");
+  assert.equal(isLaterVersion(undefined, "0.1.0"), true);
+});
+
+test("the version check reads package.json at the start and at the result, in each package's directory", async () => {
+  const dir = makeRepo("shared", { "api/package.json": lib, "web/package.json": JSON.stringify({ name: "web", version: "3.0.0" }) });
+  const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t.test", ...args]).toString().trim();
+  const baseline = git("rev-parse", "HEAD");
+  writeFileSync(join(dir, "api/package.json"), JSON.stringify({ name: "api", version: "1.3.0" }));
+  git("commit", "-qam", "bump api");
+  const candidate = git("rev-parse", "HEAD");
+  const run = async (publish: object) => (await verifyAcceptance({ spec: { acceptance: ["version_raised"], publish } } as any,
+    { source: dir, baseline, candidate, diff: "", scope: { passed: true, checks: [] }, artifacts: {} as any, run: async () => ({ code: 0, stdout: "", stderr: "" }) })).result;
+  const ok = await run({ registry: "https://r.example.com", dirs: ["api"] });
+  assert.deepEqual([ok.passed, ok.checks[0].detail], [true, "api/package.json: 1.2.3 → 1.3.0"]);
+  const both = await run({ registry: "https://r.example.com", dirs: ["api", "web"] });
+  assert.equal(both.passed, false);
+  assert.match(both.checks[0].detail, /web\/package\.json: 3\.0\.0 → 3\.0\.0 \(the version must be raised\)/);
 });

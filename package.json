@@ -13,6 +13,7 @@
     "cli": "tsx apps/control-plane/src/cli.ts",
     "runner": "tsx apps/runner-daemon/src/daemon.ts",
     "demo": "bash scripts/demo-node-service.sh",
+    "live-check": "tsx scripts/live-check.ts",
     "conformance": "node --import tsx --test conformance/*.conformance.ts",
     "dev:web": "vite --config apps/studio-web/vite.config.ts"
   },

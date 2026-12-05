@@ -7,6 +7,12 @@ export interface PullRequestRollback { target: PullRequestTarget; branch: string
   /** Branch head before this publication; absent when the branch did not exist. */ previous?: string; created?: boolean }
 export interface PullRequestPublisher {
   target(repositoryPath: string): Promise<PullRequestTarget>;
+  /**
+   * Put the delivery branch on the remote without opening a pull request. Pushing a branch notifies nobody; opening a pull
+   * request does. A group delivery pushes every repository first and opens the pull requests only once all of them are there.
+   * Optional: without it, `publish` does both at once.
+   */
+  push?(request: { checkout: string; target: PullRequestTarget; branch: string; head: string; expected?: string }): Promise<void>;
   publish(request: { checkout: string; target: PullRequestTarget; branch: string; head: string; expected?: string; title: string }): Promise<PublishedPullRequest>;
   /**
    * Undo a publication: close the draft pull request and delete its branch, or put the branch back to `previous`.
@@ -62,7 +68,7 @@ export class GitHubPublisher implements PullRequestPublisher {
     });
   }
 
-  async publish({ checkout, target, branch, head, expected, title }: Parameters<PullRequestPublisher["publish"]>[0]) {
+  async push({ checkout, target, branch, head, expected }: Parameters<NonNullable<PullRequestPublisher["push"]>>[0]) {
     if (target.base === branch || !/^devstudio\/delivery\/init-[a-z0-9]+$/.test(branch)) {
       throw new Error("pull requests must use a Dev Studio delivery branch");
     }
@@ -86,6 +92,11 @@ export class GitHubPublisher implements PullRequestPublisher {
       const push = await transport(["push", "--quiet", `--force-with-lease=${ref}:${expected ?? ""}`, remote, `${head}:${ref}`]);
       if (push.code) throw new Error("GitHub branch publication failed or delivery head changed");
     }
+  }
+
+  async publish({ checkout, target, branch, head, expected, title }: Parameters<PullRequestPublisher["publish"]>[0]) {
+    await this.push({ checkout, target, branch, head, expected });
+    const token = this.credential();
     const query = new URLSearchParams({ state: "open", head: `${target.owner}:${branch}`, base: target.base });
     const existing = async () => {
       const response = await this.api(target, `/pulls?${query}`, token);

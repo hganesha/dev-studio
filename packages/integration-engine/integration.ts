@@ -267,7 +267,7 @@ export class IntegrationEngine {
         }
         const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path) : undefined;
         delivery = await this.prepareDelivery(batch, scratch, head, base, strategy, branch, target);
-        delivery.package = await this.preparePackage(items.flatMap(i => i.wp.spec.publish ? [i.wp.spec.publish] : []), scratch);
+        delivery.package = await this.preparePackage(items.flatMap(i => i.wp.spec.publish && (!i.wp.spec.publish.repositories || i.wp.spec.publish.repositories.includes(i.repo.id)) ? [i.wp.spec.publish] : []), scratch);
         this.store.mutate(() => {
           batch.state = "validated";
           batch.pendingDelivery = delivery;
@@ -297,9 +297,15 @@ export class IntegrationEngine {
         const prior = delivered.filter(d => d.strategy === "pull-request" &&
           d.pullRequest?.owner === target.owner && d.pullRequest?.repository === target.repository).at(-1);
         remember({ previousRef: prior?.ref?.split("@")[1] });
-        const { created, ...request } = await this.pullRequests!.publish({ checkout: candidate, target, branch, head,
-          expected: prior?.ref?.split("@")[1], title: s.initiatives[batch.initiativeId]?.title ?? "Dev Studio delivery" });
-        this.store.mutate(() => { Object.assign(target, request); delivery!.undo = { ...delivery!.undo, createdPullRequest: created }; });
+        const expected = prior?.ref?.split("@")[1];
+        if (batch.groupId && this.pullRequests!.push) {
+          // in a group only the branch goes up now; the pull request (which notifies people) opens once every repository is in place
+          await this.pullRequests!.push({ checkout: candidate, target, branch, head, expected });
+        } else {
+          const { created, ...request } = await this.pullRequests!.publish({ checkout: candidate, target, branch, head,
+            expected, title: s.initiatives[batch.initiativeId]?.title ?? "Dev Studio delivery" });
+          this.store.mutate(() => { Object.assign(target, request); delivery!.undo = { ...delivery!.undo, createdPullRequest: created }; });
+        }
       }
       step("publish", true, delivery.detail);
       step("deliver", true, delivery.pullRequest?.url ?? delivery.ref ?? delivery.artifact!.uri);
@@ -440,6 +446,16 @@ export class IntegrationEngine {
         }
         this.store.mutate(() => { if (!group.published!.includes(batch.id)) group.published!.push(batch.id); });
       }
+      // pull requests open only now that every repository has its branch: nobody is notified of a delivery that then falls over
+      for (const batch of group.batchIds.map(id => s.batches[id])) {
+        const record = Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created");
+        if (!record?.pullRequest || record.pullRequest.number || batch.state !== "published") continue;
+        try { await this.openPullRequest(batch, record); }
+        catch (error) {
+          const first = (error instanceof Error ? error.message : String(error)).split("\n").find(row => row.trim())?.trim().slice(0, 200) ?? "";
+          return await this.rollbackGroup(group, `${this.repositoryName(batch)} could not be delivered: ${first}.`);
+        }
+      }
       // packages go to the registry last of all: it is the one delivery that cannot be fully taken back
       for (const batch of group.batchIds.map(id => s.batches[id])) {
         const record = Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created");
@@ -524,6 +540,18 @@ export class IntegrationEngine {
         refreshInitiativeDelivery(s, execution.planId);
       }
     });
+  }
+
+  private async openPullRequest(batch: IntegrationBatch, record: DeliveryRecord) {
+    const target = record.pullRequest!;
+    const [branch, head] = record.ref!.split("@");
+    const { created, ...request } = await this.pullRequests!.publish({ checkout: batch.candidatePath!, target, branch, head, expected: record.undo?.previousRef,
+      title: this.store.state.initiatives[batch.initiativeId]?.title ?? "Dev Studio delivery" });
+    this.store.mutate(() => {
+      Object.assign(target, request); record.undo = { ...record.undo, createdPullRequest: created };
+      batch.steps.push({ step: "deliver", ok: true, detail: request.url ?? `pull request #${request.number}`, at: nowIso() });
+    });
+    this.ledger.emitEvent({ eventType: "delivery.pr.created", initiativeId: batch.initiativeId, payload: { batchId: batch.id, head, pullRequest: target } });
   }
 
   /** What to publish for a batch, checked now so that nothing is delivered if the registry would refuse it. */

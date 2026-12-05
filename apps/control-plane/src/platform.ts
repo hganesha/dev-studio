@@ -334,24 +334,37 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
    * Choose, before the plan is approved, whether a step's repository is published as a package when it is delivered.
    * Returns what would be published and whether the credential is available on this server (never its value).
    */
-  async function setPublishing(planId: string, packageId: string, publish: { registry: string; tokenEnv?: string; tag?: string } | null, by = "studio-user") {
+  async function setPublishing(planId: string, packageId: string, publish: { registry: string; tokenEnv?: string; tag?: string; repositories?: string[] } | null, by = "studio-user") {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
     const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
     if (plan.approved) throw new Error("Publishing is chosen before the plan is approved. Make a new plan to change it.");
-    if (wp.spec.repositories.length !== 1) throw new Error("Publishing is set on steps that change one repository");
-    const source = wp.spec.repositories[0];
+    const spans = wp.spec.repositories.length > 1;
+    let chosen: string[] | undefined;
     if (publish) {
       validateTarget(publish);
-      const found = await packageAtBaseline(source.id, source.baseline);
-      if (!found?.name) throw new Error("This repository has no package.json with a name at its root, so there is no package to publish");
-      if (found.private) throw new Error("package.json is marked private, so it cannot be published");
-      if (wp.spec.scope.protected.some(glob => glob === "package.json" || glob === "**")) throw new Error("package.json is off limits for this step, but the step has to raise the version");
+      chosen = spans ? [...new Set(publish.repositories ?? [])] : undefined;
+      if (spans && !chosen!.length) throw new Error("Choose which of this step's repositories are published as packages");
+      for (const source of wp.spec.repositories) {
+        if (spans && !chosen!.includes(source.id)) continue;
+        const name = store.state.repositories[source.id]?.name ?? source.id;
+        const found = await packageAtBaseline(source.id, source.baseline);
+        if (!found?.name) throw new Error(`${name} has no package.json with a name at its root, so there is no package to publish`);
+        if (found.private) throw new Error(`${name}: package.json is marked private, so it cannot be published`);
+      }
+      if (spans && chosen!.some(id => !wp.spec.repositories.some(r => r.id === id))) throw new Error("That repository is not part of this step");
+      if (wp.spec.scope.protected.some(glob => glob === "package.json" || glob === "**" || glob.endsWith("/package.json"))) throw new Error("package.json is off limits for this step, but the step has to raise the version");
     }
     store.mutate(() => {
-      if (!publish) { delete wp.spec.publish; return; }
-      wp.spec.publish = { registry: publish.registry.replace(/\/+$/, ""), ...(publish.tokenEnv && { tokenEnv: publish.tokenEnv }), ...(publish.tag && { tag: publish.tag }) };
-      // the step has to raise the version, so it may change package.json
-      if (!matchesAny("package.json", wp.spec.scope.writable)) wp.spec.scope.writable.push("package.json");
+      if (!publish) {
+        delete wp.spec.publish;
+        wp.spec.acceptance = wp.spec.acceptance.filter(a => a !== "version_raised");
+        return;
+      }
+      wp.spec.publish = { registry: publish.registry.replace(/\/+$/, ""), ...(publish.tokenEnv && { tokenEnv: publish.tokenEnv }), ...(publish.tag && { tag: publish.tag }), ...(chosen && { repositories: chosen }) };
+      // the step has to raise the version, so it may change package.json, and it is not done until it has
+      const dirs = spans ? wp.spec.repositories.filter(r => chosen!.includes(r.id)).map(r => r.dir ? `${r.dir}/package.json` : "package.json") : ["package.json"];
+      for (const path of dirs) if (!matchesAny(path, wp.spec.scope.writable)) wp.spec.scope.writable.push(path);
+      if (!wp.spec.acceptance.includes("version_raised")) wp.spec.acceptance.push("version_raised");
     });
     ledger.emitEvent({ eventType: "plan.package.publishing", initiativeId: plan.initiativeId, workPackageId: packageId, actor: { type: "human", identity: by },
       payload: { planId, registry: publish?.registry ?? null } });
@@ -361,11 +374,16 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   async function publishing(planId: string, packageId: string) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
     const wp = plan.packages.find(w => w.metadata.id === packageId); if (!wp) throw new Error("unknown step");
-    const source = wp.spec.repositories[0];
-    const found = wp.spec.repositories.length === 1 ? await packageAtBaseline(source.id, source.baseline) : undefined;
+    const spans = wp.spec.repositories.length > 1;
+    const repositories = await Promise.all(wp.spec.repositories.map(async source => {
+      const found = await packageAtBaseline(source.id, source.baseline);
+      return { id: source.id, name: store.state.repositories[source.id]?.name ?? source.id, eligible: Boolean(found?.name) && !found?.private,
+        package: found?.name ? { name: found.name, version: found.version } : null,
+        selected: spans ? Boolean(wp.spec.publish?.repositories?.includes(source.id)) : Boolean(wp.spec.publish) };
+    }));
     const tokenEnv = wp.spec.publish?.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
-    return { publish: wp.spec.publish ?? null, eligible: Boolean(found?.name) && !found?.private && wp.spec.repositories.length === 1, editable: !plan.approved,
-      package: found?.name ? { name: found.name, version: found.version } : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]) };
+    return { publish: wp.spec.publish ?? null, spans, repositories, eligible: repositories.some(r => r.eligible), editable: !plan.approved,
+      package: !spans ? repositories[0].package : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]) };
   }
 
   // ───────── conformance fixtures ─────────
