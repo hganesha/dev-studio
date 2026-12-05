@@ -21,7 +21,7 @@ import type { LeaseManager } from "../execution-runtime/lease-manager.ts";
 import type { WorkspaceManager } from "../workspace-manager/workspace.ts";
 import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
-import { renderTaskFile } from "../../adapters/harness-common/base.ts";
+import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -39,6 +39,8 @@ export interface EngineDeps {
   harnesses: Record<HarnessId, CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }>; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
   verifyTree: VerifyTree;
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
+  /** Prompt revisions (the Studio overlay); the seeds in git when absent. */
+  prompts?: PromptResolver;
 }
 
 /**
@@ -369,11 +371,20 @@ export class WorkflowEngine {
     this.emit("environment.provisioned", ex, { runtimeId: runtime.runtimeId, imageId: runtime.imageId, workspace: ws.workspaceId, strategy: ws.strategy });
     this.envTo(env, "Hydrating");
     const policyRef = compiled.policy.id;
-    const { bundle, ref: contextRef } = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
+    const compiledContext = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
+    const contextRef = compiledContext.ref;
+    // The brief is rendered once, here (docs/prompt-plan.md §3.4). A retry or a resume continues an earlier attempt, so it
+    // keeps that attempt's prompt revisions; only a fresh dispatch takes the active ones.
+    const continues = checkpoint ? s.executions[checkpoint.executionId] : undefined;
+    const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins: continues?.promptRefs,
+      bindings: runtime.bindings, retry: this.retryNote(continues) });
+    const bundle = { ...compiledContext.bundle, renderedBrief };
+    const briefRef = this.d.artifacts.put(renderedBrief.text, "text/markdown").uri;
+    this.d.store.mutate(() => { ex.promptRefs = renderedBrief.promptRefs; ex.briefRef = briefRef; });
     // enforce the security boundary BEFORE any repository-controlled code or harness runs (§19)
     const enforcement = await runtimeAdapter.enforce(runtime, { network: compiled.logicalPlan!.security.network, allowPaths: [ws.path], denyPaths: [repo.path], privileged: false, cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB });
     const enfRef = this.d.artifacts.putJson(enforcement);
-    const instructionFiles: Record<string, string> = { "TASK.md": renderTaskFile(bundle, runtime.bindings) };
+    const instructionFiles: Record<string, string> = { "TASK.md": renderedBrief.text };
     if (bundle.repositoryKnowledge) {
       const summary = this.d.artifacts.get(bundle.repositoryKnowledge.summaryRef);
       if (!summary) throw new Error("approved repository knowledge summary is unavailable");
@@ -385,7 +396,8 @@ export class WorkflowEngine {
       instructionFiles[`dependency-${ref.split("/").at(-1)}.json`] = input.toString("utf8");
     }
     await runtimeAdapter.hydrate(runtime, { contextBundle: bundle, instructionFiles });
-    this.emit("environment.hydrated", ex, { contextRef, enforcement: enforcement.boundary, unsupported: enforcement.unsupported }, { artifactRefs: [contextRef, enfRef.uri] });
+    this.emit("environment.hydrated", ex, { contextRef, briefRef, promptRefs: renderedBrief.promptRefs, enforcement: enforcement.boundary, unsupported: enforcement.unsupported },
+      { artifactRefs: [contextRef, briefRef, enfRef.uri] });
 
     // 3 ── readiness
     this.envTo(env, "Verifying");
@@ -519,6 +531,7 @@ export class WorkflowEngine {
       scopeValidation: scope, acceptanceValidation: acc.result,
       resourceUsage: { wallSeconds: Math.round((Date.now() - t0) / 1000), cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB },
       eventLedgerRef: `ledger://${ex.executionId}`,
+      brief: { ref: briefRef, promptRefs: renderedBrief.promptRefs },
     };
     const evRef = this.d.artifacts.putJson(evidence);
     this.d.store.mutate(() => { ex.evidenceRef = evRef.uri; });
@@ -574,6 +587,23 @@ export class WorkflowEngine {
       await this.dispatch(plan.id, wp.metadata.id, { harness: next.harness, checkpointId: ckpt.checkpointId, approvals: next.approvals, network: next.network, runnerId: next.runnerId,
         tier: next.tier, escalated: next.escalated, force: true });
     } else this.wpForce(plan.id, wp.metadata.id, acc.result.passed ? "Failed" : "RepairRequired", cls.rationale);
+  }
+
+  /**
+   * The retry note (dispatch.retry-note) for an attempt that continues one which failed on scope or on its acceptance checks:
+   * read from what that attempt recorded, its failure classification and its evidence. Undefined for anything else.
+   */
+  private retryNote(previous?: ExecutionAttempt): RetryNoteInput | undefined {
+    if (previous?.state !== "Failed") return undefined;
+    const completed = this.d.ledger.query({ executionId: previous.executionId, type: "agent.execution.completed" }).at(-1);
+    const classification = (completed?.payload as { classification?: { kind?: string; rationale?: string } } | undefined)?.classification;
+    if (classification?.kind !== "scope" && classification?.kind !== "implementation") return undefined;
+    const evidence = previous.evidenceRef ? this.d.artifacts.getJson<ExecutionEvidence>(previous.evidenceRef) : null;
+    return {
+      attempt: previous.attempt, kind: classification.kind, rationale: classification.rationale ?? "",
+      outsideScope: evidence?.scopeValidation.checks.filter(c => !c.passed).map(c => `${c.name} (${c.detail})`),
+      failedChecks: evidence?.acceptanceValidation.checks.filter(c => !c.passed && c.name !== "no_scope_violations").map(c => `${c.name}: ${c.detail}`.slice(0, 400)),
+    };
   }
 
   private makeCheckpoint(ex: ExecutionAttempt, wp: WorkPackage, baseline: string, diff: string, lockRef: string, err?: string): PortableCheckpoint {

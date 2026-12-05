@@ -1,6 +1,6 @@
 ---
 id: dispatch.task-brief
-version: 1.0.0
+version: 1.1.0
 description: Task brief every coding agent receives (the CLI prompt and .devstudio/TASK.md), rendered from the context bundle.
 view: taskBrief
 requiredPartials: [brief.scope, brief.deliverable, brief.rules]
@@ -108,6 +108,10 @@ Preview build command: {{build}}
 {{.}}
 {{/items}}
 {{/steering}}
+{{#retryNote}}
+
+{{retryNote}}
+{{/retryNote}}
 
 {{> brief.rules}}
 {{! The brief ends after the rules unless the attempt continues from a checkpoint, so the section closes on its last line. }}

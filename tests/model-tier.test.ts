@@ -127,8 +127,13 @@ test("Claude, Pi and Codex receive the model and effort on their command lines, 
     assert.ok(!plain.some(a => ["--model", "--effort", "--thinking"].includes(a) || a.startsWith("model")), "no tier, no flags");
   }
   assert.deepEqual(claudeTierArgs(undefined), []);
-  const fixture = await fixtureAdapter().prepare(contextWith({ model: "fixture-large", effort: "high" }), runtime);
-  assert.deepEqual(fixture.args.slice(1), ["--model", "fixture-large", "--effort", "high"]);
+  // dispatch renders the brief once and ships it in the bundle; prepare() takes the launch prompt from there
+  const rendered = { ...contextWith({ model: "fixture-large", effort: "high" }), renderedBrief: { launchPrompt: "LAUNCH" } } as unknown as AgentContextBundle;
+  const fixture = await fixtureAdapter().prepare(rendered, runtime);
+  assert.equal(fixture.args[1], "LAUNCH");
+  const viaPrepare = await claudeAdapter().prepare(rendered, runtime);
+  assert.equal(after(viaPrepare.args, "-p"), "LAUNCH"); assert.equal(after(viaPrepare.args, "--model"), "fixture-large", "the tier survives the rendered-brief path");
+  assert.deepEqual(fixture.args.slice(-4), ["--model", "fixture-large", "--effort", "high"], "after the launch prompt");
 });
 
 // ───────── 4. and 5a. retries: one tier up first, then another harness with fresh consent ─────────
@@ -180,6 +185,8 @@ test("a forced failure with the fixture harness escalates one tier before switch
   assert.equal(second.harness, "fixture", "the retry stays on the same harness");
   assert.deepEqual(second.modelTier, { tier: "medium", model: "fixture-medium", effort: "medium", escalated: true }, "one tier up");
   assert.equal(second.dispatchOptions?.tier, "medium");
+  assert.ok(first.promptRefs?.length, "the first attempt recorded its prompt revisions");
+  assert.deepEqual(second.promptRefs, first.promptRefs, "the tier-up retry reuses the prompt revisions of the attempt it continues");
   assert.equal(third.harness, "opencode", "only then does it switch harness");
   assert.equal(third.modelTier?.tier, "medium");
   assert.ok(!third.modelTier?.escalated, "it escalates once, not again");

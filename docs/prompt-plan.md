@@ -215,18 +215,31 @@ Each phase can ship on its own and ends with a check that shows it is done.
 **Phase 0: pin today's output (tests only).**
 Add golden tests that render `planningPrompt` (single, multi, truncated) and `renderTaskBrief` (all of the cases in §4.2) and compare each against a checked-in snapshot.
 *Done when:* the snapshots are committed and `npm test` passes.
+*Status:* done (with phase 1).
 
 **Phase 1: extract to templates, byte-identical.**
 New `packages/prompts/`: the registry (loads the seeds, resolves revisions), the view builders and the Mustache renderer. Move all eight items from §1.1 into `registries/prompts/`. `planningPrompt` and `renderTaskBrief` become thin calls into it. No overlay and no UI yet.
 *Done when:* the phase 0 golden tests pass **unchanged**, and the existing `tests/model-planner`, `multi-repo`, `shared-workspace` and `publish-setup` tests pass.
+*Status:* done. `packages/prompts/` and `registries/prompts/` hold all eight items.
 
 **Phase 2: provenance, and rendering the brief once.**
 `promptRefs` on `ExecutionPlan` and `ExecutionAttempt`. The rendered planning prompt and raw reply are stored as artifacts. The brief is rendered once during Hydrating and carried in the bundle, and `prepare()` on local and remote runners uses it. The services note is included in the CLI prompt. The Plan tab disclosure and an evidence entry show it.
 *Done when:* a plan shows its prompt and reply; a remote-runner test shows TASK.md and the CLI prompt are identical; replaying a stored planning prompt reproduces the request byte for byte.
+*Status:* done; `tests/prompt-provenance.test.ts` covers the checks. How it was built:
+- Plans carry `promptRefs` and `planningArtifacts` (the rendered prompt and the raw reply as content-addressed artifacts). The planner fallback records the prompt with no reply. `GET /api/plans/:id/planner-prompt` serves the Plan tab's "Planner prompt" disclosure.
+- `renderDispatchBrief` (`packages/prompts/dispatch.ts`) renders the brief, services note, launch wrapper, the Codex report suffix and the retry note once on the control plane during Hydrating. The result travels in the bundle as `renderedBrief`. TASK.md, `prepare()` in `harness-common/base.ts`, the Codex App Server and the remote runner's `launch` job all use it. A remote runner refuses a launch job without one, so an older control plane is caught instead of being silently re-rendered. The Codex report suffix is swapped in Codex `prepare()`, not `buildArgs`.
+- Each attempt records the refs of all five dispatch templates, and the brief is stored as an artifact (`briefRef`, shown in the evidence bundle). A retry or checkpoint resume renders with the revisions pinned by the attempt it continues, so editing a prompt mid-run never changes a running package's wording. Only a fresh dispatch resolves the active revision.
+- `dispatch.retry-note` (§4.6) is filled from stored state only: the ledger's failure classification (scope or implementation) and the previous evidence's scope and acceptance checks. The engine retry block is unchanged.
 
 **Phase 3: overlay and API.**
 Overlay persistence, revisions, active pointers, variants, audit, validation (§3.6), the routes in §3.5 and the CLI commands. `DEVSTUDIO_PROMPTS_DIR` override.
 *Done when:* API tests cover save → activate → dispatch-uses-it → revert. Saves with a missing required partial, unknown variable or oversize output are rejected. A non-human identity is refused.
+*Status:* done; `tests/prompt-api.test.ts` covers the checks. How it was built:
+- `PromptStore` (`packages/prompts/store.ts`) keeps the overlay in `<dataDir>/prompts.json`: append-only revisions (revision 0 is the seed), active pointers, named variants and an audit list. A save never activates. Activating revision 0 reverts to the seed. A corrupt file is an error, never a silent revert.
+- Reading (`GET /api/prompts`, `GET /api/prompts/:id`, `GET …/usage`) and `POST …/render` need any authenticated non-runner identity when access control is on. They stay open on the loopback edition without an auth file, like every other route. Saving, activating and naming variants need an approver or admin, and the actor must be a person: agents and runners get 403. Each change is a ledger event (`prompt.revision.saved`, `prompt.activated`, `prompt.variant.named`).
+- `POST …/render` takes a draft body or a saved revision or variant, and a sample (the same contexts as the golden tests, `packages/prompts/samples.ts`) or a stored execution (task brief only).
+- CLI: `npm run cli -- prompts list|show|render|diff`. `DEVSTUDIO_PROMPTS_DIR` replaces seed template files one by one. It refuses unknown files, and partials stay code-owned.
+- Deferred to phase 5: `POST /api/prompts/:id/trial` and the comparison view. `GET /api/prompts/:id/usage` (plans and executions per revision) is already in place for phase 5 to build on.
 
 **Phase 4: Settings → Prompts UI.**
 The list, editor, live preview, variables, diff and history from §4.1–4.2.

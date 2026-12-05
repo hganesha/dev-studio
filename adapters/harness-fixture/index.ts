@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { CliHarnessAdapter, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, launchPrompt, tryJson } from "../harness-common/base.ts";
 import { ROOT } from "../../packages/common/fsutil.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentEvent, HarnessCapabilities, PreflightResult, AgentContextBundle, RuntimeHandle, LaunchSpec, SessionHandle } from "../../packages/contracts/index.ts";
@@ -30,10 +30,11 @@ class FixtureHarnessAdapter extends CliHarnessAdapter {
   async discover(): Promise<HarnessCapabilities> { const c = await super.discover(); return { ...c, version: "1.0.0 (conformance fixture)" }; }
   authStatus(_runtime?: RuntimeHandle) { return { ok: true, detail: "fixture harness requires no model credentials" }; }
   async preflight(l: any, rt: RuntimeHandle): Promise<PreflightResult> { return super.preflight(l, rt); }
+  // Like a CLI harness, the fixture agent gets the launch prompt as an argument (it records it only when its script asks), and the
+  // model tier as flags; it echoes the tier in its session line.
   async prepare(ctx: AgentContextBundle, rt: RuntimeHandle): Promise<LaunchSpec> {
     const { model, effort } = ctx.workPackage.spec.execution;
-    // like a real CLI, the model tier arrives on the command line; the fixture echoes it in its session line
-    return { command: process.execPath, args: [resolve(ROOT, "adapters/harness-fixture/agent.mjs"), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])], env: {}, cwd: rt.workspacePath };
+    return { command: process.execPath, args: [resolve(ROOT, "adapters/harness-fixture/agent.mjs"), launchPrompt(ctx), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])], env: {}, cwd: rt.workspacePath };
   }
   async steer(session: SessionHandle, instruction: string): Promise<void> {
     const s = this.sessions.get(session.sessionId); if (!s) throw new Error("unknown session");

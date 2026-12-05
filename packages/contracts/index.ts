@@ -245,7 +245,9 @@ export interface WorkPackage {
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
-      fixture?: { edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown };
+      fixture?: { edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
+        /** write the launch prompt and TASK.md, as the agent received them, to these files */
+        recordPrompt?: { prompt?: string; task?: string } };
     };
     delivery: { strategy: "integration-queue" | "independent-pr" | "local-commit" | "patch"; approvalRequired: boolean };
     /** optional: a command that validates the package (e.g. "npm test") */
@@ -356,6 +358,31 @@ export interface ExecutionPlan {
   planner: string;
   conflicts: ScopeConflict[];
   contractApprovals?: Record<string, { digest: string; by: string; at: string; artifactRef: string }>;
+  /** Prompt templates the planner used (docs/prompt-plan.md §3.4). Set when a model proposed the plan. */
+  promptRefs?: PromptRef[];
+  /** The rendered planning prompt and the model's raw reply, as content-addressed artifacts. */
+  planningArtifacts?: { prompt: string; reply?: string };
+}
+
+/** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */
+export interface PromptRef { id: string; revision: number; digest: string }
+/**
+ * The task brief, rendered once on the control plane during Hydrating and carried in the context bundle. Harnesses, local
+ * or on a remote runner, use this text instead of rendering the brief again, so TASK.md and the prompt cannot drift apart.
+ */
+export interface RenderedBrief {
+  /** .devstudio/TASK.md: the brief with the isolated-services note */
+  text: string;
+  /** what a CLI harness is started with: `text` inside dispatch.launch-wrapper */
+  launchPrompt: string;
+  /** report workflows on Codex: the brief asking for the report in the final reply (App Server) */
+  replyText?: string;
+  /** report workflows on Codex exec: `launchPrompt` with dispatch.codex-report-suffix */
+  codexReportPrompt?: string;
+  /** dispatch.task-brief */
+  promptRef: PromptRef;
+  /** every dispatch template in force for the attempt */
+  promptRefs: PromptRef[];
 }
 
 export interface ScopeConflict { a: string; b: string; kind: "path" | "protected" | "resource" | "manifest"; detail: string }
@@ -692,6 +719,8 @@ export interface AgentContextBundle {
   executionPolicyRef: string;
   priorCheckpointRef?: string;
   steering?: string[];
+  /** The brief as rendered on the control plane; see RenderedBrief. */
+  renderedBrief?: RenderedBrief;
 }
 
 export interface PreflightResult { ok: boolean; checks: ReadinessResult[] }
@@ -800,6 +829,10 @@ export interface ExecutionAttempt {
    * failed verification. `ignored` says why the harness ran on its own default instead (it takes no model or effort setting).
    */
   modelTier?: { tier: ComplexityLevel; model?: string; effort?: string; escalated?: boolean; ignored?: string };
+  /** Prompt template revisions the attempt used. A retry or resume reuses those of the attempt it continues. */
+  promptRefs?: PromptRef[];
+  /** The rendered task brief (TASK.md), as an artifact. */
+  briefRef?: string;
 }
 
 /** §29 portable checkpoint */
@@ -876,6 +909,8 @@ export interface ExecutionEvidence {
   acceptanceValidation: VerificationResult;
   resourceUsage: ResourceUsage;
   eventLedgerRef: string;
+  /** The task brief the agent received and the prompt revisions that produced it. */
+  brief?: { ref: string; promptRefs: PromptRef[] };
 }
 
 export interface IntegrationBatch {
@@ -968,7 +1003,7 @@ export const EVENT_CATALOG = [
   "delivery.pr.created", "delivery.ci.completed", "delivery.merged",
   // implementation extensions (documented in README §Event catalog)
   "agent.message", "agent.steering.submitted", "environment.expansion.denied", "environment.expansion.failed",
-  "control-plane.operation",
+  "control-plane.operation", "prompt.revision.saved", "prompt.activated", "prompt.variant.named",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
 ] as const;

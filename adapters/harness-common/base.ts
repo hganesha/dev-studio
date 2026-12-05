@@ -28,6 +28,15 @@ export function renderTaskFile(ctx: AgentContextBundle, bindings: ResourceBindin
   return renderTaskBrief(ctx) + renderServicesNote(bindings);
 }
 
+/**
+ * The prompt a CLI harness is started with. Dispatch renders it once on the control plane (`renderedBrief`, see
+ * renderDispatchBrief), so a local or remote harness sends exactly the TASK.md text; rendering here from the seeds is only
+ * for a bundle that was not dispatched, such as a test's.
+ */
+export function launchPrompt(ctx: AgentContextBundle): string {
+  return ctx.renderedBrief?.launchPrompt ?? renderLaunchPrompt(renderTaskBrief(ctx));
+}
+
 /** Credential broker view: only the specific variables a harness needs are forwarded (§32.3). */
 export function brokerCredentials(names: string[]): { env: Record<string, string>; bound: string[] } {
   const env: Record<string, string> = {}, bound: string[] = [];
@@ -100,7 +109,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   }
 
   async prepare(context: AgentContextBundle, runtime: RuntimeHandle): Promise<LaunchSpec> {
-    const prompt = renderLaunchPrompt(renderTaskBrief(context));
+    const prompt = launchPrompt(context);
     const creds = brokerCredentials(this.cfg.credentialEnv);
     return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: creds.env, cwd: runtime.workspacePath };
   }

@@ -25,7 +25,7 @@ import { GitHubPublisher } from "../../../packages/integration-engine/github.ts"
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
-import { HarnessPlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
+import { HarnessPlanProposer, type PlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
 import { DEFAULT_MODEL_TIERS, TIER_SUPPORT, effectiveTierTable, isComplexity, resolveTier, validateTierTable } from "../../../packages/planning-engine/model-tiers.ts";
 import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
@@ -37,11 +37,14 @@ import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts"
 import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
 import { PullRuntimeAdapter } from "../../../adapters/runtime-remote/transport.ts";
 import { RemoteRuntimeAdapter } from "../../../adapters/runtime-remote/index.ts";
+import { PromptStore } from "../../../packages/prompts/index.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
-export async function createPlatform(opts: { dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv } = {}) {
+export async function createPlatform(opts: { dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
+  /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
+  planProposer?: PlanProposer } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -49,6 +52,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const artifacts = new ArtifactStore(dataDir);
   const rkpCompiler = new RkpCompiler(dataDir, artifacts, opts.rkpEnvironment);
   const registry = new ComponentRegistry();
+  // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
+  const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -101,9 +106,9 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
-  const decomposer = new ModelSupervisor(supervisor, new HarnessPlanProposer());
+  const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
-  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id) });
+  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts });
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
   const reconciled = opts.reconcile === false ? [] : await engine.reconcile();
   // a delivery to several repositories that was mid-way when the controller stopped is finished (or its undo is) in the background
@@ -505,7 +510,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

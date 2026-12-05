@@ -93,6 +93,8 @@ export class RunnerWorker {
       case "launch": {
         const harness = this.harnesses[job.input.harness];
         if (!harness) throw new Error("unknown runner harness");
+        // The brief was rendered once on the control plane; a runner never renders prompts itself (docs/prompt-plan.md §3.4).
+        if (!job.input.context?.renderedBrief?.launchPrompt) throw new Error("launch job carries no rendered task brief; update the control plane");
         const spec = await harness.prepare(job.input.context, handle);
         inst.interactive = spec.keepStdinOpen;
         await adapter.launch(handle, spec, (stream, line) => {

@@ -18,7 +18,8 @@ const checkSteer = () => {
 };
 process.on("SIGTERM", () => { emit({ type: "message", text: "cancellation acknowledged" }); process.exit(143); });
 
-const flag = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
+// argv: [node, agent.mjs, <launch prompt>, ...flags]; the model tier flags come after the prompt
+const flag = (name) => { const i = process.argv.indexOf(name, 3); return i > 0 ? process.argv[i + 1] : undefined; };
 const model = flag("--model"), effort = flag("--effort");
 emit({ type: "message", text: `fixture session (model ${model ?? "default"}${effort ? `, effort ${effort}` : ""})` });
 emit({ type: "message", text: `fixture agent starting ${wp.metadata.id}: ${wp.spec.title}` });
@@ -46,6 +47,9 @@ for (const edit of fx.edits ?? []) {
   checkSteer();
   if (fx.crashAfterFirstEdit && !ctx.priorCheckpointRef) { emit({ type: "error", text: "simulated agent crash" }); process.exit(3); }
 }
+// conformance check of what the agent was given: the launch prompt (argv) and TASK.md as this runner sees them
+if (fx.recordPrompt?.prompt) writeFileSync(fx.recordPrompt.prompt, process.argv[2] ?? "");
+if (fx.recordPrompt?.task) writeFileSync(fx.recordPrompt.task, readFileSync(".devstudio/TASK.md", "utf8"));
 if (fx.violateScope) { writeFileSync(fx.violateScope, "// out of scope\n"); emit({ type: "tool.completed", tool: "edit", text: `wrote ${fx.violateScope}` }); }
 if (fx.report) writeFileSync(".devstudio/findings.json", JSON.stringify(fx.report));
 if (wp.spec.verifyCommand) { emit({ type: "tool.started", tool: "shell", text: wp.spec.verifyCommand }); await sleep(delay); emit({ type: "tool.completed", tool: "shell", text: `${wp.spec.verifyCommand} (agent-reported; independent verification follows)` }); }

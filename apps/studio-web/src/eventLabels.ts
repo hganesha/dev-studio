@@ -56,6 +56,9 @@ const LABELS: Record<string, string> = {
   "delivery.group.rolled_back": "Delivery taken back",
   "delivery.group.failed": "Delivery failed",
   "control-plane.operation": "Studio action",
+  "prompt.revision.saved": "Prompt revision saved",
+  "prompt.activated": "Prompt revision activated",
+  "prompt.variant.named": "Prompt variant named",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */
