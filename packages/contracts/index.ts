@@ -362,6 +362,8 @@ export interface ExecutionPlan {
   promptRefs?: PromptRef[];
   /** The rendered planning prompt and the model's raw reply, as content-addressed artifacts. */
   planningArtifacts?: { prompt: string; reply?: string };
+  /** The named planning-prompt variant chosen on Analyse & plan, when not the active revision (docs/prompt-plan.md §4.5). */
+  promptVariant?: string;
 }
 
 /** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */
@@ -823,7 +825,9 @@ export interface ExecutionAttempt {
     upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
-  dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel };
+  dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel;
+    /** the task-brief variant chosen in the Dispatch options (docs/prompt-plan.md §4.5), and the revision it named then */
+    briefVariant?: string; briefRevision?: number };
   /**
    * The model tier this attempt ran on and what reached the harness. `escalated` marks an automatic retry one tier up after a
    * failed verification. `ignored` says why the harness ran on its own default instead (it takes no model or effort setting).
@@ -910,7 +914,7 @@ export interface ExecutionEvidence {
   resourceUsage: ResourceUsage;
   eventLedgerRef: string;
   /** The task brief the agent received and the prompt revisions that produced it. */
-  brief?: { ref: string; promptRefs: PromptRef[] };
+  brief?: { ref: string; promptRefs: PromptRef[]; /** the task-brief variant chosen at dispatch */ variant?: string };
 }
 
 export interface IntegrationBatch {
@@ -1003,7 +1007,7 @@ export const EVENT_CATALOG = [
   "delivery.pr.created", "delivery.ci.completed", "delivery.merged",
   // implementation extensions (documented in README §Event catalog)
   "agent.message", "agent.steering.submitted", "environment.expansion.denied", "environment.expansion.failed",
-  "control-plane.operation", "prompt.revision.saved", "prompt.activated", "prompt.variant.named",
+  "control-plane.operation", "prompt.revision.saved", "prompt.activated", "prompt.variant.named", "prompt.trial.ran", "prompt.seed.exported",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
 ] as const;

@@ -4,6 +4,7 @@ import { nowIso } from "../common/canonical.ts";
 import { PROMPT_IDS, PROMPT_VIEWS, promptRegistry, refOf, type PromptId, type PromptParams, type PromptRegistry, type PromptResolver, type ResolvedPrompt } from "./registry.ts";
 import { partialNames, renderTemplate } from "./render.ts";
 import { samplesFor } from "./samples.ts";
+import { exportSeed } from "./export.ts";
 import { templateProblems, VIEW_VARIABLES } from "./variables.ts";
 
 /**
@@ -30,7 +31,7 @@ export interface PromptRevision {
   seedVersion: string;
 }
 export interface PromptAuditEntry {
-  at: string; promptId: string; action: "save" | "activate" | "revert" | "variant"; revision: number; actor: string; variant?: string;
+  at: string; promptId: string; action: "save" | "activate" | "revert" | "variant" | "export"; revision: number; actor: string; variant?: string;
 }
 export interface PromptState {
   revisions: Record<string, PromptRevision[]>;
@@ -151,6 +152,18 @@ export class PromptStore implements PromptResolver {
     return this.resolve(id, which);
   }
 
+  /**
+   * An unsaved draft, ready to render or to trial. It must pass the same checks as a save, so a trial never sends a prompt
+   * that drops the output contract or a safety rule. Its revision is -1: it is not in the overlay.
+   */
+  draft(id: PromptId, body: unknown, params?: unknown): ResolvedPrompt {
+    const values = params ?? this.resolve(id).params;
+    const problems = validateTemplate(this.registry, id, body, values);
+    if (problems.length) throw new PromptValidationError(problems);
+    return { id, revision: -1, digest: this.registry.digest(body as string, values as PromptParams), body: body as string, params: values as PromptParams,
+      version: this.registry.prompt(id).version };
+  }
+
   private human(actor: PromptActor) {
     if (actor?.type !== "human" || typeof actor.identity !== "string" || !actor.identity.trim()) {
       throw new PromptPermissionError("Prompts are changed by people. Agents and runners may read prompts but not change them.");
@@ -209,6 +222,19 @@ export class PromptStore implements PromptResolver {
     state.audit.push({ at: nowIso(), promptId: id, action: "variant", revision: revision === null ? -1 : revision as number, actor: author, variant: name });
     writeJsonAtomic(this.file, state);
     return { ...variants };
+  }
+
+  /** Writes a saved revision back as the git seed, for a pull request (docs/prompt-plan.md §7 Q1). Needs a person. */
+  exportAsSeed(id: PromptId, revision: unknown, actor: PromptActor, dir?: string) {
+    const author = this.human(actor);
+    const found = Number.isInteger(revision) ? this.revision(id, revision as number) : undefined;
+    if (!found) throw new Error(`${id} has no revision ${String(revision)}`);
+    if (found.revision === 0) throw new Error("revision 0 is already the seed");
+    const written = exportSeed(this.registry, found, dir);
+    const state = this.read();
+    state.audit.push({ at: nowIso(), promptId: id, action: "export", revision: found.revision, actor: author });
+    writeJsonAtomic(this.file, state);
+    return written;
   }
 
   /** One row per prompt for the Studio's list. */

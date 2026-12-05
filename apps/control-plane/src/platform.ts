@@ -37,7 +37,7 @@ import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts"
 import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
 import { PullRuntimeAdapter } from "../../../adapters/runtime-remote/transport.ts";
 import { RemoteRuntimeAdapter } from "../../../adapters/runtime-remote/index.ts";
-import { PromptStore } from "../../../packages/prompts/index.ts";
+import { PromptStore, type ResolvedPrompt } from "../../../packages/prompts/index.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
@@ -194,8 +194,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     store.mutate((s) => { s.initiatives[ini.id] = ini; });
     return ini;
   }
-  async function planInitiative(initiativeId: string, by?: string) {
-    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+  /** Each repository of a task with its profile and a fresh snapshot of the selected branch: what the planner reads. */
+  async function planningRepositories(ini: Initiative) {
     const repos = [];
     for (const rid of ini.repositoryIds) {
       const repo = store.state.repositories[rid];
@@ -207,7 +207,20 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       }
       repos.push({ repo, profile: snapshot.profile ?? profile, snapshot });
     }
-    const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability() });
+    return repos;
+  }
+
+  /**
+   * Makes a plan, or a new plan revision. `planningVariant` picks a named variant of the planning prompt instead of the
+   * active revision (docs/prompt-plan.md §4.5); the plan records it, so plans made with different variants can be compared.
+   */
+  async function planInitiative(initiativeId: string, by?: string, opts: { planningVariant?: string } = {}) {
+    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    const variant = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
+    if (variant && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
+    const planning = variant ? { prompt: prompts.pick("planning.decompose", variant), variant } : undefined;
+    const repos = await planningRepositories(ini);
+    const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability(), planning });
     for (const work of proposed.packages) {
       const source = work.spec.repositories[0];
       const selected = ini.sources?.[source.id];
@@ -239,6 +252,34 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       }
     }
     return publishPlan(ini, proposed);
+  }
+
+  /**
+   * A planning trial (docs/prompt-plan.md §4.3): runs the planner on a task's current snapshot with a draft, a saved
+   * revision or a variant of the planning prompt, and returns what came back. No plan is made and nothing about the task
+   * changes. `harness` limits the planner to that agent; otherwise it picks as it does for a real plan.
+   */
+  async function trialPlanning(initiativeId: string, prompt: ResolvedPrompt, harness?: string) {
+    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    const repos = await planningRepositories(ini);
+    const availability = await harnessAvailability();
+    if (harness) {
+      if (!(harness in availability)) throw new Error(`unknown agent ${harness}`);
+      for (const id of Object.keys(availability) as HarnessId[]) if (id !== harness) delete availability[id];
+    }
+    return decomposer.trial({ initiative: ini, repos, availability }, prompt);
+  }
+
+  /** What the planning prompt renders from for a task, at a fresh snapshot: the Studio's "From a real task" preview. */
+  async function planningInputFor(initiativeId: string) {
+    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    return (await decomposer.planningInput({ initiative: ini, repos: await planningRepositories(ini), availability: {} as Record<HarnessId, HarnessCapabilities> })).planningInput;
+  }
+
+  /** The task-brief revision a dispatch uses when a named variant is chosen (docs/prompt-plan.md §4.5). */
+  function briefChoice(variant: unknown) {
+    if (typeof variant !== "string" || !variant.trim()) return undefined;
+    return { revision: prompts.pick("dispatch.task-brief", variant.trim()).revision, variant: variant.trim() };
   }
 
   function publishPlan(ini: Initiative, proposed: Parameters<typeof finalizePlan>[0], by?: string) {
@@ -519,5 +560,5 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       if (!repo) throw new Error("unknown repository");
       return sourceOptions(repo, branch);
     },
-    createInitiative, planInitiative, revisePlanWithEvidence, approvePlan, setPublishing, publishing, setComplexity, modelTiers, setModelTiers, plannedTiers, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
+    createInitiative, planInitiative, trialPlanning, planningInputFor, briefChoice, revisePlanWithEvidence, approvePlan, setPublishing, publishing, setComplexity, modelTiers, setModelTiers, plannedTiers, approveContract, bootstrapFixtures, runPreviewFixture, gc, run };
 }

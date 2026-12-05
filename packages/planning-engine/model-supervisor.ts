@@ -6,17 +6,43 @@ import { MAX_PACKAGES, parseProposalText, validateProposal, type ProposedPackage
 import { exportNames, type PlanProposer } from "./plan-proposer.ts";
 import { directoryNames } from "../common/names.ts";
 import { compositeCommand } from "../workspace-manager/composite.ts";
-import { promptRegistry, refOf, renderPackageObjective, renderPlanningPrompt, type PromptResolver, type ResolvedPrompt } from "../prompts/index.ts";
+import { promptRegistry, refOf, renderPackageObjective, renderPlanningPrompt, type PlanningInput, type PromptResolver, type ResolvedPrompt } from "../prompts/index.ts";
 
 /** Only workflows that produce changes may be split; review, audit and demo plans are never decomposed. */
 export const DECOMPOSABLE: readonly Workflow[] = ["feature", "fix", "bootstrap", "modernization", "performance", "migration", "conversion"];
 const DEFAULT_TIMEOUT_MS = 300_000;
+/** How long the planner waits for a model: DEVSTUDIO_PLANNER_TIMEOUT_MS, five minutes by default. */
+export const plannerTimeoutMs = () => Number(process.env.DEVSTUDIO_PLANNER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
 
-type PlanInput = Parameters<PiSupervisor["plan"]>[0];
 type PlanOutput = Awaited<ReturnType<PiSupervisor["plan"]>>;
+/**
+ * What to plan. `planning` picks the planning prompt: a saved revision or variant chosen on Analyse & plan (recorded on
+ * the plan), or a draft in a trial. Without it the active revision is used.
+ */
+export type PlanInput = Parameters<PiSupervisor["plan"]>[0] & { planning?: { prompt: ResolvedPrompt; variant?: string } };
 
 /** What the planner was asked and answered, kept with the plan whether or not the proposal was used. */
-interface PlanningRecord { prompt?: string; reply?: string; promptRefs: PromptRef[] }
+interface PlanningRecord { prompt?: string; reply?: string; promptRefs: PromptRef[]; via?: string; rejected?: string }
+
+/**
+ * The outcome of a planning trial (docs/prompt-plan.md §4.3): what was sent, what came back, whether the reply passed
+ * validation and, if it did, the packages and layers it would make. Nothing of it is stored as a plan.
+ */
+export interface PlanningTrial {
+  ok: boolean;
+  /** why there are no packages: the reply was rejected, the model failed, or this request is not split into steps */
+  reason?: string;
+  /** "rejected" when validateProposal refused the reply; "model" when no usable reply came back; "not-split" before any prompt */
+  failure?: "rejected" | "model" | "not-split";
+  prompt: string | null;
+  reply: string | null;
+  via: string | null;
+  promptRef: PromptRef | null;
+  packages: WorkPackage[];
+  layers: string[][];
+  decisions: string[];
+  durationMs: number;
+}
 
 const filePaths = async (snapshot: RepositorySnapshot) => (await checkedGit(snapshot.sourcePath!, "ls-tree", "-r", "--name-only", snapshot.commitSha))
   .split("\n").filter(path => path && !path.startsWith(".devstudio/"));
@@ -43,18 +69,39 @@ export class ModelSupervisor implements PiSupervisor {
     const heuristic = await this.base.plan(input); // configuration errors still throw, exactly as without decomposition
     if (!input.initiative.decompose) return heuristic;
     const record: PlanningRecord = { promptRefs: [] };
+    const variant = input.planning?.variant;
     try {
-      return this.provenance(await this.decompose(input, heuristic, record), record);
+      return this.provenance(await this.decompose(input, heuristic, record), record, variant);
     } catch (error) {
-      return this.provenance(this.fallback(heuristic, error instanceof Error ? error.message : String(error)), record);
+      return this.provenance(this.fallback(heuristic, error instanceof Error ? error.message : String(error)), record, variant);
+    }
+  }
+
+  /**
+   * Runs the planner once with the given planning prompt and reports the outcome instead of making a plan: the rendered
+   * prompt, the raw reply, the validation result and the packages and layers it would produce. The proposer, its sandbox
+   * and the timeout are the same as for a real plan; nothing is written anywhere.
+   */
+  async trial(input: Parameters<PiSupervisor["plan"]>[0], prompt: ResolvedPrompt): Promise<PlanningTrial> {
+    const started = Date.now();
+    const heuristic = await this.base.plan(input);
+    const record: PlanningRecord = { promptRefs: [] };
+    const outcome = (fields: Partial<PlanningTrial>): PlanningTrial => ({ ok: false, prompt: record.prompt ?? null, reply: record.reply ?? null, via: record.via ?? null,
+      promptRef: record.promptRefs[0] ?? null, packages: [], layers: [], decisions: [], durationMs: Date.now() - started, ...fields });
+    try {
+      const plan = await this.decompose({ ...input, planning: { prompt } }, heuristic, record);
+      return outcome({ ok: true, packages: plan.packages, layers: layerPlan(plan.packages), decisions: plan.solutionDesign.decisions });
+    } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/^the proposed plan was rejected: /, "");
+      return outcome({ reason, failure: record.rejected || record.reply !== undefined ? "rejected" : record.prompt ? "model" : "not-split" });
     }
   }
 
   /** The plan records which prompt revisions it used, and the prompt and reply themselves as artifacts (docs/prompt-plan.md §3.4). */
-  private provenance(plan: PlanOutput, record: PlanningRecord): PlanOutput {
+  private provenance(plan: PlanOutput, record: PlanningRecord, variant?: string): PlanOutput {
     if (!record.prompt) return plan;
     const store = this.options.artifacts;
-    return { ...plan, promptRefs: record.promptRefs,
+    return { ...plan, promptRefs: record.promptRefs, ...(variant && { promptVariant: variant }),
       ...(store && { planningArtifacts: { prompt: store.put(record.prompt, "text/markdown").uri, ...(record.reply !== undefined && { reply: store.put(record.reply, "text/plain").uri }) } }) };
   }
 
@@ -65,9 +112,13 @@ export class ModelSupervisor implements PiSupervisor {
       `Could not break this into steps: ${plain}. ${kept}`] } };
   }
 
-  private async decompose(input: PlanInput, heuristic: PlanOutput, record: PlanningRecord): Promise<PlanOutput> {
-    const { initiative, repos, availability } = input;
-    const templates = heuristic.packages;
+  /**
+   * What the planning prompt is rendered from for this task: the request and each repository's file listing at its
+   * snapshot. Throws when the task is not split into steps (its kind of work, a selected folder, no checkout).
+   */
+  async planningInput(input: Parameters<PiSupervisor["plan"]>[0], heuristic?: PlanOutput) {
+    const { initiative, repos } = input;
+    const templates = (heuristic ?? await this.base.plan(input)).packages;
     if (templates.length !== repos.length || templates.some((t, i) => t.spec.repositories[0].id !== repos[i].repo.id)) {
       throw new Error("the standard plan does not have exactly one package per repository");
     }
@@ -83,17 +134,23 @@ export class ModelSupervisor implements PiSupervisor {
     }
     const loaded = await Promise.all(repos.map(async ({ repo, profile, snapshot }) =>
       ({ repository: repo, profile, snapshot, checkoutPath: snapshot.sourcePath!, paths: await (this.options.listPaths ?? filePaths)(snapshot) })));
+    const directories = exportNames(loaded.map(r => r.repository.name));
+    const planningInput: PlanningInput = { initiative, paths: loaded[0].paths, workflow, verifyCommand: templates[0].spec.verifyCommand, maxPackages: MAX_PACKAGES,
+      repositories: loaded.map((r, i) => ({ name: r.repository.name, directory: directories[i], paths: r.paths, verifyCommand: templates[i].spec.verifyCommand })) };
+    return { planningInput, loaded, templates };
+  }
+
+  private async decompose(input: PlanInput, heuristic: PlanOutput, record: PlanningRecord): Promise<PlanOutput> {
+    const { initiative, repos, availability } = input;
+    const { planningInput, loaded, templates } = await this.planningInput(input, heuristic);
     const harnesses = (Object.keys(availability) as HarnessId[]).filter(id => {
       const caps = availability[id] as (HarnessCapabilities & { auth?: { ok: boolean } }) | undefined;
       return !!caps?.available && caps.auth?.ok !== false && id !== "fixture";
     });
-    const timeoutMs = this.options.timeoutMs ?? (Number(process.env.DEVSTUDIO_PLANNER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
-    const directories = exportNames(loaded.map(r => r.repository.name));
+    const timeoutMs = this.options.timeoutMs ?? plannerTimeoutMs();
     const prompts = this.options.prompts ?? promptRegistry();
-    const planning = prompts.resolve("planning.decompose"), objective = prompts.resolve("planning.package-objective");
-    const prompt = renderPlanningPrompt({ initiative, paths: loaded[0].paths, workflow, verifyCommand: templates[0].spec.verifyCommand, maxPackages: MAX_PACKAGES,
-      repositories: loaded.map((r, i) => ({ name: r.repository.name, directory: directories[i], paths: r.paths, verifyCommand: templates[i].spec.verifyCommand })) },
-      planning, prompts.partials());
+    const planning = input.planning?.prompt ?? prompts.resolve("planning.decompose"), objective = prompts.resolve("planning.package-objective");
+    const prompt = renderPlanningPrompt(planningInput, planning, prompts.partials());
     record.prompt = prompt;
     record.promptRefs = [refOf(planning), refOf(objective)];
     let timer: NodeJS.Timeout | undefined;
@@ -102,10 +159,11 @@ export class ModelSupervisor implements PiSupervisor {
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the model did not answer within ${Math.round(timeoutMs / 1000)} seconds`)), timeoutMs); }),
     ]).finally(() => clearTimeout(timer));
     record.reply = typeof proposal.raw === "string" ? proposal.raw : JSON.stringify(proposal.raw, null, 2);
+    record.via = proposal.via;
     const parsed = typeof proposal.raw === "string" ? parseProposalText(proposal.raw) : proposal.raw;
     const checked = validateProposal(parsed, loaded.length > 1
       ? { repositories: loaded.map(r => ({ id: r.repository.id, name: r.repository.name, paths: r.paths })) } : { paths: loaded[0].paths });
-    if (!checked.ok) throw new Error(`the proposed plan was rejected: ${checked.reason}`);
+    if (!checked.ok) { record.rejected = checked.reason; throw new Error(`the proposed plan was rejected: ${checked.reason}`); }
     const names = directoryNames(repos.map(r => r.repo.name));
     const packages = checked.proposal.packages.map(item => this.build(item, templates, repos.map(r => r.repo.id), names, initiative.objective, objective, prompts.partials()));
     const layers = layerPlan(packages); // throws on cycles

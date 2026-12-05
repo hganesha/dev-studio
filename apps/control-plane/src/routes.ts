@@ -103,7 +103,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.post("/api/initiatives", wrap(async (req) => p.createInitiative(req.body.title, req.body.objective ?? req.body.title,
     req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose)));
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
-    ? p.planInitiative(req.params.id, req.studioIdentity?.id)
+    ? p.planInitiative(req.params.id, req.studioIdentity?.id, { planningVariant: req.body?.planningVariant })
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
   const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
@@ -126,10 +126,11 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/settings/model-tiers", wrap(async () => p.modelTiers()));
   app.put("/api/settings/model-tiers", wrap(async (req) => p.setModelTiers(req.body?.table ?? null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
-  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId })));
+  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId, brief: p.briefChoice(req.body.briefVariant) })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {
     const out = [];
-    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId }).catch((e) => ({ error: e.message, packageId: r.packageId })));
+    const brief = p.briefChoice(req.body?.briefVariant);
+    for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId, brief }).catch((e) => ({ error: e.message, packageId: r.packageId })));
     return out;
   }));
 

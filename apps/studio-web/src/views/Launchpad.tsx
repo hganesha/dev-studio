@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, Disclosure, Empty, Field, Page, Popover, StageBadge } from "../ui";
+import { PromptVariantSelect } from "./PromptVariants";
 import type { RepositoryKnowledge, RkpModelOptions, RkpOptions, TaskSource } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { LocalFolderPicker, SourceSelection, TargetBranch, type AttachedRepository } from "./TaskAttachments";
@@ -65,6 +66,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
   const [targetBranch, setTargetBranch] = useState("");
   const [enableRkp, setEnableRkp] = useState(false);
   const [decompose, setDecompose] = useState(false);
+  const [planningVariant, setPlanningVariant] = useState<string>();
   const [decisionModel, setDecisionModel] = useState<RkpOptions["decisionModel"]>();
   const [llm, setLlm] = useState<RkpOptions["llm"]>();
   const [showAll, setShowAll] = useState(false);
@@ -112,7 +114,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
         ? [[id, { branch: sources[id].branch, folder: sources[id].folder?.trim() || undefined }]] : [])),
       target: targeting ? { repositoryId: targetId || undefined, branch: canBranch ? targetBranch.trim() || undefined : undefined } : undefined,
     });
-    await api(`/initiatives/${ini.id}/plan`, {});
+    await api(`/initiatives/${ini.id}/plan`, { planningVariant: decompose && workflow !== "demo" ? planningVariant : undefined });
     return ini;
   }, (ini: any) => go(`work/${ini.id}`));
 
@@ -212,6 +214,8 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
             </div>}
             {workflow !== "demo" && <label className="chk"><input type="checkbox" checked={decompose} onChange={e => setDecompose(e.target.checked)} />
               <span>Break into steps <span className="dim">· split a large request into several smaller steps</span></span></label>}
+            {decompose && workflow !== "demo" && <PromptVariantSelect promptId="planning.decompose" label="Planning prompt"
+              hint="A named variant from Settings → Prompts. The plan records which one it was made with." value={planningVariant} onChange={setPlanningVariant} />}
             {brownfield && <div className="stack" style={{ gap: 10 }}>
               <label className="chk"><input type="checkbox" checked={enableRkp} onChange={event => setEnableRkp(event.target.checked)} />
                 <span>Study the existing code first <span className="dim">· repository knowledge (RKP)</span></span>

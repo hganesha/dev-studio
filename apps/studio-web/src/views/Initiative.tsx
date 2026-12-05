@@ -7,6 +7,7 @@ import { Cockpit } from "./Cockpit";
 import { Changes } from "./Changes";
 import { Integration } from "./Integration";
 import { PlanTab, type Overrides } from "./PlanTab";
+import { PromptVariantSelect } from "./PromptVariants";
 
 type Tab = "plan" | "run" | "review" | "deliver";
 const TABS: Tab[] = ["plan", "run", "review", "deliver"];
@@ -20,7 +21,7 @@ const buttonLabel = (a: NextAction) => a.label.replace(/^Allow \S+ access and co
 
 function RunSettings({ stage, value, onChange, ov }: { stage: Stage; value: Overrides & { strategy?: string }; onChange: (v: Overrides & { strategy?: string }) => void; ov: any }) {
   const [inventory] = useApi<{ runners: { runnerId: string; status: string; declaredOnly?: boolean; executionUnavailable?: string }[] }>("/runners", { poll: 8000 });
-  const changed = !!(value.network || value.runnerId || value.harness || value.strategy);
+  const changed = !!(value.network || value.runnerId || value.harness || value.strategy || value.briefVariant);
   const set = (patch: Partial<typeof value>) => onChange({ ...value, ...patch });
   return <Popover label={changed ? "Run settings •" : "Run settings"}>
     <p className="dim" style={{ marginBottom: 14 }}>Everything is automatic unless you change it here.</p>
@@ -42,6 +43,8 @@ function RunSettings({ stage, value, onChange, ov }: { stage: Stage; value: Over
         <option value="">Automatic (as planned)</option>{HARNESSES.map(h => <option key={h}>{h}</option>)}
       </select>
     </Field>
+    {(stage === "plan" || stage === "run") && <PromptVariantSelect promptId="dispatch.task-brief" label="Brief wording"
+      hint="A named variant of the task brief from Settings → Prompts, for the steps started from here." value={value.briefVariant} onChange={briefVariant => set({ briefVariant })} />}
     {(stage === "review" || stage === "deliver") && <Field label="Deliver as">
       <select aria-label="Delivery method" value={value.strategy ?? ""} onChange={e => set({ strategy: e.target.value || undefined })}>
         <option value="">Repository default</option><option value="local-commit">Local commit</option><option value="patch-bundle">Patch file</option><option value="pull-request">GitHub draft pull request</option>
@@ -87,7 +90,7 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
   }, [summary?.stage]);
 
   const overrides = (a: NextAction): Record<string, unknown> => {
-    if (/dispatch/.test(a.endpoint)) return { network: settings.network, runnerId: settings.runnerId, harness: settings.harness };
+    if (/dispatch/.test(a.endpoint)) return { network: settings.network, runnerId: settings.runnerId, harness: settings.harness, briefVariant: settings.briefVariant };
     if (a.endpoint.endsWith("/integration/enqueue")) return { strategy: settings.strategy };
     return {};
   };
