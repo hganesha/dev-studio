@@ -259,6 +259,8 @@ export interface WorkflowChecks {
   byRepository?: Record<string, Omit<WorkflowChecks, "byRepository" | "migrationOrder">>;
 }
 export interface Initiative {
+  /** opt in to model-assisted decomposition into several work packages (change-producing workflows only) */
+  decompose?: boolean;
   workflow?: Workflow;
   checks?: WorkflowChecks;
   rkp?: RkpOptions;
