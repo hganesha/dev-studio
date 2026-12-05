@@ -26,7 +26,7 @@ const fakeRuntime = () => {
 
 const fakeHarness = () => new CliHarnessAdapter({
   id: "fixture", binary: process.execPath, versionArgs: ["--version"],
-  capabilities: { integration: { preferred: "x", fallback: "y" }, session: "s", eventTransport: "e", permissions: "p", context: "c", modelSelection: "m", customTools: "t",
+  capabilities: { integration: { preferred: "fixture.cli", fallback: null }, session: "s", eventTransport: "e", permissions: "p", context: "c", modelSelection: "m", customTools: "t",
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false } },
   credentialEnv: [], credentialFiles: [], buildArgs: () => [],
   normalize: (line) => [{ type: "message", at: new Date().toISOString(), text: line }],

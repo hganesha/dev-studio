@@ -12,7 +12,7 @@ export function piTierArgs(context?: AgentContextBundle): string[] {
 export const piAdapter = () => new CliHarnessAdapter({
   id: "pi", binary: "pi", versionArgs: ["--version"],
   capabilities: {
-    integration: { preferred: "Pi SDK / RPC", fallback: "CLI (pi --mode json -p)" },
+    integration: { preferred: "pi.cli", fallback: null },
     session: "Session", eventTransport: "Native events", permissions: "Tool policies", context: "Skills / extensions",
     modelSelection: "Multiple providers", customTools: "Native tools / extensions",
     limitations: [HEADLESS_NOTE],

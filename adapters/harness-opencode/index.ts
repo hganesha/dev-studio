@@ -6,7 +6,7 @@ import type { AgentEvent } from "../../packages/contracts/index.ts";
 export const opencodeAdapter = () => new CliHarnessAdapter({
   id: "opencode", binary: "opencode", versionArgs: ["--version"],
   capabilities: {
-    integration: { preferred: "OpenCode server / SDK", fallback: "Headless CLI (opencode run --format json)" },
+    integration: { preferred: "opencode.cli", fallback: null },
     session: "Session", eventTransport: "SDK / event stream", permissions: "Permission rules", context: "Agents / config (AGENTS.md)",
     modelSelection: "Multiple providers", customTools: "Plugins / MCP",
     limitations: [HEADLESS_NOTE],

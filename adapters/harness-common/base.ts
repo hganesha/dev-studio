@@ -48,7 +48,7 @@ export interface CliHarnessConfig {
   id: HarnessId;
   binary: string;
   versionArgs: string[];
-  capabilities: Omit<HarnessCapabilities, "harness" | "available" | "version" | "integration"> & { integration: { preferred: string; fallback: string } };
+  capabilities: Omit<HarnessCapabilities, "harness" | "available" | "version" | "integration" | "surfaces"> & { integration: Omit<HarnessCapabilities["integration"], "active">; surfaces?: HarnessCapabilities["surfaces"] };
   credentialEnv: string[];
   credentialFiles: string[];
   buildArgs(prompt: string, cwd: string, runtime?: RuntimeHandle, context?: AgentContextBundle): string[];
@@ -76,8 +76,16 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
     this.cached = {
       harness: this.id, available, version: available ? (r.stdout.match(/\d+\.\d+\.\d+/)?.[0] ?? r.stdout.trim().slice(0, 40)) : undefined,
       ...this.cfg.capabilities,
+      // The legacy MCP boolean describes usable tools. The upstream declaration lives on the surface.
+      supports: { ...this.cfg.capabilities.supports, mcp: false },
+      surfaces: this.cfg.capabilities.surfaces ?? {
+        mcp: { declared: this.cfg.capabilities.supports.mcp, attached: false },
+        acp: { declared: this.id === "opencode" || this.id === "fixture", attached: false },
+        skills: { declared: this.id !== "fixture", attached: false },
+        subagents: { declared: ["claude", "codex", "opencode", "fixture"].includes(this.id), attached: false },
+      },
       limitations: [...(this.cfg.capabilities.limitations ?? []), ...(this.cfg.capabilities.supports.resume ? [] : [PORTABLE_RESUME_NOTE])],
-      integration: { preferred: this.cfg.capabilities.integration.preferred, fallback: this.cfg.capabilities.integration.fallback, active: available ? this.cfg.capabilities.integration.fallback : null },
+      integration: { preferred: this.cfg.capabilities.integration.preferred, fallback: this.cfg.capabilities.integration.fallback, active: available ? this.cfg.capabilities.integration.fallback ?? this.cfg.capabilities.integration.preferred : null },
       unsupportedReason: available ? undefined : `'${this.cfg.binary}' executable not found on runner`,
     };
     return this.cached;
@@ -129,7 +137,8 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
     const handle: SessionHandle = { sessionId: newId("SES"), harness: this.id };
     const s: Session = { handle, runtime: req.runtime, adapter, events: [], waiters: [], done: false, status: "running", log: [], collected: false, retired: false };
     this.sessions.set(handle.sessionId, s);
-    this.push(s, { type: "session.started", at: nowIso(), text: `${this.id} ${caps.integration.active} session`, data: { integration: caps.integration.active } });
+    const integration = req.execution.launchDescriptor?.integrationId ?? caps.integration.active;
+    this.push(s, { type: "session.started", at: nowIso(), text: `${integration} session`, data: { integration } });
     const p = await adapter.launch(req.runtime, req.launch, (stream, line) => {
       s.log.push(`[${stream}] ${line}`);
       const evs = stream === "stdout" ? this.cfg.normalize(line) : [{ type: "raw" as const, at: nowIso(), text: line }];
@@ -155,7 +164,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   }
   async inspect(session: SessionHandle): Promise<SessionStatus> { return { state: this.sessions.get(session.sessionId)?.status ?? "unknown" }; }
   async respondToApproval(requestId: string, _d: ApprovalDecision): Promise<void> {
-    if (!this.cfg.capabilities.supports.approvals) throw new Error(`${this.id} (${this.cfg.capabilities.integration.fallback}) does not support interactive approvals; approvals are pre-resolved by policy (request ${requestId})`);
+    if (!this.cfg.capabilities.supports.approvals) throw new Error(`${this.id} (${this.cfg.capabilities.integration.fallback ?? this.cfg.capabilities.integration.preferred}) does not support interactive approvals; approvals are pre-resolved by policy (request ${requestId})`);
     throw new Error(`${this.id}: approval bridge requires the ${this.cfg.capabilities.integration.preferred} integration`);
   }
   async steer(session: SessionHandle, instruction: string): Promise<void> {

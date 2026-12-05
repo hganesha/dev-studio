@@ -54,7 +54,7 @@ export function claudeTierArgs(context?: AgentContextBundle): string[] {
 export const claudeAdapter = () => new CliHarnessAdapter({
   id: "claude", binary: "claude", versionArgs: ["--version"],
   capabilities: {
-    integration: { preferred: "Claude Agent SDK", fallback: "Streaming CLI (claude -p --output-format stream-json)" },
+    integration: { preferred: "claude.cli", fallback: null },
     session: "Session", eventTransport: "SDK stream / stream-json", permissions: "Permissions / hooks", context: "Instructions / skills (CLAUDE.md)",
     modelSelection: "Supported Claude models", customTools: "SDK / MCP",
     limitations: [HEADLESS_NOTE, "Shell access is limited to the package's verification command and read-only inspection on native runs; web tools are denied."],
