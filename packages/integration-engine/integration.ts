@@ -174,6 +174,15 @@ export class IntegrationEngine {
     if (this.busy.has(lock)) throw new Error("another batch is integrating for this repository");
     const sameDestination = (b: IntegrationBatch) => pinned && strategy === "local-commit"
       ? b.destinationRepositoryId === destination.id && b.destinationBranch === branch : b.repositoryId === repo.id;
+    // a validated batch of a group that stopped with nothing delivered only waits for that group to be retried; it must not
+    // block newer work for the same place, so it goes back to the queue (a retry of its group prepares it again)
+    for (const b of Object.values(s.batches)) {
+      const stopped = b.groupId && b.groupId !== batch.groupId ? s.deliveryGroups[b.groupId] : undefined;
+      if (stopped && (stopped.state === "failed" || stopped.state === "rolled-back") && !this.groupsBusy.has(stopped.id) &&
+          b.id !== batch.id && b.initiativeId === batch.initiativeId && b.state === "validated" && !b.pendingDelivery?.undo && sameDestination(b)) {
+        this.forgetCandidate(b, "queued");
+      }
+    }
     const validatedPeers = Object.values(s.batches).filter(b => b.id !== batch.id && b.initiativeId === batch.initiativeId &&
       b.state === "validated" && sameDestination(b));
     // batches of one delivery group are prepared together; a later one builds on an earlier one that is still held back
