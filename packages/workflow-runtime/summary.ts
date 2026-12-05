@@ -78,8 +78,10 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     waiting: count(["Planned", "Ready"]), needsYou: count(STUCK),
   };
   const batches = Object.values(state.batches).filter((b) => b.initiativeId === ini.id);
+  const groups = Object.values(state.deliveryGroups ?? {}).filter((g) => g.initiativeId === ini.id)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const latestDelivery = Object.values(state.deliveries)
-    .filter((d) => d.batchId && batches.some((b) => b.id === d.batchId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    .filter((d) => d.outcome !== "rolled-back" && d.batchId && batches.some((b) => b.id === d.batchId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   const delivery = latestDelivery ? { outcome: latestDelivery.outcome, detail: latestDelivery.detail, ref: latestDelivery.ref } : undefined;
   const out = (stage: Stage, headline: string, nextAction: NextAction | null, attention: AttentionItem[]): InitiativeSummary =>
     ({ ...base, stage, headline, nextAction, attention, progress, packages, planId: plan.id, delivery });
@@ -128,17 +130,29 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   const inFlight = progress.running > 0 || executions.some((e) => !EXEC_TERMINAL.includes(e.state));
   const ready = deps.readiness(plan.id).filter((r) => r.ready && ["Planned", "Ready"].includes(stateOf(r.packageId)));
   const queued = packages.filter((p) => p.state === "IntegrationQueued");
-  const openBatch = batches.find((b) => b.state === "queued" || b.state === "integrating" || b.state === "validated");
-  const badBatch = batches.filter((b) => b.state === "conflict" || b.state === "failed").sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  // Several repositories are delivered as one group: all of them, or none. The newest group decides what is said.
+  const groupOf = (b: { groupId?: string }) => groups.find((g) => g.id === b.groupId);
+  const delivering = groups.find((g) => g.state === "preparing" || g.state === "publishing");
+  const unfinished = !delivering && groups[0] && ["failed", "rolled-back", "partial"].includes(groups[0].state) ? groups[0] : undefined;
+  const openBatch = batches.find((b) => (b.state === "queued" || b.state === "integrating" || b.state === "validated") &&
+    !(groupOf(b) && !["preparing", "publishing"].includes(groupOf(b)!.state))); // a batch of a stopped group is waiting for a retry, not in progress
+  const badBatch = batches.filter((b) => (b.state === "conflict" || b.state === "failed") && !groupOf(b)).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 
   if (badBatch && !openBatch) {
     attention.push(item(badBatch.state === "conflict" ? "conflict" : "integration-failed",
       badBatch.state === "conflict" ? "Changes from different steps conflict with each other" : `Delivery did not finish: ${badBatch.steps.filter((s) => !s.ok).slice(-1)[0]?.detail ?? "see details"}`, "deliver"));
   }
+  if (unfinished) {
+    attention.push(item("integration-failed", unfinished.state === "partial"
+      ? `Part of the delivery is still in place. ${unfinished.detail}`
+      : `Nothing was delivered. ${unfinished.detail}`, "deliver"));
+  }
 
-  if (inFlight || openBatch) {
-    const stage: Stage = openBatch && !inFlight ? "deliver" : "run";
-    return out(stage, stage === "deliver" ? "Bringing the changes together." : `${progress.running || 1} step${progress.running > 1 ? "s" : ""} in progress.`, retry, attention);
+  if (inFlight || openBatch || delivering) {
+    const stage: Stage = (openBatch || delivering) && !inFlight ? "deliver" : "run";
+    const headline = delivering ? `Delivering to ${delivering.batchIds.length} repositories together.`
+      : stage === "deliver" ? "Bringing the changes together." : `${progress.running || 1} step${progress.running > 1 ? "s" : ""} in progress.`;
+    return out(stage, headline, retry, attention);
   }
 
   // Nothing is running or startable and something is waiting for review: deliver it. Steps that depend on
@@ -146,8 +160,11 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   if (queued.length && !ready.length && !attention.some((a) => a.kind === "failed" || a.kind === "blocked")) {
     const all = queued.length + count(["Integrated", "Delivered", "Cancelled"]) === packages.length;
     attention.push(item("review", `${queued.length} step${queued.length === 1 ? "" : "s"} finished and ready for your review`, "review"));
-    return out("review", all ? "All steps are finished. Review the changes, then deliver them." : "Some steps are finished. Review and deliver them so the remaining steps can start.",
-      { label: "Deliver changes", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
+    const headline = unfinished ? (unfinished.state === "partial" ? "The last delivery only partly went through. See what is left to clean up."
+        : "The last delivery did not go through. Nothing was delivered.")
+      : all ? "All steps are finished. Review the changes, then deliver them." : "Some steps are finished. Review and deliver them so the remaining steps can start.";
+    return out("review", headline,
+      { label: unfinished ? "Try delivering again" : "Deliver changes", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
   }
 
   if (ready.length && !retry) {

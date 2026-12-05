@@ -826,7 +826,7 @@ export interface IntegrationBatch {
   id: string;
   initiativeId: string;
   changeSetIds: string[];
-  state: "queued" | "integrating" | "validated" | "conflict" | "failed" | "published";
+  state: "queued" | "integrating" | "validated" | "conflict" | "failed" | "published" | "rolled-back";
   steps: { step: "collect" | "verify" | "reconcile" | "integrate" | "validate" | "review" | "publish" | "deliver"; ok: boolean; detail: string; at: string }[];
   integrationBranch?: string;
   acceptedHead?: string;
@@ -839,7 +839,26 @@ export interface IntegrationBatch {
   destinationBranch?: string;
   /** integration-branch HEAD before this batch was applied (review range start; stable across retries) */
   baseHead?: string;
+  /** Set when this batch is delivered together with batches in other repositories (all-or-nothing). */
+  groupId?: string;
   createdAt: string;
+}
+
+/** Several repositories delivered as one unit: either every batch is published, or everything published is undone. */
+export interface DeliveryGroup {
+  id: string;
+  initiativeId: string;
+  batchIds: string[];
+  state: "preparing" | "publishing" | "published" | "rolled-back" | "failed" | "partial";
+  /** One plain sentence: the repository that failed and why, or what could not be undone. */
+  detail: string;
+  strategy?: Exclude<DeliveryRecord["strategy"], "findings-report">;
+  /** Batches already published, in publication order (rollback undoes them in reverse). */
+  published?: string[];
+  /** Set once a publication failed and the group is undoing what it published (survives a restart). */
+  rollingBack?: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface DeliveryRecord {
@@ -848,11 +867,13 @@ export interface DeliveryRecord {
   executionId?: string;
   strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
   pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string };
-  outcome: "created" | "failed" | "not-configured";
+  outcome: "created" | "failed" | "not-configured" | "rolled-back";
   ref?: string;
   artifact?: ArtifactRef;
   detail: string;
   destinationPath?: string;
+  /** What the destination held before publication, so a failed group delivery can restore it. */
+  undo?: { previousRef?: string; createdFile?: boolean; createdPullRequest?: boolean };
   idempotencyKey: string;
   createdAt: string;
 }
@@ -891,4 +912,5 @@ export const EVENT_CATALOG = [
   "agent.message", "agent.steering.submitted", "environment.expansion.denied", "environment.expansion.failed",
   "control-plane.operation",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
+  "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
 ] as const;

@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
 import type {
   Repository, RepositoryProfile, RepositorySnapshot, RepositoryKnowledge, Initiative, ExecutionPlan, ExecutionAttempt, EnvironmentRecord,
-  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, WorkPackageState, PortableCheckpoint,
+  EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint,
 } from "../contracts/index.ts";
 
 /**
@@ -28,13 +28,14 @@ export interface OperationalState {
   checkpoints: Record<string, PortableCheckpoint>;
   batches: Record<string, IntegrationBatch>;
   deliveries: Record<string, DeliveryRecord>;
+  deliveryGroups: Record<string, DeliveryGroup>;
   idempotency: Record<string, string>;
   meta: { createdAt: string; restarts: number; lastStart?: string };
 }
 
 const empty = (): OperationalState => ({
   repositories: {}, profiles: {}, snapshots: {}, repositoryKnowledge: {}, initiatives: {}, plans: {}, packageStates: {}, executions: {}, environments: {},
-  leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, idempotency: {},
+  leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, deliveryGroups: {}, idempotency: {},
   meta: { createdAt: new Date().toISOString(), restarts: 0 },
 });
 
@@ -47,6 +48,8 @@ export function refreshInitiativeDelivery(state: OperationalState, planId: strin
   const initiative = state.initiatives[plan.initiativeId];
   if (initiative?.planId === planId && plan.packages.every(w => state.packageStates[packageKey(planId, w.metadata.id)]?.state === "Delivered")) {
     initiative.status = "delivered";
+  } else if (initiative?.planId === planId && initiative.status === "delivered") {
+    initiative.status = "approved"; // a delivery was undone: the task is no longer finished
   }
 }
 
