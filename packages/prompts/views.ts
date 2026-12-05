@@ -91,12 +91,14 @@ export interface TaskBriefView {
   preview: { path: string; build: string | null } | null;
   steering: { items: string[] } | null;
   priorCheckpointRef: string | null;
+  /** dispatch.retry-note, rendered, when the attempt follows a failure on scope or acceptance */
+  retryNote: string | null;
 }
 
 /** Workflows whose checks the brief does not list as verifier inputs: their checks are covered by sections of their own. */
 const CHECKS_SHOWN_ELSEWHERE = ["fix", "review", "feature", "bootstrap"];
 
-export function taskBriefView(ctx: AgentContextBundle, opts: { reportDelivery: "file" | "reply" }): TaskBriefView {
+export function taskBriefView(ctx: AgentContextBundle, opts: { reportDelivery: "file" | "reply"; retryNote?: string | null }): TaskBriefView {
   const wp = ctx.workPackage.spec;
   const upstream = (ctx.dependencyInputs ?? []).filter((input): input is DependencyInput & { upstream: NonNullable<DependencyInput["upstream"]> } => !!input.upstream);
   return {
@@ -128,6 +130,7 @@ export function taskBriefView(ctx: AgentContextBundle, opts: { reportDelivery: "
     preview: wp.checks?.preview ? { path: wp.checks.preview.path, build: wp.checks.preview.build || null } : null,
     steering: ctx.steering?.length ? { items: ctx.steering } : null,
     priorCheckpointRef: ctx.priorCheckpointRef || null,
+    retryNote: opts.retryNote || null,
   };
 }
 
@@ -142,4 +145,30 @@ export const codexReportView = (prompt: string): CodexReportView => ({ prompt })
 export interface ServicesNoteView { services: { items: { name: string; endpoint: string; prefix: string }[] } | null }
 export const servicesNoteView = (bindings: ResourceBinding[] = []): ServicesNoteView => ({
   services: bindings.length ? { items: bindings.map(b => ({ name: b.name, endpoint: b.endpoint, prefix: serviceEnvironmentPrefix(b.name) })) } : null,
+});
+
+// ───────── dispatch.retry-note ─────────
+
+/** What the platform recorded about the attempt a retry follows. */
+export interface RetryNoteInput {
+  attempt: number;
+  kind: "scope" | "implementation";
+  rationale: string;
+  /** changed files outside the writable scope, with why */
+  outsideScope?: string[];
+  /** acceptance checks that failed, with their detail */
+  failedChecks?: string[];
+}
+export interface RetryNoteView {
+  attempt: number; rationale: string;
+  scope: boolean; implementation: boolean;
+  outsideScope: { items: string[] } | null;
+  failedChecks: { items: string[] } | null;
+}
+const RETRY_LIST_LIMIT = 20;
+export const retryNoteView = (i: RetryNoteInput): RetryNoteView => ({
+  attempt: i.attempt, rationale: i.rationale.replace(/[.\s]+$/, ""),
+  scope: i.kind === "scope", implementation: i.kind === "implementation",
+  outsideScope: i.outsideScope?.length ? { items: i.outsideScope.slice(0, RETRY_LIST_LIMIT) } : null,
+  failedChecks: i.failedChecks?.length ? { items: i.failedChecks.slice(0, RETRY_LIST_LIMIT) } : null,
 });

@@ -127,7 +127,9 @@ export class CodexAppSession {
       this.handle.providerSessionRef = string(object(thread).id);
       if (!this.handle.providerSessionRef) throw new Error("Codex App Server returned no thread ID");
       this.event("session.started", "Codex App Server session", { integration: "App Server (JSON-RPC)" });
-      const prompt = renderTaskBrief(this.req.context, this.review ? "reply" : "file");
+      // rendered once on the control plane (renderDispatchBrief); a review asks for the report in the final reply
+      const rendered = this.req.context.renderedBrief;
+      const prompt = rendered ? (this.review ? rendered.replyText ?? rendered.text : rendered.text) : renderTaskBrief(this.req.context, this.review ? "reply" : "file");
       const { turn } = await this.call("turn/start", {
         threadId: this.handle.providerSessionRef, input: textInput(prompt),
         // The outer runtime enforces read-only source access and avoids a nested sandbox.

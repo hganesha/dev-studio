@@ -2,6 +2,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import YAML from "yaml";
 import { ROOT } from "../common/fsutil.ts";
+import { digestOf } from "../common/canonical.ts";
+import type { PromptRef } from "../contracts/index.ts";
 import { partialNames } from "./render.ts";
 
 /**
@@ -11,7 +13,9 @@ import { partialNames } from "./render.ts";
  *   registries/prompts/partials/<id>.md   a locked partial: text code depends on (reply contracts, safety rules)
  *   registries/prompts/criteria.yaml      one-line meaning of each acceptance criterion
  *
- * Only seeds for now; revisions, an overlay and the API come later (docs/prompt-plan.md §3.3, phase 3).
+ * `DEVSTUDIO_PROMPTS_DIR=<dir>` replaces seed templates file by file (`<dir>/<id>.md`), for scripts and CI that compare
+ * wording without the Studio. Locked partials and criteria.yaml are code-owned and cannot be replaced that way.
+ * Revisions saved in the Studio live in an overlay in the data directory (store.ts); this class knows only the seeds.
  */
 
 /** Every template the platform renders, and the view builder that supplies its variables (packages/prompts/views.ts). */
@@ -22,6 +26,7 @@ export const PROMPT_VIEWS = {
   "dispatch.launch-wrapper": "launchWrapper",
   "dispatch.codex-report-suffix": "codexReport",
   "dispatch.services-note": "servicesNote",
+  "dispatch.retry-note": "retryNote",
 } as const;
 export type PromptId = keyof typeof PROMPT_VIEWS;
 export const PROMPT_IDS = Object.keys(PROMPT_VIEWS) as PromptId[];
@@ -45,6 +50,25 @@ export interface PromptSeed extends PromptTemplate {
 }
 export interface PromptPartial extends PromptTemplate { locked: true }
 
+/** A template ready to render: a seed (revision 0) or a revision saved in the Studio. */
+export interface ResolvedPrompt {
+  id: PromptId;
+  revision: number;
+  /** digest of the body, the params and the partials it includes */
+  digest: string;
+  body: string;
+  params: PromptParams;
+  /** version of the seed it is, or was based on */
+  version: string;
+}
+/** Picks the revision of a template a render uses. `pin` is an exact revision number; without it, the active one. */
+export interface PromptResolver {
+  resolve(id: PromptId, pin?: number): ResolvedPrompt;
+  /** Locked partial bodies by id; code-owned, so the same for every revision. */
+  partials(): Record<string, string>;
+}
+export const refOf = (p: ResolvedPrompt): PromptRef => ({ id: p.id, revision: p.revision, digest: p.digest });
+
 const FRONT_MATTER = /^---\n([\s\S]*?)\n---\n?/;
 
 function parseFile(file: string): { meta: Record<string, unknown>; body: string; source: string } {
@@ -64,12 +88,12 @@ const text = (meta: Record<string, unknown>, key: string, source: string) => {
   return value;
 };
 
-export class PromptRegistry {
+export class PromptRegistry implements PromptResolver {
   private seeds = new Map<string, PromptSeed>();
   private partialMap = new Map<string, PromptPartial>();
   private criteriaHelp: Record<string, string> = {};
 
-  constructor(readonly dir = resolve(ROOT, "registries/prompts")) { this.load(); }
+  constructor(readonly dir = resolve(ROOT, "registries/prompts"), readonly overrideDir = process.env.DEVSTUDIO_PROMPTS_DIR || undefined) { this.load(); }
 
   private load() {
     const partialDir = join(this.dir, "partials");
@@ -80,8 +104,16 @@ export class PromptRegistry {
       if (meta.locked !== true) throw new Error(`${source}: partials are locked; set locked: true`);
       this.partialMap.set(id, { id, version: text(meta, "version", source), description: text(meta, "description", source), body, source, locked: true });
     }
-    for (const name of readdirSync(this.dir).filter(f => f.endsWith(".md")).sort()) {
-      const { meta, body, source } = parseFile(join(this.dir, name));
+    const files = new Map(readdirSync(this.dir).filter(f => f.endsWith(".md")).map(name => [name, join(this.dir, name)]));
+    if (this.overrideDir) {
+      if (!existsSync(this.overrideDir)) throw new Error(`DEVSTUDIO_PROMPTS_DIR ${this.overrideDir} does not exist`);
+      for (const name of readdirSync(this.overrideDir).filter(f => f.endsWith(".md"))) {
+        if (!files.has(name)) throw new Error(`DEVSTUDIO_PROMPTS_DIR: ${name} does not replace a seed template`);
+        files.set(name, join(this.overrideDir, name));
+      }
+    }
+    for (const [name, file] of [...files].sort(([a], [b]) => a.localeCompare(b))) {
+      const { meta, body, source } = parseFile(file);
       const id = text(meta, "id", source);
       if (id !== basename(name, ".md")) throw new Error(`${source}: id ${id} does not match the file name`);
       const view = text(meta, "view", source);
@@ -110,6 +142,25 @@ export class PromptRegistry {
       throw new Error("registries/prompts/criteria.yaml maps criterion names to one line of text");
     }
     this.criteriaHelp = criteria;
+  }
+
+  /** Digest of a template: its body, its params and the bodies of the partials it includes (docs/prompt-plan.md §3.3). */
+  digest(body: string, params: PromptParams): string {
+    const used = new Set<string>(), queue = partialNames(body);
+    while (queue.length) {
+      const name = queue.shift()!;
+      const partial = this.partialMap.get(name);
+      if (used.has(name) || !partial) continue;
+      used.add(name); queue.push(...partialNames(partial.body));
+    }
+    return digestOf({ body, params, partials: Object.fromEntries([...used].sort().map(name => [name, this.partialMap.get(name)!.body])) });
+  }
+
+  /** The seed as revision 0. Seeds take no pin: any other revision lives in the overlay (PromptStore). */
+  resolve(id: PromptId, pin?: number): ResolvedPrompt {
+    if (pin !== undefined && pin !== 0) throw new Error(`${id} revision ${pin} needs the prompt overlay; only the seed (revision 0) is available here`);
+    const seed = this.prompt(id);
+    return { id, revision: 0, digest: this.digest(seed.body, seed.params), body: seed.body, params: seed.params, version: seed.version };
   }
 
   prompt(id: PromptId): PromptSeed {

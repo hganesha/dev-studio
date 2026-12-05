@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, Field, KV, Segmented, Table, time } from "../ui";
-import type { ExecutionPlan, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
+import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 export interface Overrides { network?: string; runnerId?: string; harness?: string }
@@ -15,6 +15,27 @@ export const packageTone = (state: string) =>
   : ["Failed", "Blocked", "ApprovalRequired", "Interrupted", "RepairRequired", "IntegrationQueued"].includes(state) ? "attention" : "neutral";
 
 const firstSentence = (s?: string) => (s ?? "").split(/(?<=[.!?])\s/)[0];
+
+/** The planning prompt the plan was made from, the model's raw reply and the prompt revisions used. Loaded when opened. */
+function PlannerPrompt({ plan }: { plan: ExecutionPlan }) {
+  const [data, setData] = useState<{ prompt: string | null; reply: string | null } | null>(null);
+  const [error, setError] = useState("");
+  if (!plan.promptRefs?.length) return null;
+  const load = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
+    if (e.currentTarget.open && !data) api(`/plans/${plan.id}/planner-prompt`).then(setData, (err: Error) => setError(err.message));
+  };
+  const revision = (ref: PromptRef) => ref.revision ? `revision ${ref.revision}` : "default";
+  return <details className="disclosure" onToggle={load} style={{ marginBottom: 12 }}><summary>Planner prompt</summary>
+    <div className="row gap wrap">{plan.promptRefs.map(ref => <span className="chip" key={ref.id} title={ref.digest}>{ref.id} · {revision(ref)}</span>)}</div>
+    {error && <p className="dim">{error}</p>}
+    {data && <>
+      <h4>Prompt sent to the planner</h4>
+      <pre className="code" style={{ maxHeight: 360 }}>{data.prompt ?? "Not stored with this plan."}</pre>
+      <h4>Raw reply</h4>
+      <pre className="code" style={{ maxHeight: 360 }}>{data.reply ?? "No reply. The plan's decisions say why."}</pre>
+    </>}
+  </details>;
+}
 
 interface PublishingView {
   publish: { registry: string; tokenEnv?: string; tag?: string; repositories?: string[] } | null; eligible: boolean; editable: boolean; spans: boolean;
@@ -207,6 +228,7 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
           {[...knowledge.values()].map(item => <a className="chip" key={item.id} href={`#/repositories?id=${item.repositoryId}&rkp=${item.id}`}>Repository knowledge · {item.commitSha.slice(0, 8)}</a>)}
           {plan.approved && <span className="chip">Approved{plan.approvedBy ? ` by ${plan.approvedBy}` : ""}</span>}
         </div>
+        <PlannerPrompt plan={plan} />
         <pre className="code" style={{ maxHeight: 420 }}>{JSON.stringify(plan.packages, null, 2)}</pre>
       </Disclosure>
     </Card>
