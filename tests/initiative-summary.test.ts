@@ -8,12 +8,13 @@ const wp = (id: string, deps: string[] = [], maxAttempts = 2, repo = "R1"): any 
   metadata: { id, initiativeId: "I1", revision: 1 },
   spec: { title: `Step ${id}`, repositories: [{ id: repo }], dependencies: deps.map((package_) => ({ package: package_, condition: "integrated" })), execution: { maxAttempts } },
 });
-const make = (opts: { repos?: [string, string]; approved?: boolean; states?: Record<string, string>; executions?: any[]; batches?: any[]; deliveries?: any[]; status?: string; plan?: boolean; interactions?: Record<string, any[]>; ready?: string[] } = {}) => {
+const make = (opts: { repos?: [string, string]; approved?: boolean; states?: Record<string, string>; executions?: any[]; batches?: any[]; groups?: any[]; deliveries?: any[]; status?: string; plan?: boolean; interactions?: Record<string, any[]>; ready?: string[] } = {}) => {
   const ini: any = { id: "I1", title: "Add greeting", status: opts.status ?? "approved", planId: opts.plan === false ? undefined : "P1" };
   const plan: any = { id: "P1", initiativeId: "I1", approved: opts.approved ?? true, packages: [wp("WP-01", [], 2, opts.repos?.[0]), wp("WP-02", ["WP-01"], 2, opts.repos?.[1])] };
   const packageStates = Object.fromEntries(Object.entries(opts.states ?? {}).map(([id, state]) => [packageKey("P1", id), { state, planId: "P1", history: [] }]));
   const state: any = { repositories: { R1: { id: "R1", name: "api" }, R2: { id: "R2", name: "web" } }, initiatives: { I1: ini }, plans: { P1: plan }, packageStates, executions: Object.fromEntries((opts.executions ?? []).map((e) => [e.executionId, e])),
-    batches: Object.fromEntries((opts.batches ?? []).map((b) => [b.id, b])), deliveries: Object.fromEntries((opts.deliveries ?? []).map((d) => [d.id, d])) };
+    batches: Object.fromEntries((opts.batches ?? []).map((b) => [b.id, b])), deliveries: Object.fromEntries((opts.deliveries ?? []).map((d) => [d.id, d])),
+    deliveryGroups: Object.fromEntries((opts.groups ?? []).map((g) => [g.id, g])) };
   const deps: SummaryDeps = { state, readiness: () => (opts.ready ?? []).map((packageId) => ({ packageId, ready: true })), interactions: (id) => opts.interactions?.[id] ?? [] };
   return { ini, deps, summary: () => summarizeInitiative(ini, deps) };
 };
@@ -135,4 +136,60 @@ test("a step over several repositories names all of them", () => {
   const together = { metadata: { id: "WP-09" }, spec: { title: "Together", repositories: [{ id: "R1" }, { id: "R2" }], dependencies: [], execution: { maxAttempts: 1 } } };
   deps.state.plans.P1.packages.push(together as any);
   assert.equal(summarizeInitiative(ini, deps).packages.find((p) => p.id === "WP-09")?.repository, "api + web");
+});
+
+const queuedBoth = { "WP-01": "IntegrationQueued", "WP-02": "IntegrationQueued" };
+const batch = (id: string, state: string, groupId = "G1") => ({ id, initiativeId: "I1", state, groupId, steps: [], createdAt: "2026-01-01" });
+const group = (state: string, detail = "", extra: object = {}) => ({ id: "G1", initiativeId: "I1", batchIds: ["B1", "B2"], state, detail, createdAt: "2026-01-01", updatedAt: "2026-01-02", ...extra });
+
+test("while several repositories are delivered together, the summary says so and offers no second delivery", () => {
+  for (const state of ["preparing", "publishing"]) {
+    const s = make({ repos: ["R1", "R2"], states: queuedBoth, batches: [batch("B1", "validated"), batch("B2", "integrating")], groups: [group(state)] }).summary();
+    assert.equal(s.stage, "deliver");
+    assert.equal(s.headline, "Delivering to 2 repositories together.");
+    assert.equal(s.nextAction, null);
+  }
+  const between = make({ repos: ["R1", "R2"], states: { "WP-01": "Delivered", "WP-02": "IntegrationQueued" }, batches: [batch("B1", "published"), batch("B2", "validated")], groups: [group("publishing")] }).summary();
+  assert.equal(between.headline, "Delivering to 2 repositories together.");
+});
+
+test("a group that failed to prepare says nothing was delivered, names the repository, and offers to try again", () => {
+  const detail = "web: the final check on the combined changes did not pass (WP-02: exit 1).";
+  const s = make({ repos: ["R1", "R2"], states: queuedBoth, batches: [batch("B1", "validated"), batch("B2", "failed")], groups: [group("failed", detail)] }).summary();
+  const failed = s.attention.filter((a) => a.kind === "integration-failed");
+  assert.equal(failed.length, 1, "one item, not one per batch");
+  assert.equal(failed[0].text, `Nothing was delivered. ${detail}`);
+  assert.equal(failed[0].link, "#/work/I1/deliver");
+  assert.equal(s.nextAction?.label, "Try delivering again");
+  assert.equal(s.nextAction?.endpoint, "/api/integration/enqueue");
+  assert.deepEqual(s.nextAction?.body, { initiativeId: "I1" });
+  assert.match(s.headline, /Nothing was delivered/);
+  assert.ok(attentionList(make({ repos: ["R1", "R2"], states: queuedBoth, batches: [batch("B1", "validated"), batch("B2", "failed")], groups: [group("failed", detail)] }).deps).some((a) => a.kind === "integration-failed"));
+});
+
+test("a rolled-back group says so plainly, and its undone delivery is not reported as delivered", () => {
+  const detail = "web could not be delivered: HTTP 503. What had already been delivered was undone.";
+  const s = make({ repos: ["R1", "R2"], states: queuedBoth, batches: [batch("B1", "rolled-back"), batch("B2", "validated")], groups: [group("rolled-back", detail)],
+    deliveries: [{ id: "D1", batchId: "B1", outcome: "rolled-back", detail: "committed locally", ref: "devstudio/delivery/i1@abc", createdAt: "2026-01-03" }] }).summary();
+  assert.equal(s.attention.find((a) => a.kind === "integration-failed")?.text, `Nothing was delivered. ${detail}`);
+  assert.equal(s.nextAction?.label, "Try delivering again");
+  assert.equal(s.delivery, undefined);
+  assert.equal(s.stage, "deliver", "the person stays where the reason is shown");
+});
+
+test("a partly undone group says exactly what is left to clean up", () => {
+  const detail = "web could not be delivered: HTTP 503. Some of it could not be undone and needs cleaning up by hand: api: the branch devstudio/delivery/i1 still has the delivered commit (locked).";
+  const s = make({ repos: ["R1", "R2"], states: { "WP-01": "Delivered", "WP-02": "IntegrationQueued" }, batches: [batch("B1", "published"), batch("B2", "validated")], groups: [group("partial", detail)] }).summary();
+  const text = s.attention.find((a) => a.kind === "integration-failed")!.text;
+  assert.match(text, /^Part of the delivery is still in place\. /);
+  assert.match(text, /api: the branch devstudio\/delivery\/i1 still has the delivered commit/);
+  assert.doesNotMatch(text, /^Nothing was delivered/);
+  assert.equal(s.nextAction?.label, "Try delivering again");
+});
+
+test("a later successful group replaces an earlier failure", () => {
+  const s = make({ status: "delivered", repos: ["R1", "R2"], states: { "WP-01": "Delivered", "WP-02": "Delivered" }, batches: [batch("B1", "published"), batch("B2", "published")],
+    groups: [group("failed", "old failure", { id: "G0", updatedAt: "2026-01-01" }), group("published", "Delivered to 2 repositories together.")] }).summary();
+  assert.equal(s.stage, "done");
+  assert.deepEqual(s.attention, []);
 });

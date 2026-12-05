@@ -198,16 +198,32 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     }
     if (!groups.size) throw new Error("no verified change sets awaiting integration");
     const batches = [...groups.values()].map(changes => p.integration.enqueue(ini, changes));
-    const process = (batch: typeof batches[number]) => p.integration.process(batch.id, req.body.strategy).catch(e => p.store.mutate(() => {
+    const record = (batch: typeof batches[number], e: Error) => p.store.mutate(() => {
       batch.steps.push({ step: "publish", ok: false, detail: e.message, at: new Date().toISOString() });
-    }));
-    if (plan.packages.some(work => work.spec.target)) {
-      void (async () => { for (const batch of batches) await process(batch); })();
-    } else for (const batch of batches) void process(batch);
+    });
+    if (batches.length > 1) {
+      // repositories are delivered all-or-nothing: checked together, published together, undone together
+      p.integration.group(ini, batches.map(b => b.id), req.body.strategy);
+      void p.integration.processGroup(ini, batches.map(b => b.id), req.body.strategy).catch(e => record(batches[0], e));
+    } else {
+      void p.integration.process(batches[0].id, req.body.strategy).catch(e => record(batches[0], e));
+    }
     return batches.length === 1 ? batches[0] : batches;
   }));
   app.get("/api/integration/batches", async () => Object.values(S().batches).reverse());
-  app.post("/api/delivery/:id/publish", wrap(async (req) => p.integration.process(req.params.id, req.body?.strategy)));
+  app.get("/api/integration/groups", async () => Object.values(S().deliveryGroups).reverse().map(group => ({ ...group,
+    batches: group.batchIds.flatMap(id => S().batches[id] ? [{ id, state: S().batches[id].state, repository: p.integration.repositoryName(S().batches[id]) }] : []) })));
+  app.post("/api/delivery/:id/publish", wrap(async (req) => {
+    const batch = S().batches[req.params.id];
+    const group = batch?.groupId ? S().deliveryGroups[batch.groupId] : undefined;
+    // a batch that belongs to a group is never published on its own: retrying it retries the whole group
+    if (group) {
+      const done = p.integration.processGroup(group.initiativeId, group.batchIds, req.body?.strategy ?? group.strategy);
+      void done.catch(() => undefined);
+      return group;
+    }
+    return p.integration.process(req.params.id, req.body?.strategy);
+  }));
   app.get("/api/deliveries", async () => Object.values(S().deliveries).reverse());
 
   // ── runners, capacity, registry, governance ──

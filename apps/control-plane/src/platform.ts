@@ -103,6 +103,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id) });
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
   const reconciled = opts.reconcile === false ? [] : await engine.reconcile();
+  // a delivery to several repositories that was mid-way when the controller stopped is finished (or its undo is) in the background
+  const groupsResumed: Promise<string[]> = opts.reconcile === false ? Promise.resolve([]) : integration.resumeGroups().catch(() => []);
 
   async function harnessAvailability(force = false): Promise<Record<HarnessId, HarnessCapabilities>> {
     const out: any = {};
@@ -399,7 +401,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled,
+  return { dataDir, store, ledger, artifacts, registry, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

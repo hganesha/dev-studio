@@ -35,9 +35,11 @@ const STATE: Record<string, { tone: Tone | "live"; label?: string }> = {
   // in motion
   Running: { tone: "live" }, Provisioning: { tone: "live", label: "Starting" }, Hydrating: { tone: "live", label: "Preparing" }, integrating: { tone: "live", label: "Integrating" },
   busy: { tone: "live", label: "Busy" }, Verifying: { tone: "live", label: "Checking" }, Checkpointing: { tone: "live", label: "Saving progress" }, Active: { tone: "live", label: "Running" },
+  preparing: { tone: "live", label: "Checking" }, publishing: { tone: "live", label: "Delivering" }, queued: { tone: "neutral", label: "Waiting" },
   Requested: { tone: "neutral", label: "Queued" }, IntegrationQueued: { tone: "attention", label: "Ready to integrate" },
   // needs a person
   Failed: { tone: "attention" }, failed: { tone: "attention", label: "Failed" }, blocked: { tone: "attention", label: "Blocked" }, Blocked: { tone: "attention" },
+  "rolled-back": { tone: "attention", label: "Undone" }, partial: { tone: "attention", label: "Needs cleanup" }, conflict: { tone: "attention", label: "Conflict" },
   deny: { tone: "attention", label: "Denied" }, offline: { tone: "attention", label: "Offline" }, Interrupted: { tone: "attention" }, draining: { tone: "attention", label: "Draining" },
   AwaitingApproval: { tone: "attention", label: "Waiting for you" }, require_approval: { tone: "attention", label: "Needs approval" }, inferred: { tone: "attention", label: "Needs approval" },
   proposed: { tone: "attention", label: "Proposed" }, deprecated: { tone: "attention", label: "Deprecated" },
@@ -144,6 +146,7 @@ export function StageBadge({ summary: s }: { summary: { stage: string; headline:
   const needsYou = s.attention.length > 0;
   const [label, tone] =
     s.stage === "done" ? [/cancelled/i.test(s.headline) ? "Cancelled" : "Delivered", /cancelled/i.test(s.headline) ? "neutral" : "done"]
+    : s.attention.some(a => a.kind === "integration-failed") ? ["Delivery failed", "attention"]
     : s.stage === "plan" ? [s.planId ? "Needs your OK" : "Planning", "attention"]
     : s.stage === "review" ? ["Ready to review", "attention"]
     : needsYou ? ["Needs attention", "attention"]

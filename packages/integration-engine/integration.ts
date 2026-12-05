@@ -1,6 +1,6 @@
-import { constants, linkSync, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, existsSync, linkSync, lstatSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { IntegrationBatch, DeliveryRecord, ExecutionEvidence, Repository, WorkPackageState } from "../contracts/index.ts";
+import type { IntegrationBatch, DeliveryGroup, DeliveryRecord, ExecutionEvidence, Repository, WorkPackageState } from "../contracts/index.ts";
 import { checkedGit, ensureDir, git } from "../common/fsutil.ts";
 import { digestOf, newId, nowIso } from "../common/canonical.ts";
 import { packageKey, refreshInitiativeDelivery, type OperationalStore } from "../persistence/store.ts";
@@ -17,6 +17,7 @@ export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-
 
 export class IntegrationEngine {
   private busy = new Set<string>();
+  private groupsBusy = new Set<string>();
   constructor(private store: OperationalStore, private ledger: EventLedger, private artifacts: ArtifactStore, private verify: VerifyTree, private pullRequests?: PullRequestPublisher) {}
 
   enqueue(initiativeId: string, changeSetIds: string[]): IntegrationBatch {
@@ -52,11 +53,16 @@ export class IntegrationEngine {
     return { change, execution, wp, repo, environment: environment!, workspace: join(dirname(this.store.path), "workspaces", execution.workspaceId) };
   }
 
-  async process(batchId: string, strategyOverride?: IntegrationStrategy) {
+  /**
+   * Integrate one batch and publish it. With `holdBeforePublish` the batch stops once it is validated and its delivery is prepared
+   * (nothing leaves this machine); calling `process` again later publishes exactly that validated tree.
+   */
+  async process(batchId: string, strategyOverride?: IntegrationStrategy, opts: { holdBeforePublish?: boolean } = {}) {
     const s = this.store.state;
     const batch = s.batches[batchId];
     if (!batch) throw new Error("unknown batch");
     if (batch.state === "published") return batch;
+    if (batch.state === "rolled-back") this.forgetCandidate(batch); // an undone delivery starts over from the accepted head
     const items = batch.changeSetIds.map(id => this.origin(id, batch.initiativeId));
     const { repo } = items[0];
     if (items.some(i => i.repo.id !== repo.id || i.execution.planId !== items[0].execution.planId)) throw new Error("batch spans repositories or plan revisions");
@@ -73,11 +79,14 @@ export class IntegrationEngine {
     const branch = pinned?.branch ?? `devstudio/delivery/${batch.initiativeId.toLowerCase()}`;
     const lock = strategy === "local-commit" && pinned ? JSON.stringify([destination.id, branch]) : JSON.stringify([batch.initiativeId, repo.id]);
     if (this.busy.has(lock)) throw new Error("another batch is integrating for this repository");
-    if (Object.values(s.batches).some(b => b.id !== batch.id && b.initiativeId === batch.initiativeId &&
-        b.state === "validated" && (pinned && strategy === "local-commit"
-          ? b.destinationRepositoryId === destination.id && b.destinationBranch === branch : b.repositoryId === repo.id))) {
-      throw new Error("another validated batch must finish publication first");
-    }
+    const sameDestination = (b: IntegrationBatch) => pinned && strategy === "local-commit"
+      ? b.destinationRepositoryId === destination.id && b.destinationBranch === branch : b.repositoryId === repo.id;
+    const validatedPeers = Object.values(s.batches).filter(b => b.id !== batch.id && b.initiativeId === batch.initiativeId &&
+      b.state === "validated" && sameDestination(b));
+    // batches of one delivery group are prepared together; a later one builds on an earlier one that is still held back
+    const order = batch.groupId ? s.deliveryGroups[batch.groupId]?.batchIds ?? [] : [];
+    if (validatedPeers.some(b => !batch.groupId || b.groupId !== batch.groupId)) throw new Error("another validated batch must finish publication first");
+    const heldPeer = validatedPeers.filter(b => order.indexOf(b.id) >= 0 && order.indexOf(b.id) < order.indexOf(batch.id)).at(-1);
     this.busy.add(lock);
     const step = (name: IntegrationBatch["steps"][number]["step"], ok: boolean, detail: string) =>
       this.store.mutate(() => batch.steps.push({ step: name, ok, detail, at: nowIso() }));
@@ -90,13 +99,13 @@ export class IntegrationEngine {
         return (accepted.repositoryId ?? this.legacyRepository(accepted)) === repo.id;
       });
       const previous = delivered.at(-1);
-      const previousBatch = s.batches[previous?.batchId ?? ""];
+      const previousBatch = heldPeer ?? s.batches[previous?.batchId ?? ""];
       const expectedLocal = delivered.filter(d => d.strategy === "local-commit").at(-1)?.ref?.split("@")[1] ?? pinned?.expectedHead;
       let delivery = batch.pendingDelivery;
       if (delivery && delivery.strategy !== strategy) throw new Error("validated batch must publish with its original strategy");
       if (!delivery) {
         const legacyRef = previous?.ref?.split("@")[1];
-        const base = previousBatch?.acceptedHead ?? legacyRef ?? pinned?.baseHead ?? items[0].change.baseline;
+        const base = previousBatch?.acceptedHead ?? previousBatch?.validatedHead ?? legacyRef ?? pinned?.baseHead ?? items[0].change.baseline;
         this.store.mutate(() => {
           batch.state = "integrating"; batch.steps = []; batch.repositoryId = repo.id; batch.baseHead = base; batch.deliveryStrategy = strategy;
           if (pinned) {
@@ -166,11 +175,18 @@ export class IntegrationEngine {
         });
         scratch = undefined; // publication may be retried using this exact validated tree
       }
+      if (opts.holdBeforePublish) return batch;
       const candidate = batch.candidatePath!;
       const head = await checkedGit(candidate, "rev-parse", "HEAD");
       if (head !== batch.validatedHead) throw new Error("validated head changed before publication");
-      if (delivery.strategy === "local-commit") await this.publish(destination, candidate, delivery, head, expectedLocal);
+      // what the destination looked like before we touch it is written down first, so a failed group can put it back (even after a restart)
+      const remember = (undo: NonNullable<DeliveryRecord["undo"]>) => this.store.mutate(() => { delivery!.undo ??= undo; });
+      if (delivery.strategy === "local-commit") {
+        remember({ previousRef: expectedLocal });
+        await this.publish(destination, candidate, delivery, head, expectedLocal);
+      }
       if (pinned && delivery.strategy === "patch-bundle") {
+        remember({ createdFile: !existsSync(join(destination.path, `${batch.id.toLowerCase()}.patch`)) });
         const destinationPath = this.publishPatch(destination, batch, delivery);
         this.store.mutate(() => { delivery!.destinationPath = destinationPath; });
       }
@@ -179,9 +195,10 @@ export class IntegrationEngine {
         const [branch] = delivery.ref!.split("@");
         const prior = delivered.filter(d => d.strategy === "pull-request" &&
           d.pullRequest?.owner === target.owner && d.pullRequest?.repository === target.repository).at(-1);
-        const request = await this.pullRequests!.publish({ checkout: candidate, target, branch, head,
+        remember({ previousRef: prior?.ref?.split("@")[1] });
+        const { created, ...request } = await this.pullRequests!.publish({ checkout: candidate, target, branch, head,
           expected: prior?.ref?.split("@")[1], title: s.initiatives[batch.initiativeId]?.title ?? "Dev Studio delivery" });
-        this.store.mutate(() => { Object.assign(target, request); });
+        this.store.mutate(() => { Object.assign(target, request); delivery!.undo = { ...delivery!.undo, createdPullRequest: created }; });
       }
       step("publish", true, delivery.detail);
       step("deliver", true, delivery.pullRequest?.url ?? delivery.ref ?? delivery.artifact!.uri);
@@ -207,6 +224,247 @@ export class IntegrationEngine {
       this.busy.delete(lock);
       if (scratch) rmSync(scratch, { recursive: true, force: true });
     }
+  }
+
+  // ───────── delivery groups: several repositories delivered all-or-nothing ─────────
+
+  /** Register (or find) the group for this exact set of batches and stamp it on each batch. Same batches, same group. */
+  group(initiativeId: string, batchIds: string[], strategy?: IntegrationStrategy): DeliveryGroup {
+    if (!batchIds.length || new Set(batchIds).size !== batchIds.length) throw new Error("a delivery group requires distinct batches");
+    const s = this.store.state;
+    for (const id of batchIds) if (s.batches[id]?.initiativeId !== initiativeId) throw new Error("unknown batch for this initiative");
+    if (strategy && !["patch-bundle", "local-commit", "pull-request"].includes(strategy)) throw new Error("unknown integration delivery strategy");
+    const key = `delivery-group:${initiativeId}:${[...batchIds].sort().join(",")}`;
+    return this.store.mutate(state => {
+      const id = state.idempotency[key] ??= newId("DGRP");
+      const now = nowIso();
+      const group = state.deliveryGroups[id] ??= { id, initiativeId, batchIds: [...batchIds], state: "preparing", detail: "", createdAt: now, updatedAt: now };
+      if (strategy) group.strategy = strategy;
+      for (const batchId of batchIds) state.batches[batchId].groupId = id;
+      return group;
+    });
+  }
+
+  private setGroup(group: DeliveryGroup, patch: Partial<DeliveryGroup>) {
+    this.store.mutate(() => { Object.assign(group, patch, { updatedAt: nowIso() }); });
+  }
+
+  /** The repository a batch belongs to, by the name the person registered it under. */
+  repositoryName(batch: IntegrationBatch) {
+    const s = this.store.state;
+    const id = batch.repositoryId ?? this.legacyRepository(batch) ?? batch.destinationRepositoryId ?? "";
+    return s.repositories[id]?.name ?? "a repository";
+  }
+
+  /** Why a batch could not be prepared, in words a person can act on. */
+  private whyNotReady(batch: IntegrationBatch, error?: unknown) {
+    const where = this.repositoryName(batch);
+    const failed = batch.steps.filter(step => !step.ok).at(-1);
+    const line = (text: string) => text.split("\n").find(row => row.trim())?.trim().slice(0, 200) ?? "";
+    if (error) return `${where}: ${line(error instanceof Error ? error.message : String(error))}`;
+    if (batch.state === "conflict") return `${where}: its changes conflict with what is already in the repository`;
+    if (failed?.step === "validate") return `${where}: the final check on the combined changes did not pass (${line(failed.detail)})`;
+    if (failed) return `${where}: ${line(failed.detail)}`;
+    return `${where}: the changes could not be prepared`;
+  }
+
+  private chainKey(batch: IntegrationBatch) {
+    return `${batch.destinationRepositoryId ?? batch.repositoryId ?? ""}:${batch.destinationBranch ?? ""}`;
+  }
+
+  private forgetCandidate(batch: IntegrationBatch, state?: IntegrationBatch["state"]) {
+    const candidate = batch.candidatePath;
+    this.store.mutate(() => {
+      batch.pendingDelivery = undefined; batch.validatedHead = undefined; batch.candidatePath = undefined; batch.acceptedHead = undefined;
+      if (state) batch.state = state;
+    });
+    if (candidate) rmSync(candidate, { recursive: true, force: true });
+  }
+
+  /**
+   * Deliver every batch of an initiative together: all of them are prepared and checked first, and only then published.
+   * If anything fails, nothing is left delivered (what was published is undone) and the group says why.
+   */
+  async processGroup(initiativeId: string, batchIds: string[], strategy?: IntegrationStrategy): Promise<DeliveryGroup> {
+    const group = this.group(initiativeId, batchIds, strategy);
+    if (group.state === "published" || this.groupsBusy.has(group.id)) return group;
+    this.groupsBusy.add(group.id);
+    const s = this.store.state;
+    const batches = () => group.batchIds.map(id => s.batches[id]);
+    const use = strategy ?? group.strategy;
+    try {
+      if (group.rollingBack) return await this.rollbackGroup(group); // a restart interrupted the undo: finish it
+      const resuming = group.state === "publishing";
+      if (!resuming) {
+        this.setGroup(group, { state: "preparing", detail: "Checking every repository before anything is delivered.", ...(use ? { strategy: use } : {}) });
+        const list = batches();
+        let failure: string | undefined;
+        for (const [index, batch] of list.entries()) {
+          if (batch.state === "published") continue; // delivered earlier and still in place (a retry after an incomplete undo)
+          if (batch.state !== "validated") { // a fresh preparation changes the base later batches for the same place were built on
+            for (const later of list.slice(index + 1)) if (later.state === "validated" && this.chainKey(later) === this.chainKey(batch)) this.forgetCandidate(later, "queued");
+          }
+          try { await this.process(batch.id, use, { holdBeforePublish: true }); }
+          catch (error) { failure = this.whyNotReady(batch, error); break; }
+          if (batch.state !== "validated") { failure = this.whyNotReady(batch); break; }
+        }
+        if (failure) {
+          const prior = (group.published ?? []).filter(id => s.batches[id]?.state === "published");
+          const kept = prior.length ? ` Still in place from an earlier attempt: ${prior.map(id => this.repositoryName(s.batches[id])).join(", ")}.` : "";
+          this.setGroup(group, { state: prior.length ? "partial" : "failed", detail: `${failure}.${kept}` });
+          this.ledger.emitEvent({ eventType: "delivery.group.failed", initiativeId, payload: { groupId: group.id, batchIds: group.batchIds, reason: group.detail } });
+          return group;
+        }
+      }
+      const pending = batches().filter(batch => batch.state === "validated")
+        .sort((a, b) => Number(a.pendingDelivery?.strategy === "pull-request") - Number(b.pendingDelivery?.strategy === "pull-request")); // pull requests last: least reversible
+      this.setGroup(group, { state: "publishing", detail: `Delivering to ${group.batchIds.length} repositories together.`, published: group.published ?? [] });
+      for (const batch of pending) {
+        try {
+          await this.process(batch.id, use);
+          if (batch.state !== "published") throw new Error("the delivery did not finish");
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          const first = reason.split("\n").find(row => row.trim())?.trim().slice(0, 200) ?? "";
+          return await this.rollbackGroup(group, `${this.repositoryName(batch)} could not be delivered: ${first}.`);
+        }
+        this.store.mutate(() => { if (!group.published!.includes(batch.id)) group.published!.push(batch.id); });
+      }
+      this.setGroup(group, { state: "published", rollingBack: false, detail: `Delivered to ${group.batchIds.length} repositories together.` });
+      this.ledger.emitEvent({ eventType: "delivery.group.published", initiativeId, payload: { groupId: group.id, batchIds: group.batchIds } });
+      return group;
+    } catch (error) {
+      // anything unexpected before publication began delivered nothing
+      if (group.state === "preparing") this.setGroup(group, { state: "failed", detail: `Delivery could not start: ${error instanceof Error ? error.message : error}. Nothing was delivered.` });
+      throw error;
+    } finally { this.groupsBusy.delete(group.id); }
+  }
+
+  /** Undo everything this group published (newest first). Anything that cannot be undone is named, never glossed over. */
+  private async rollbackGroup(group: DeliveryGroup, reason?: string): Promise<DeliveryGroup> {
+    const s = this.store.state;
+    const why = reason ?? group.detail;
+    this.setGroup(group, { rollingBack: true, detail: why });
+    const published = [...(group.published ?? [])].reverse().map(id => s.batches[id]).filter(Boolean);
+    // a batch whose own publication failed part-way may have left something behind too
+    const interrupted = group.batchIds.map(id => s.batches[id]).filter(b => b.state === "validated" && b.pendingDelivery?.undo).reverse();
+    const leftovers: string[] = [];
+    const stillOut: string[] = [];
+    for (const batch of [...interrupted, ...published]) {
+      const wasPublished = batch.state === "published";
+      const record = wasPublished ? Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created") : batch.pendingDelivery;
+      if (!record) { leftovers.push(`${this.repositoryName(batch)}: no delivery record was found`); stillOut.push(batch.id); continue; }
+      try {
+        await this.undoPublication(batch, record, wasPublished);
+        this.store.mutate(() => {
+          if (!wasPublished) { record.undo = undefined; return; }
+          record.outcome = "rolled-back"; record.detail = `${record.detail} (undone: the delivery to the other repositories did not complete)`;
+          batch.steps.push({ step: "publish", ok: false, detail: "undone: the delivery to the other repositories did not complete", at: nowIso() });
+        });
+        if (wasPublished) {
+          this.forgetCandidate(batch, "rolled-back");
+          this.requeuePackages(batch, "delivery undone: the delivery to several repositories did not complete");
+        }
+      } catch (error) {
+        if (wasPublished) stillOut.push(batch.id);
+        leftovers.push(this.leftover(batch, record, error));
+      }
+    }
+    this.store.mutate(() => { group.published = stillOut.reverse(); });
+    const undone = published.length - stillOut.length;
+    if (leftovers.length) {
+      this.setGroup(group, { state: "partial", rollingBack: false,
+        detail: `${why} Some of it could not be undone and needs cleaning up by hand: ${leftovers.join("; ")}.` });
+    } else {
+      this.setGroup(group, { state: "rolled-back", rollingBack: false,
+        detail: `${why}${undone ? " What had already been delivered was undone." : ""}` });
+    }
+    this.ledger.emitEvent({ eventType: "delivery.group.rolled_back", initiativeId: group.initiativeId,
+      payload: { groupId: group.id, batchIds: group.batchIds, state: group.state, reason: group.detail } });
+    return group;
+  }
+
+  private leftover(batch: IntegrationBatch, record: DeliveryRecord, error: unknown) {
+    const where = this.repositoryName(batch);
+    const why = (error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200);
+    if (record.pullRequest) return `${where}: the draft pull request${record.pullRequest.number ? ` #${record.pullRequest.number}` : ""} and its branch on GitHub may still exist (${why})`;
+    if (record.strategy === "patch-bundle") return `${where}: the patch file${record.destinationPath ? ` ${record.destinationPath}` : ""} was not removed (${why})`;
+    return `${where}: the branch ${record.ref?.split("@")[0] ?? ""} still has the delivered commit (${why})`;
+  }
+
+  private requeuePackages(batch: IntegrationBatch, note: string) {
+    const s = this.store.state;
+    this.store.mutate(() => {
+      for (const id of batch.changeSetIds) {
+        const execution = s.executions[s.changeSets[id]?.executionId];
+        const item = execution && s.packageStates[packageKey(execution.planId, execution.workPackageId)];
+        if (!item || (item.state !== "Integrated" && item.state !== "Delivered")) continue;
+        this.advancePackage(execution.planId, execution.workPackageId, "IntegrationQueued", note);
+        refreshInitiativeDelivery(s, execution.planId);
+      }
+    });
+  }
+
+  /** Reverse one publication. `published` is false for a batch whose own publication failed, where our push may never have landed. */
+  private async undoPublication(batch: IntegrationBatch, record: DeliveryRecord, published: boolean) {
+    const s = this.store.state;
+    const destination = s.repositories[batch.destinationRepositoryId ?? batch.repositoryId ?? ""];
+    if (!destination) throw new Error("the delivery repository is no longer registered");
+    if (record.strategy === "local-commit") {
+      if (realpathSync(destination.path) !== destination.path) throw new Error("delivery repository path changed");
+      const [branch, head] = record.ref!.split("@");
+      const ref = `refs/heads/${branch}`;
+      const previous = record.undo?.previousRef;
+      const found = await git(destination.path, "rev-parse", "--verify", "--quiet", ref);
+      const current = found.code === 0 ? found.stdout.trim() : undefined;
+      if (current === previous) return; // already as it was before
+      if (current !== head) {
+        if (published) throw new Error("the branch changed after delivery, so it was left as it is");
+        return; // our update never landed
+      }
+      // the expected old value makes git refuse if anything else moved the branch in the meantime
+      if (previous) await checkedGit(destination.path, "update-ref", ref, previous, head);
+      else await checkedGit(destination.path, "update-ref", "-d", ref, head);
+    } else if (record.strategy === "patch-bundle") {
+      const path = record.destinationPath ?? (batch.destinationRepositoryId ? join(destination.path, `${batch.id.toLowerCase()}.patch`) : undefined);
+      if (!path || !record.undo?.createdFile) return; // artifact-only bundles and files that were already there need no undo
+      const present = lstatSync(path, { throwIfNoEntry: false });
+      if (!present) return;
+      const patch = record.artifact && this.artifacts.get(record.artifact.uri);
+      if (!present.isFile() || !patch || !readFileSync(path).equals(patch)) throw new Error("the file was changed after delivery, so it was left in place");
+      rmSync(path);
+    } else if (record.strategy === "pull-request") {
+      const pr = record.pullRequest;
+      if (!pr) return;
+      if (!this.pullRequests?.rollback) throw new Error("the pull-request publisher cannot undo a delivery");
+      const [branch, head] = record.ref!.split("@");
+      await this.pullRequests.rollback({ target: { owner: pr.owner, repository: pr.repository, base: pr.base }, branch, head, number: pr.number,
+        previous: record.undo?.previousRef, created: record.undo?.createdPullRequest });
+    }
+  }
+
+  /**
+   * Startup recovery. A group that was publishing when the controller stopped is finished (publication is idempotent) or its undo is
+   * finished; a group that was still preparing delivered nothing and is simply marked as not delivered.
+   */
+  async resumeGroups(): Promise<string[]> {
+    const s = this.store.state;
+    const notes: string[] = [];
+    for (const group of Object.values(s.deliveryGroups)) {
+      if (group.state === "preparing") {
+        const kept = (group.published ?? []).filter(id => s.batches[id]?.state === "published").map(id => this.repositoryName(s.batches[id]));
+        this.setGroup(group, kept.length
+          ? { state: "partial", detail: `The controller restarted while delivery was being retried. Still in place from an earlier attempt: ${kept.join(", ")}. Try delivering again to finish.` }
+          : { state: "failed", detail: "The controller restarted while the changes were being checked. Try delivering again." });
+        notes.push(`${group.id}: interrupted while preparing`);
+      } else if (group.state === "publishing") {
+        notes.push(`${group.id}: resumed ${group.rollingBack ? "undo" : "delivery"}`);
+        await this.processGroup(group.initiativeId, group.batchIds, group.strategy).catch(error => {
+          this.setGroup(group, { state: "partial", rollingBack: false, detail: `Delivery could not be resumed after a restart: ${error instanceof Error ? error.message : error}` });
+        });
+      }
+    }
+    return notes;
   }
 
   private advancePackage(planId: string, id: string, state: WorkPackageState, note: string) {

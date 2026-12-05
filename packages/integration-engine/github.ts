@@ -1,10 +1,18 @@
 import { checkedGit, git, run } from "../common/fsutil.ts";
 
 export interface PullRequestTarget { owner: string; repository: string; base: string }
-export interface PublishedPullRequest { number: number; url: string }
+/** `created` is false when an open draft for the branch already existed (for example from an earlier delivery). */
+export interface PublishedPullRequest { number: number; url: string; created?: boolean }
+export interface PullRequestRollback { target: PullRequestTarget; branch: string; head: string; number?: number;
+  /** Branch head before this publication; absent when the branch did not exist. */ previous?: string; created?: boolean }
 export interface PullRequestPublisher {
   target(repositoryPath: string): Promise<PullRequestTarget>;
   publish(request: { checkout: string; target: PullRequestTarget; branch: string; head: string; expected?: string; title: string }): Promise<PublishedPullRequest>;
+  /**
+   * Undo a publication: close the draft pull request and delete its branch, or put the branch back to `previous`.
+   * Must leave the branch alone when it no longer points at `head`. Optional: a publisher without it cannot undo.
+   */
+  rollback?(request: PullRequestRollback): Promise<void>;
 }
 
 function repositoryCoordinates(remote: string) {
@@ -41,9 +49,9 @@ export class GitHubPublisher implements PullRequestPublisher {
     return { ...coordinates, base: data.default_branch };
   }
 
-  private api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object) {
+  private api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object, method = body ? "POST" : "GET") {
     return this.fetcher(`https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repository)}${path}`, {
-      method: body ? "POST" : "GET",
+      method,
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
       headers: {
@@ -85,6 +93,7 @@ export class GitHubPublisher implements PullRequestPublisher {
       return (await response.json() as { number?: number }[])[0];
     };
     let pull = await existing();
+    let created = false;
     if (!pull) {
       const response = await this.api(target, "/pulls", token, {
         title: title.slice(0, 200), head: branch, base: target.base, draft: true,
@@ -92,9 +101,33 @@ export class GitHubPublisher implements PullRequestPublisher {
       });
       if (response.status === 422) pull = await existing(); // another request may have created it
       else if (!response.ok) throw new Error(`could not create draft pull request (HTTP ${response.status})`);
-      else pull = await response.json() as { number?: number };
+      else { pull = await response.json() as { number?: number }; created = true; }
     }
     if (!pull?.number || !Number.isSafeInteger(pull.number) || pull.number < 1) throw new Error("GitHub returned no valid pull request");
-    return { number: pull.number, url: `https://github.com/${target.owner}/${target.repository}/pull/${pull.number}` };
+    return { number: pull.number, url: `https://github.com/${target.owner}/${target.repository}/pull/${pull.number}`, created };
+  }
+
+  async rollback({ target, branch, head, number, previous, created }: PullRequestRollback) {
+    if (target.base === branch || !/^devstudio\/delivery\/init-[a-z0-9]+$/.test(branch)) throw new Error("pull requests must use a Dev Studio delivery branch");
+    const token = this.credential();
+    const refPath = `/git/refs/heads/${branch.split("/").map(encodeURIComponent).join("/")}`;
+    const current = await this.api(target, refPath, token);
+    let sha: string | undefined;
+    if (current.status !== 404) {
+      if (!current.ok) throw new Error(`could not read the delivery branch (HTTP ${current.status})`);
+      sha = (await current.json() as { object?: { sha?: string } }).object?.sha;
+    }
+    if (sha === undefined && previous) throw new Error("the delivery branch is gone; it was not restored");
+    if (sha !== undefined && sha !== head && sha !== previous) throw new Error("the delivery branch changed after publication, so it was left alone");
+    // close the draft first so a half-undone delivery never leaves an open request pointing at a deleted branch
+    if (number && (!previous || created)) {
+      const closed = await this.api(target, `/pulls/${number}`, token, { state: "closed" }, "PATCH");
+      if (!closed.ok) throw new Error(`could not close draft pull request #${number} (HTTP ${closed.status})`);
+    }
+    if (sha === undefined || sha === previous) return; // the branch never moved, or is already back
+    const moved = previous
+      ? await this.api(target, refPath, token, { sha: previous, force: true }, "PATCH")
+      : await this.api(target, refPath, token, undefined, "DELETE");
+    if (!moved.ok && moved.status !== 404 && moved.status !== 422) throw new Error(`could not ${previous ? "restore" : "delete"} the delivery branch (HTTP ${moved.status})`);
   }
 }
