@@ -6,6 +6,7 @@ import { MAX_PACKAGES, parseProposalText, validateProposal, type ProposedPackage
 import { exportNames, planningPrompt, type PlanProposer } from "./plan-proposer.ts";
 import { directoryNames } from "../common/names.ts";
 import { compositeCommand } from "../workspace-manager/composite.ts";
+import { renderPackageObjective } from "../prompts/index.ts";
 
 /** Only workflows that produce changes may be split; review, audit and demo plans are never decomposed. */
 export const DECOMPOSABLE: readonly Workflow[] = ["feature", "fix", "bootstrap", "modernization", "performance", "migration", "conversion"];
@@ -115,7 +116,7 @@ export class ModelSupervisor implements PiSupervisor {
     const verifiable = !!w.spec.verifyCommand;
     w.metadata.id = item.id;
     w.spec.title = item.title;
-    w.spec.objective = `${item.objective}\n\nThis is one part of a larger request; leave the other parts to the other work packages. Full request: ${overall}`;
+    w.spec.objective = renderPackageObjective({ objective: item.objective, request: overall });
     const inherited = spans ? item.repositoryIds!.flatMap(id => templates[indexOf(id)].spec.scope.protected.map(glob => `${dirs[indexOf(id)]}/${glob}`)) : template.spec.scope.protected;
     w.spec.scope = { writable: item.writable, protected: [...new Set([...inherited, ...item.protected])] };
     w.spec.dependencies = item.dependsOn.map(dep => ({ package: dep, kind: "artifact" as const, condition: "integrated" }));
