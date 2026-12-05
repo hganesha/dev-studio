@@ -8,6 +8,7 @@
  *
  * Use --jobs --runtime native|docker to execute authenticated jobs. Use --once for inventory registration.
  */
+import { workerPlatform } from "../../../packages/common/platform.ts";
 import { hostname } from "node:os";
 import { ComponentRegistry } from "../../../packages/environment-factory/component-registry.ts";
 import { discoverLocalRunner } from "../../../packages/environment-factory/runner-registry.ts";
@@ -30,8 +31,11 @@ async function post(path: string, body: unknown) {
 }
 
 async function main() {
-  const docker = (await run("docker", ["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 5000 }).catch(() => ({ code: 1 }))).code === 0;
-  const discovered = await discoverLocalRunner(new ComponentRegistry(), { dockerAvailable: docker });
+  const details = await run("docker", ["info", "--format", "{{.OSType}} {{.Architecture}} {{.NCPU}} {{.MemTotal}}"], { timeoutMs: 5000 });
+  const [dockerOs, dockerArch, dockerCpu, dockerMem] = details.stdout.trim().split(" ");
+  const dockerPlatform = workerPlatform(dockerOs, dockerArch);
+  const docker = details.code === 0 && dockerPlatform?.os === "linux";
+  const discovered = await discoverLocalRunner(new ComponentRegistry());
   const jobRuntime = flags.jobs ? flags.runtime ?? "native" : undefined;
   if (jobRuntime && jobRuntime !== "native" && jobRuntime !== "docker") throw new Error("--runtime must be native or docker");
   if (jobRuntime && !process.env.DEVSTUDIO_TOKEN) throw new Error("--jobs requires a runner-scoped DEVSTUDIO_TOKEN");
@@ -39,9 +43,7 @@ async function main() {
     throw new Error("runner jobs require HTTPS outside loopback");
   }
   if (jobRuntime === "docker" && !docker) throw new Error("Docker runtime requested but unavailable");
-  const dockerDetails = jobRuntime === "docker" ? await run("docker", ["info", "--format", "{{.Architecture}} {{.NCPU}} {{.MemTotal}}"]) : undefined;
-  const [dockerArch, dockerCpu, dockerMem] = (dockerDetails?.stdout.trim() ?? "").split(" ");
-  const jobPlatform = jobRuntime === "docker" ? { os: "linux", architecture: /arm|aarch/.test(dockerArch) ? "arm64" : "amd64" } : discovered.platform;
+  const jobPlatform = jobRuntime === "docker" ? dockerPlatform! : discovered.platform;
   const reg = {
     ...discovered,
     platform: jobPlatform,
@@ -53,7 +55,7 @@ async function main() {
     poolId: flags.pool ?? "daemon",
     securityProfiles: flags.security ? flags.security.split(",") : discovered.securityProfiles,
     networkProfiles: flags.network ? flags.network.split(",") : jobRuntime === "docker" ? ["restricted", "approved-registry", "approved-model-endpoints"] : discovered.networkProfiles,
-    installedComponents: jobRuntime === "native" ? discovered.installedComponents : discovered.installedComponents.filter(c => c.componentId !== "harness.fixture"),
+    installedComponents: jobRuntime === "docker" ? [] : discovered.installedComponents,
   };
   log(`discovered ${reg.platform.os}-${reg.platform.architecture}, runtimes=[${reg.runtimes}], ${reg.installedComponents.length} components, ${reg.capacity.cpu} vCPU / ${reg.capacity.memoryGB} GB`);
   if (flags.once) { console.log(JSON.stringify(reg, null, 2)); if (flags["dry-run"]) return; }

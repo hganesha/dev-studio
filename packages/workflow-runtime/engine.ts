@@ -94,6 +94,10 @@ export class WorkflowEngine {
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
     if (!wp) throw new Error(`unknown work package ${wpId}`);
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
+    if (plan.executionTarget) {
+      if (opts.runnerId && opts.runnerId !== plan.executionTarget.runnerId) throw new Error("Dispatch runner differs from approved target");
+      opts = { ...opts, runnerId: plan.executionTarget.runnerId };
+    }
     const r = this.readiness(planId).find((x) => x.packageId === wpId)!;
     if (!plan.approved || r.blockedBy.length || !r.ready && !opts.force) throw new Error(`work package not dispatchable: ${r.reasons.join("; ")}`);
     for (const source of wp.spec.repositories) {
@@ -327,7 +331,7 @@ export class WorkflowEngine {
     const profile: RepositoryProfile | undefined = (sharedMembers || snapshot.commitSha !== wp.spec.repositories[0].baseline) && snapshot.sourcePath
       ? await scanRepository(repo.id, snapshot.sourcePath)
       : snapshot.profile ?? s.profiles[repo.id];
-    live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), environmentId, profile };
+    live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), ...(plan.executionTarget && { platform: plan.executionTarget.platform, requiredRuntime: plan.executionTarget.runtime }), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
     // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
     if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
@@ -571,6 +575,7 @@ export class WorkflowEngine {
     const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
     const version = integration.binaryVersion ?? runnerPreflight?.version;
     const evidence: ExecutionEvidence = {
+      executionTarget: { runnerId: pp.runnerId, runtime: pp.runtime, platform: compiled.graph.platform },
       executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
       contextDigest: descriptor.contextDigest, environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,

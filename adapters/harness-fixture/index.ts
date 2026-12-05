@@ -3,7 +3,7 @@ import { CliHarnessAdapter, launchPrompt, tryJson } from "../harness-common/base
 import { ROOT } from "../../packages/common/fsutil.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentEvent, HarnessCapabilities, PreflightResult, AgentContextBundle, RuntimeHandle, LaunchSpec, SessionHandle } from "../../packages/contracts/index.ts";
-import { writeFileSync, appendFileSync } from "node:fs";
+import { writeFileSync, appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -15,7 +15,7 @@ import { join } from "node:path";
 class FixtureHarnessAdapter extends CliHarnessAdapter {
   constructor() {
     super({
-      id: "fixture", binary: process.execPath, versionArgs: ["--version"],
+      id: "fixture", binary: "node", versionArgs: ["--version"],
       declaredSurfaces: ["acp", "subagents"],
       capabilities: {
         integration: { preferred: "fixture.cli", fallback: null },
@@ -35,7 +35,10 @@ class FixtureHarnessAdapter extends CliHarnessAdapter {
   // model tier as flags; it echoes the tier in its session line.
   async prepare(ctx: AgentContextBundle, rt: RuntimeHandle): Promise<LaunchSpec> {
     const { model, effort } = ctx.workPackage.spec.execution;
-    return { command: process.execPath, args: [resolve(ROOT, "adapters/harness-fixture/agent.mjs"), launchPrompt(ctx), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])], env: {}, cwd: rt.workspacePath };
+    const script = resolve(ROOT, "adapters/harness-fixture/agent.mjs");
+    const args = [launchPrompt(ctx), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+    if (rt.runtime === "docker") return { command: "node", args: ["--input-type=module", "-", ...args], stdin: readFileSync(script, "utf8"), env: {}, cwd: "/workspace" };
+    return { command: process.execPath, args: [script, ...args], env: {}, cwd: rt.workspacePath };
   }
   async steer(session: SessionHandle, instruction: string): Promise<void> {
     const s = this.sessions.get(session.sessionId); if (!s) throw new Error("unknown session");

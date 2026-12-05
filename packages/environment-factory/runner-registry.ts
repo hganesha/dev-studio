@@ -1,3 +1,4 @@
+import { nativePlatform } from "../common/platform.ts";
 import os from "node:os";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -5,12 +6,12 @@ import YAML from "yaml";
 import { ROOT, run } from "../common/fsutil.ts";
 import { probeInstalledIntegrations } from "../runner-transport/integration-probes.ts";
 import { nowIso } from "../common/canonical.ts";
-import type { RunnerRegistration, ComponentRef, RuntimeKind, Platform } from "../contracts/index.ts";
+import type { RunnerRegistration, ComponentRef, Platform } from "../contracts/index.ts";
 import type { ComponentRegistry } from "./component-registry.ts";
 
 /** Runner daemon local discovery (§20.1 registration + resource inventory). Probes the real host. */
-export async function discoverLocalRunner(registry: ComponentRegistry, opts: { dockerAvailable: boolean }): Promise<RunnerRegistration> {
-  const platform: Platform = { os: process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "windows" : "linux", architecture: process.arch === "arm64" ? "arm64" : "amd64" };
+export async function discoverLocalRunner(registry: ComponentRegistry): Promise<RunnerRegistration> {
+  const platform: Platform = nativePlatform();
   const installed: ComponentRef[] = [];
   const probes = registry.list().filter((c) => c.spec.bindings.native && c.metadata.category !== "os" && c.metadata.id !== "harness.fixture");
   await Promise.all(probes.map(async (c) => {
@@ -27,11 +28,10 @@ export async function discoverLocalRunner(registry: ComponentRegistry, opts: { d
   }
   // the fixture harness only needs node — always available where the control plane runs
   installed.push({ componentId: "harness.fixture", version: "1.0.0" });
-  const runtimes: RuntimeKind[] = ["native"]; if (opts.dockerAvailable) runtimes.push("docker");
   return {
     runnerId: `local-${os.hostname().slice(0, 12)}`,
     poolId: "local",
-    platform, runtimes,
+    platform, runtimes: ["native"],
     integrationProbes: await probeInstalledIntegrations(installed),
     installedComponents: installed.sort((a, b) => a.componentId.localeCompare(b.componentId)),
     cachedImages: [],
@@ -39,7 +39,7 @@ export async function discoverLocalRunner(registry: ComponentRegistry, opts: { d
     hardwareCapabilities: [],
     securityProfiles: ["standard"],
     // native processes cannot enforce a restricted egress network; only Docker can
-    networkProfiles: opts.dockerAvailable ? ["restricted", "approved-registry", "approved-model-endpoints", "open"] : ["approved-registry", "approved-model-endpoints", "open"],
+    networkProfiles: ["approved-registry", "approved-model-endpoints", "open"],
     status: "ready",
     costPerHour: 0,
     provisioningSeconds: 2,
