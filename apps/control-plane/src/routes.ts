@@ -9,6 +9,7 @@ import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
 import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 import { registerPromptRoutes } from "./prompt-routes.ts";
+import { registerEnvironmentRoutes } from "./environment-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -35,6 +36,7 @@ const err = (reply: FastifyReply, e: any, code = 400) => reply.code(code).send({
 export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
+  await registerEnvironmentRoutes(app, p);
 
   // ── overview ──
   app.get("/api/overview", wrap(async () => {

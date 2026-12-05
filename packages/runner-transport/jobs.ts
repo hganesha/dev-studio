@@ -31,7 +31,12 @@ export interface JobOperations {
   preflight: { input: { harness: HarnessId }; output: RemotePreflight };
   launch: { input: { harness: HarnessId; context: AgentContextBundle }; output: null };
   events: { input: { cursor: number }; output: { lines: OutputLine[]; exit?: number | null } };
-  command: { input: { command: string; timeoutMs: number }; output: ExecResult };
+  /**
+   * `secrets`: environment variables for this one command, filled by the controller with the runner's own environment and
+   * runner secrets that opt in to runners (SecretKind.runnerEnv). The runner keeps them for the command only and scrubs
+   * their values from the output it returns.
+   */
+  command: { input: { command: string; timeoutMs: number; secrets?: Record<string, string> }; output: ExecResult };
   input: { input: { text: string | null }; output: null };
   inspect: { input: null; output: RuntimeStatus };
   collect: { input: null; output: { patch: string; report?: string; blockedPath?: boolean } };

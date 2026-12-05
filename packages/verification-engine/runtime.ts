@@ -5,13 +5,18 @@ import { checkedGit, run, type ExecResult } from "../common/fsutil.ts";
 import type { ComponentRegistry } from "../environment-factory/component-registry.ts";
 import type { EnvironmentRecord, RuntimeAdapter, RuntimeHandle, RuntimeKind } from "../contracts/index.ts";
 
-export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutMs = 600_000): Promise<ExecResult> {
+/**
+ * Runs one command in a runtime. `secretEnv` (a remote runner's job secrets) is added to that one process's environment only:
+ * for Docker it is passed by name (`-e NAME`) so no value appears on a command line.
+ */
+export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutMs = 600_000, secretEnv: Record<string, string> = {}): Promise<ExecResult> {
   if (runtime.runCommand) return runtime.runCommand(command, timeoutMs);
   if (runtime.runtime === "docker") {
-    return run("docker", ["exec", "-w", "/workspace", runtime.runtimeId, "sh", "-c", command], { timeoutMs });
+    const names = Object.keys(secretEnv).flatMap(name => ["-e", name]);
+    return run("docker", ["exec", ...names, "-w", "/workspace", runtime.runtimeId, "sh", "-c", command], { timeoutMs, env: names.length ? { ...process.env, ...secretEnv } : undefined });
   }
   if (runtime.runtime !== "native") throw new Error(`verification unavailable on ${runtime.runtime}`);
-  return run("bash", ["--noprofile", "--norc", "-c", command], { cwd: runtime.workspacePath, env: runtime.env, timeoutMs });
+  return run("bash", ["--noprofile", "--norc", "-c", command], { cwd: runtime.workspacePath, env: { ...runtime.env, ...secretEnv }, timeoutMs });
 }
 
 export type VerifyTree = (source: string, commit: string, environment: EnvironmentRecord, command: string, overlay?: { commit: string; paths: string[] }) => Promise<ExecResult>;

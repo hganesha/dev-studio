@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api } from "../api";
+import { tierSourceWords } from "../tierWords";
 import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, checkLabel, Disclosure, Drawer, Empty, Field, KV, Segmented, Table, time } from "../ui";
 import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } from "../../../../packages/contracts/index.ts";
@@ -40,7 +41,7 @@ function PlannerPrompt({ plan }: { plan: ExecutionPlan }) {
 interface PublishingView {
   publish: { registry: string; tokenEnv?: string; tag?: string; repositories?: string[] } | null; eligible: boolean; editable: boolean; spans: boolean;
   repositories: { id: string; name: string; eligible: boolean; selected: boolean; package: { name: string; version?: string } | null }[];
-  package: { name: string; version?: string } | null; tokenEnv: string; tokenSet: boolean;
+  package: { name: string; version?: string } | null; tokenEnv: string; tokenSet: boolean; tokenSecrets?: { kind: string; id: string }[];
 }
 
 /** Choose whether this step's repository is published as a package once delivered. Only before the plan is approved. */
@@ -59,7 +60,8 @@ function PublishSection({ planId, pkgId, reload }: { planId: string; pkgId: stri
   return <section><h4 style={{ marginTop: 0 }}>Publish as a package</h4>
     {current && !edit && <>
       <p style={{ marginTop: 0 }}>When this is delivered, <b>{published.join(", ") || info.package?.name}</b> {published.length > 1 ? "are" : "is"} published to <span className="mono">{current.registry}</span>{current.tag ? <> (tag <span className="mono">{current.tag}</span>)</> : null}. The step has to raise the version{!info.spans && info.package?.version ? <> (now {info.package.version})</> : null}, and it is not done until it has; the package is published after every repository in the task has been delivered, and taken down again if the delivery is undone.</p>
-      {!info.tokenSet && <div className="warnbox">The credential variable <span className="mono">{current.tokenEnv ?? info.tokenEnv}</span> is not set on this server, so delivery will stop before anything is delivered. Set it, then deliver.</div>}
+      {!info.tokenSet && !info.tokenSecrets?.length && <div className="warnbox">The credential variable <span className="mono">{current.tokenEnv ?? info.tokenEnv}</span> is not set on this server, so delivery will stop before anything is delivered. Set it, then deliver.</div>}
+      {!info.tokenSet && !!info.tokenSecrets?.length && <div className="dim">The credential variable <span className="mono">{current.tokenEnv ?? info.tokenEnv}</span> is not set on this server. A registry token is set for {info.tokenSecrets.map(s => `${s.kind} ${s.id}`).join(", ")} (Settings → Environments); delivery uses it when the step runs there, and stops before anything is delivered otherwise.</div>}
       {info.editable && <div className="row gap"><Btn small onClick={() => { setRegistry(current.registry); setTokenEnv(current.tokenEnv ?? ""); setTag(current.tag ?? ""); startEdit(); }}>Change</Btn>
         <Btn small kind="ghost" busy={busy === "Stop publishing"} onClick={() => run("Stop publishing", () => api(`/plans/${planId}/packages/${pkgId}/publishing`, undefined, "DELETE"), after)}>Don’t publish</Btn></div>}
     </>}
@@ -136,7 +138,7 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
       {attempts.length > 0 && <section><h4 style={{ marginTop: 0 }}>Attempts</h4>
         <Table rows={attempts} onRow={(e) => go(`work/${summaryId}/run?ex=${e.executionId}`)} cols={[
           { k: "attempt", h: "#" }, { k: "state", h: "Result", r: (e) => <Badge>{e.state}</Badge> },
-          { k: "modelTier", h: "Tier", r: (e) => e.modelTier ? <span title={e.modelTier.ignored ?? `${e.harness}: ${e.modelTier.model ?? "default model"}${e.modelTier.effort ? `, effort ${e.modelTier.effort}` : ""}`}>
+          { k: "modelTier", h: "Tier", r: (e) => e.modelTier ? <span title={e.modelTier.ignored ?? `${e.harness}: ${e.modelTier.model ?? "default model"}${e.modelTier.effort ? `, effort ${e.modelTier.effort}` : ""}, from ${tierSourceWords(e.modelTier)}`}>
             {e.modelTier.tier}{e.modelTier.escalated ? " ↑" : ""}</span> : <span className="dim">—</span> },
           { k: "startedAt", h: "Started", r: (e) => time(e.startedAt) }, { k: "error", h: "Note", r: (e) => <span className="dim">{e.error ?? ""}</span> }]} />
       </section>}

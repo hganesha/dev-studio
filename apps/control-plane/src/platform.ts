@@ -38,13 +38,19 @@ import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
 import { PullRuntimeAdapter } from "../../../adapters/runtime-remote/transport.ts";
 import { RemoteRuntimeAdapter } from "../../../adapters/runtime-remote/index.ts";
 import { PromptStore } from "../../../packages/prompts/index.ts";
+import { SecretStore, defaultSecretsKeyFile } from "../../../packages/persistence/secrets.ts";
+import { tokenVariable } from "../../../packages/integration-engine/registry.ts";
+import { createEnvironmentService } from "./environments.ts";
+import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
 export async function createPlatform(opts: { dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
-  planProposer?: PlanProposer } = {}) {
+  planProposer?: PlanProposer;
+  /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
+  secretsKeyFile?: string } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -54,12 +60,16 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const registry = new ComponentRegistry();
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
+  // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
+  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile());
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
   const dockerCaps = await docker.discover();
   const remoteJobs = new RunnerJobs();
-  const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
+  const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts,
+    // a runner's commands get only its own environment's and its own secrets that opt in to runners (none do yet)
+    ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
   if (dockerCaps.available) runtimes.docker = docker;
 
   // runner daemon registration (in-process for the local edition) + declared enterprise pools
@@ -109,7 +119,10 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts });
-  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN));
+  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN), undefined,
+    // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
+    (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
+  const environments = createEnvironmentService({ store, ledger, secrets, runnerInventory, isLocalRunner: id => localIds.has(id) });
   const reconciled = opts.reconcile === false ? [] : await engine.reconcile();
   // a delivery to several repositories that was mid-way when the controller stopped is finished (or its undo is) in the background
   const groupsResumed: Promise<string[]> = opts.reconcile === false ? Promise.resolve([]) : integration.resumeGroups().catch(() => []);
@@ -424,8 +437,10 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
         selected: spans ? Boolean(wp.spec.publish?.repositories?.includes(source.id)) : Boolean(wp.spec.publish) };
     }));
     const tokenEnv = wp.spec.publish?.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
+    // where else a registry token is set; which one a delivery uses depends on where its step runs (never the value)
+    const tokenSecrets = secrets.list().filter(info => info.name === "registry-token").map(info => info.scope);
     return { publish: wp.spec.publish ?? null, spans, repositories, eligible: repositories.some(r => r.eligible), editable: !plan.approved,
-      package: !spans ? repositories[0].package : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]) };
+      package: !spans ? repositories[0].package : null, tokenEnv, tokenSet: Boolean(process.env[tokenEnv]), tokenSecrets };
   }
 
   // ───────── conformance fixtures ─────────
@@ -510,7 +525,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, prompts, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

@@ -13,7 +13,12 @@ import type { PullRequestPublisher, PullRequestTarget } from "./github.ts";
 import { approvedPlanDigest } from "../planning-engine/supervisor.ts";
 import { matchesAny } from "../common/glob.ts";
 import { scopeIn } from "../common/scope.ts";
-import { NpmPublisher, type PackagePublisher } from "./registry.ts";
+import { NpmPublisher, tokenVariable, type PackagePublisher, type PublishTarget } from "./registry.ts";
+import type { SecretSource } from "../persistence/secrets.ts";
+
+/** Resolves the registry token for one publish target and the environment and runner its steps ran on. */
+export type RegistryTokenResolver = (target: PublishTarget, scope: { environmentId?: string; runnerId?: string }) => { value: string; source: SecretSource } | undefined;
+const sourceWords = (source: SecretSource) => source.kind === "server-env" ? `the server variable ${source.id}` : `the ${source.kind} ${source.id} secret`;
 import { buildComposite, inSharedWorkspace, type CompositeMember } from "../workspace-manager/composite.ts";
 
 export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-report">;
@@ -21,7 +26,9 @@ export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-
 export class IntegrationEngine {
   private busy = new Set<string>();
   private groupsBusy = new Set<string>();
-  constructor(private store: OperationalStore, private ledger: EventLedger, private artifacts: ArtifactStore, private verify: VerifyTree, private pullRequests?: PullRequestPublisher, private packages: PackagePublisher = new NpmPublisher()) {}
+  constructor(private store: OperationalStore, private ledger: EventLedger, private artifacts: ArtifactStore, private verify: VerifyTree, private pullRequests?: PullRequestPublisher, private packages: PackagePublisher = new NpmPublisher(),
+    /** The registry token for a publish, resolved at the point of use (environment → runner → server variable). See SecretStore.resolve. */
+    private registryToken: RegistryTokenResolver = (target) => { const variable = tokenVariable(target); return process.env[variable] ? { value: process.env[variable]!, source: { kind: "server-env", id: variable } } : undefined; }) {}
 
   enqueue(initiativeId: string, changeSetIds: string[]): IntegrationBatch {
     if (!changeSetIds.length || new Set(changeSetIds).size !== changeSetIds.length) throw new Error("batch requires distinct change sets");
@@ -276,7 +283,8 @@ export class IntegrationEngine {
         }
         const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path) : undefined;
         delivery = await this.prepareDelivery(batch, scratch, head, base, strategy, branch, target);
-        delivery.package = await this.preparePackage(items.flatMap(i => i.wp.spec.publish && (!i.wp.spec.publish.repositories || i.wp.spec.publish.repositories.includes(i.repo.id)) ? [i.wp.spec.publish] : []), scratch);
+        const publishing = items.filter(i => i.wp.spec.publish && (!i.wp.spec.publish.repositories || i.wp.spec.publish.repositories.includes(i.repo.id)));
+        delivery.package = await this.preparePackage(publishing.map(i => i.wp.spec.publish!), scratch, publishing.map(i => i.execution.placement));
         this.store.mutate(() => {
           batch.state = "validated";
           batch.pendingDelivery = delivery;
@@ -563,28 +571,45 @@ export class IntegrationEngine {
     this.ledger.emitEvent({ eventType: "delivery.pr.created", initiativeId: batch.initiativeId, payload: { batchId: batch.id, head, pullRequest: target } });
   }
 
+  /**
+   * The registry token for a package and where it came from. The steps that publish it name the environment and runner they
+   * ran on; they must agree on whose credential that is, or the delivery stops before anything is published.
+   */
+  private credentialFor(target: PublishTarget, scope: { environmentId?: string; runnerId?: string } | undefined) {
+    return this.registryToken(target, scope ?? {});
+  }
+
   /** What to publish for a batch, checked now so that nothing is delivered if the registry would refuse it. */
-  private async preparePackage(wanted: { registry: string; tokenEnv?: string; tag?: string }[], checkout: string): Promise<DeliveryRecord["package"]> {
+  private async preparePackage(wanted: { registry: string; tokenEnv?: string; tag?: string }[], checkout: string,
+    placements: ({ runnerId: string; environmentId?: string } | undefined)[] = []): Promise<DeliveryRecord["package"]> {
     if (!wanted.length) return undefined;
     const target = wanted[0];
     if (wanted.some(other => other.registry !== target.registry || other.tokenEnv !== target.tokenEnv || other.tag !== target.tag)) throw new Error("steps in one repository name different registries");
-    this.packages.ready(target);
+    const scopes = placements.map(p => p && { ...(p.environmentId && { environmentId: p.environmentId }), runnerId: p.runnerId });
+    const sources = scopes.map(scope => this.credentialFor(target, scope)?.source);
+    if (new Set(sources.map(source => JSON.stringify(source ?? null))).size > 1) {
+      throw new Error(`the steps that publish this package ran in places with different registry tokens (${sources.map(s => s ? sourceWords(s) : "none").join(", ")}); run them in one environment`);
+    }
+    const credentialScope = scopes[0];
+    const credential = this.credentialFor(target, credentialScope);
+    this.packages.ready(target, credential?.value);
     const identity = this.packages.identify(checkout);
-    if (await this.packages.exists(target, identity)) throw new Error(`${identity.name}@${identity.version} is already published to ${target.registry}; raise the version in package.json`);
-    return { ...identity, registry: target.registry, tokenEnv: target.tokenEnv, tag: target.tag, state: "ready" };
+    if (await this.packages.exists(target, identity, credential?.value)) throw new Error(`${identity.name}@${identity.version} is already published to ${target.registry}; raise the version in package.json`);
+    return { ...identity, registry: target.registry, tokenEnv: target.tokenEnv, tag: target.tag, state: "ready", ...(credentialScope && { credentialScope }) };
   }
 
   private async publishPackage(batch: IntegrationBatch, record: DeliveryRecord, checkout: string) {
     const pkg = record.package;
     if (!pkg || pkg.state === "published") return;
     const target = { registry: pkg.registry, tokenEnv: pkg.tokenEnv, tag: pkg.tag };
+    const credential = this.credentialFor(target, pkg.credentialScope);
     this.store.mutate(() => { pkg.state = "publishing"; }); // written down first: a crash now still lets the undo find it
     // a retry after a crash may find it already there (it was unused when checked)
-    if (!(await this.packages.exists(target, pkg))) await this.packages.publish(checkout, target, pkg);
+    if (!(await this.packages.exists(target, pkg, credential?.value))) await this.packages.publish(checkout, target, pkg, credential?.value);
     this.store.mutate(() => {
       pkg.state = "published";
       record.detail = `${record.detail}; published ${pkg.name}@${pkg.version} to ${pkg.registry}`;
-      batch.steps.push({ step: "publish", ok: true, detail: `package ${pkg.name}@${pkg.version} published to ${pkg.registry}`, at: nowIso() });
+      batch.steps.push({ step: "publish", ok: true, detail: `package ${pkg.name}@${pkg.version} published to ${pkg.registry}${credential ? ` with ${sourceWords(credential.source)}` : ""}`, at: nowIso() });
     });
   }
 
@@ -593,7 +618,8 @@ export class IntegrationEngine {
     const pkg = record.package;
     if (!pkg || (pkg.state !== "publishing" && pkg.state !== "published")) return;
     const target = { registry: pkg.registry, tokenEnv: pkg.tokenEnv, tag: pkg.tag };
-    if (await this.packages.exists(target, pkg)) await this.packages.unpublish(target, pkg);
+    const credential = this.credentialFor(target, pkg.credentialScope);
+    if (await this.packages.exists(target, pkg, credential?.value)) await this.packages.unpublish(target, pkg, credential?.value);
     this.store.mutate(() => { pkg.state = "unpublished"; });
   }
 

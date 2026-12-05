@@ -4,11 +4,13 @@ import { Repositories } from "./Repositories";
 import { Registry } from "./Registry";
 import { Governance } from "./Governance";
 import { ModelTiers } from "./ModelTiers";
+import { Environments } from "./Environments";
 
 const TABS = [
   { id: "repositories", label: "Repositories" },
   { id: "registry", label: "Registry and scanners" },
   { id: "model-tiers", label: "Model tiers" },
+  { id: "environments", label: "Environments" },
   { id: "governance", label: "Governance" },
 ];
 
@@ -28,6 +30,7 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
         {tab === "repositories" && <Repositories q={q} go={go} />}
         {tab === "registry" && <Registry q={q} go={go} />}
         {tab === "model-tiers" && <ModelTiers />}
+        {tab === "environments" && <Environments />}
         {tab === "governance" && <Governance />}
       </EmbeddedPage.Provider></div>
     </div>

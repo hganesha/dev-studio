@@ -1,4 +1,4 @@
-import { COMPLEXITY_LEVELS, type ComplexityLevel, type HarnessId, type ModelTierChoice, type ModelTierTable, type PackageComplexity } from "../contracts/index.ts";
+import { COMPLEXITY_LEVELS, type ComplexityLevel, type HarnessId, type ModelTierChoice, type ModelTierSource, type ModelTierTable, type PackageComplexity } from "../contracts/index.ts";
 
 /**
  * Model tiers: a work package's complexity (low, medium, high) picks the model and effort its agent runs with, per harness.
@@ -75,6 +75,19 @@ export function validateTierTable(raw: unknown): ModelTierTable {
   return out;
 }
 
+/**
+ * Checks the tier defaults of a runner or an environment: the same rules as the Settings table, but a tier left empty means
+ * "not set here" (the next layer decides) and is dropped, so only what the runner or environment really changes is stored.
+ */
+export function validateTierLayer(raw: unknown): ModelTierTable {
+  const out: ModelTierTable = {};
+  for (const [harness, row] of Object.entries(validateTierTable(raw ?? {})) as [HarnessId, Partial<Record<ComplexityLevel, ModelTierChoice>>][]) {
+    const kept = Object.fromEntries(Object.entries(row).filter(([, choice]) => choice && (choice.model || choice.effort)));
+    if (Object.keys(kept).length) out[harness] = kept;
+  }
+  return out;
+}
+
 /** The defaults with a stored table over them. A tier the stored table names replaces the default for that tier entirely. */
 export function effectiveTierTable(stored?: ModelTierTable): Record<HarnessId, Record<ComplexityLevel, ModelTierChoice>> {
   const out = structuredClone(DEFAULT_MODEL_TIERS);
@@ -99,6 +112,28 @@ export function resolveTier(table: Record<HarnessId, Record<ComplexityLevel, Mod
   const ignored = !support.model && !support.efforts.length ? `${harness} takes no model or effort setting; it ran on its own default`
     : dropped.length ? `${harness} cannot take ${dropped.join(" or ")}; it used its own default` : undefined;
   return { ...(model && { model }), ...(effort && { effort }), ...(ignored && { ignored }) };
+}
+
+/** Model-tier defaults carried by the runner or the environment a step landed on (remediation item 7.7). */
+export interface TierLayer { source: "runner" | "environment"; id: string; table?: ModelTierTable }
+
+/**
+ * `resolveTier` with the place a step landed on taken into account. Precedence, most specific first:
+ *   1. a model or effort pinned on the package (`spec.execution.model` / `effort`), source "package";
+ *   2. the defaults of the runner it landed on, source "runner";
+ *   3. the defaults of the environment it landed in (its runtime, optionally narrowed to a pool), source "environment";
+ *   4. the tier table in Settings over the built-in defaults, source "table".
+ * A layer applies to a harness and tier only if it names that tier for that harness; it then replaces the table's choice for
+ * that tier entirely, as a stored Settings row does. The tier itself (low, medium, high) still comes from the package.
+ */
+export function resolveTierAt(stored: ModelTierTable | undefined, layers: TierLayer[], harness: HarnessId, level: ComplexityLevel,
+  pinned: ModelTierChoice = {}): ModelTierChoice & { ignored?: string; source: ModelTierSource; sourceId?: string } {
+  const table = effectiveTierTable(stored);
+  const layer = layers.find(l => l.table?.[harness]?.[level]);
+  if (layer) table[harness] = { ...table[harness], [level]: { ...layer.table![harness]![level] } };
+  const choice = resolveTier(table, harness, level, pinned);
+  const isPinned = Object.values(pinned).some(Boolean);
+  return { ...choice, ...(isPinned ? { source: "package" as const } : layer ? { source: layer.source, sourceId: layer.id } : { source: "table" as const }) };
 }
 
 /**

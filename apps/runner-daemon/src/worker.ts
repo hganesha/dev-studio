@@ -12,6 +12,7 @@ import { importWorkspace, checkPatch, readRemoteReport } from "../../../packages
 import type { JobResult, OutputLine, RunnerJob } from "../../../packages/runner-transport/jobs.ts";
 import { RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
 import { runtimeCommand } from "../../../packages/verification-engine/runtime.ts";
+import { scrubSecrets } from "../../../packages/persistence/secrets.ts";
 
 interface Instance {
   dir: string;
@@ -23,6 +24,16 @@ interface Instance {
   exit?: number | null;
   enforced: boolean;
   interactive?: boolean;
+}
+
+/** A command job's secrets: plain variable names and token-shaped values only. Errors never repeat a value. */
+function checkJobSecrets(raw: unknown): Record<string, string> {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid job secrets");
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > 16 || entries.some(([name, value]) => !/^[A-Z][A-Z0-9_]{1,63}$/.test(name) || ["PATH", "HOME", "TMPDIR"].includes(name) ||
+      typeof value !== "string" || !value || value.length > 4096 || /\s/.test(value))) throw new Error("invalid job secrets");
+  return Object.fromEntries(entries) as Record<string, string>;
 }
 
 export class RunnerWorker {
@@ -116,10 +127,13 @@ export class RunnerWorker {
       }
       case "command": {
         const { command, timeoutMs } = job.input;
-        const result = await runtimeCommand(handle, command, Math.min(timeoutMs, Math.max(1, job.deadline - Date.now())));
+        const secrets = checkJobSecrets(job.input.secrets);
+        // the secrets live for this one command: passed in its environment, never written down, scrubbed from what goes back
+        const result = await runtimeCommand(handle, command, Math.min(timeoutMs, Math.max(1, job.deadline - Date.now())), secrets);
         const max = 8 * 1024 * 1024;
         if (Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) > max) throw new Error("remote command output exceeds 8 MiB");
-        return result;
+        const values = Object.values(secrets);
+        return values.length ? { ...result, stdout: scrubSecrets(result.stdout, values), stderr: scrubSecrets(result.stderr, values) } : result;
       }
       case "input": {
         const { text } = job.input;

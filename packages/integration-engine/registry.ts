@@ -9,23 +9,26 @@ export interface PackageIdentity { name: string; version: string }
 
 /**
  * Publishes the package at the root of an integrated checkout to a registry that speaks the npm protocol, and takes a version
- * back down again. The credential is read from the environment variable the plan names and only ever written to a temporary
- * configuration file that is removed straight away; it is never logged or stored.
+ * back down again. The credential is given by the caller (an environment's or runner's secret, see
+ * packages/persistence/secrets.ts) or, when none is given, read from the environment variable the plan names. It is only
+ * ever written to a temporary configuration file that is removed straight away; it is never logged or stored.
  */
 export interface PackagePublisher {
   /** Name and version declared by the checkout's package.json. */
   identify(checkout: string): PackageIdentity;
   /** Throws, in plain words, when the target is malformed or its credential is not available. */
-  ready(target: PublishTarget): void;
-  exists(target: PublishTarget, identity: PackageIdentity): Promise<boolean>;
-  publish(checkout: string, target: PublishTarget, identity: PackageIdentity): Promise<void>;
-  unpublish(target: PublishTarget, identity: PackageIdentity): Promise<void>;
+  ready(target: PublishTarget, token?: string): void;
+  exists(target: PublishTarget, identity: PackageIdentity, token?: string): Promise<boolean>;
+  publish(checkout: string, target: PublishTarget, identity: PackageIdentity, token?: string): Promise<void>;
+  unpublish(target: PublishTarget, identity: PackageIdentity, token?: string): Promise<void>;
 }
 
-const tokenOf = (target: PublishTarget) => {
-  const name = target.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
-  const token = process.env[name];
-  if (!token || /[\s\r\n]/.test(token)) throw new Error(`set ${name} to publish packages to ${target.registry}`);
+export const tokenVariable = (target: PublishTarget) => target.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN";
+
+const tokenOf = (target: PublishTarget, given?: string) => {
+  const name = tokenVariable(target);
+  const token = given ?? process.env[name];
+  if (!token || /[\s\r\n]/.test(token)) throw new Error(given !== undefined ? `the registry token for ${target.registry} is not usable` : `set ${name} to publish packages to ${target.registry}`);
   return token;
 };
 
@@ -49,13 +52,14 @@ export class NpmPublisher implements PackagePublisher {
     return { name: manifest.name, version: manifest.version };
   }
 
-  ready(target: PublishTarget) { validateTarget(target); tokenOf(target); }
+  ready(target: PublishTarget, token?: string) { validateTarget(target); tokenOf(target, token); }
 
   private base(target: PublishTarget) { return target.registry.replace(/\/+$/, ""); }
 
-  async exists(target: PublishTarget, { name, version }: PackageIdentity) {
+  async exists(target: PublishTarget, { name, version }: PackageIdentity, token?: string) {
+    const credential = token ?? process.env[tokenVariable(target)];
     const response = await fetch(`${this.base(target)}/${name.replace("/", "%2f")}`, {
-      headers: { accept: "application/vnd.npm.install-v1+json, application/json", ...(process.env[target.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN"] ? { authorization: `Bearer ${process.env[target.tokenEnv ?? "DEVSTUDIO_NPM_TOKEN"]}` } : {}) },
+      headers: { accept: "application/vnd.npm.install-v1+json, application/json", ...(credential ? { authorization: `Bearer ${credential}` } : {}) },
       signal: AbortSignal.timeout(20_000), redirect: "error",
     });
     if (response.status === 404) return false;
@@ -63,26 +67,27 @@ export class NpmPublisher implements PackagePublisher {
     return Boolean(((await response.json()) as { versions?: Record<string, unknown> }).versions?.[version]);
   }
 
-  private async npm(args: string[], target: PublishTarget, cwd?: string) {
+  private async npm(args: string[], target: PublishTarget, cwd?: string, given?: string) {
     const dir = mkdtempSync(join(tmpdir(), "devstudio-npm-"));
     try {
       const url = new URL(this.base(target) + "/");
       const rc = join(dir, "npmrc");
-      writeFileSync(rc, `registry=${url.href}\n//${url.host}${url.pathname}:_authToken=${tokenOf(target)}\n`, { mode: 0o600 });
+      const token = tokenOf(target, given);
+      writeFileSync(rc, `registry=${url.href}\n//${url.host}${url.pathname}:_authToken=${token}\n`, { mode: 0o600 });
       const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: dir, npm_config_userconfig: rc, npm_config_globalconfig: join(dir, "none"), npm_config_update_notifier: "false", npm_config_audit: "false", npm_config_fund: "false" };
       const result = await run("npm", args, { cwd, env, timeoutMs: 120_000 });
       // the output may echo configuration; never pass it on unfiltered
-      const clean = (text: string) => text.split("\n").filter(line => !/authToken|_auth|Bearer/i.test(line)).join("\n").trim().slice(0, 400);
+      const clean = (text: string) => text.split("\n").filter(line => !/authToken|_auth|Bearer/i.test(line)).join("\n").split(token).join("[secret]").trim().slice(0, 400);
       if (result.code) throw new Error(clean(result.stderr) || clean(result.stdout) || `npm exited with ${result.code}`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 
-  async publish(checkout: string, target: PublishTarget, _identity: PackageIdentity) {
+  async publish(checkout: string, target: PublishTarget, _identity: PackageIdentity, token?: string) {
     // scripts in the repository are not run: what is published is what was checked, not what a hook produces
-    await this.npm(["publish", "--ignore-scripts", "--registry", target.registry, "--tag", target.tag ?? "latest"], target, checkout);
+    await this.npm(["publish", "--ignore-scripts", "--registry", target.registry, "--tag", target.tag ?? "latest"], target, checkout, token);
   }
 
-  async unpublish(target: PublishTarget, { name, version }: PackageIdentity) {
-    await this.npm(["unpublish", `${name}@${version}`, "--force", "--registry", target.registry], target);
+  async unpublish(target: PublishTarget, { name, version }: PackageIdentity, token?: string) {
+    await this.npm(["unpublish", `${name}@${version}`, "--force", "--registry", target.registry], target, undefined, token);
   }
 }

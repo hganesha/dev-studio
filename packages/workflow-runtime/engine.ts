@@ -29,7 +29,8 @@ import type { VerifyTree } from "../verification-engine/runtime.ts";
 import { isContractGate, requiredContracts } from "../dependency-scheduler/contracts.ts";
 import { evaluateReadiness } from "../dependency-scheduler/scheduler.ts";
 import { approvedPlanDigest, type PiSupervisor } from "../planning-engine/supervisor.ts";
-import { effectiveTierTable, isComplexity, resolveTier, retryDecision } from "../planning-engine/model-tiers.ts";
+import { isComplexity, resolveTierAt, retryDecision, type TierLayer } from "../planning-engine/model-tiers.ts";
+import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 
 interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
@@ -262,15 +263,22 @@ export class WorkflowEngine {
   }
 
   /**
-   * The model tier this attempt runs on, resolved for its harness from the tier table in Settings. Returns a copy of the
-   * package with `execution.model` / `effort` filled in, which is what the adapter reads; the approved plan is not touched.
+   * The model tier this attempt runs on, resolved for its harness (packages/planning-engine/model-tiers.ts `resolveTierAt`):
+   * what the package pins, else the defaults of the runner and environment it landed on, else the tier table in Settings.
+   * Returns a copy of the package with `execution.model` / `effort` filled in, which is what the adapter reads; the approved
+   * plan is not touched. It runs once before placement (so a blocked attempt still records its tier) and again once the
+   * runner is known.
    */
-  private withModelTier(ex: ExecutionAttempt, wp: WorkPackage, opts: { tier?: ComplexityLevel; escalated?: boolean }): WorkPackage {
+  private withModelTier(ex: ExecutionAttempt, wp: WorkPackage, opts: { tier?: ComplexityLevel; escalated?: boolean }, pinned: { model?: string; effort?: string },
+    placement?: { runnerId: string; environmentId?: string }): WorkPackage {
     const tier = opts.tier ?? wp.spec.complexity?.level ?? "medium";
-    const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
-    const choice = resolveTier(effectiveTierTable(this.d.store.state.settings?.modelTiers), ex.harness, tier, pinned);
+    const settings = this.d.store.state.settings ?? {};
+    const environment = placement?.environmentId ? settings.environments?.[placement.environmentId] : undefined;
+    const layers: TierLayer[] = placement ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
+      ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
+    const choice = resolveTierAt(settings.modelTiers, layers, ex.harness, tier, pinned);
     this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),
-      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }) }; });
+      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: choice.source, ...(choice.sourceId && { sourceId: choice.sourceId }) }; });
     const copy = structuredClone(wp);
     delete copy.spec.execution.model; delete copy.spec.execution.effort;
     if (choice.model) copy.spec.execution.model = choice.model;
@@ -285,7 +293,8 @@ export class WorkflowEngine {
     for (const { digest, ...skill } of wp.spec.skillLock ?? []) {
       if (digestOf(skill) !== digest) throw new Error(`approved skill digest mismatch: ${skill.id}`);
     }
-    wp = this.withModelTier(ex, wp, opts);
+    const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
+    wp = this.withModelTier(ex, wp, opts, pinned);
     let { snapshot, dependencyInputs, checkpoint, members } = await this.executionSource(wp, plan, opts.checkpointId);
     // several repositories, or upstream code to build against: one shared workspace, treated as a single tree from here on
     const sharedMembers = members;
@@ -350,6 +359,12 @@ export class WorkflowEngine {
     if (!runtimeAdapter) throw new Error(`no runtime adapter for ${pp.runtime}`);
     live.runtimeAdapter = runtimeAdapter;
     const remote = runtimeAdapter instanceof PullRuntimeAdapter ? runtimeAdapter : undefined;
+    // where the step landed: its runner, the runtime it reached and the environment that covers them (items 7.4 and 7.7)
+    const poolId = this.d.runnerInventory().find(r => r.runnerId === pp.runnerId)?.poolId ?? pp.poolId;
+    const landed = remote ? "remote" : pp.runtime;
+    const placedIn = environmentFor(Object.values(s.settings?.environments ?? {}), landed, poolId);
+    this.d.store.mutate(() => { ex.placement = { runnerId: pp.runnerId, runtime: landed, ...(poolId && { poolId }), ...(placedIn && { environmentId: placedIn.id }) }; });
+    wp = this.withModelTier(ex, wp, opts, pinned, ex.placement);
 
     // 2 ── provision + hydrate
     this.envTo(env, "Provisioning");
@@ -449,7 +464,8 @@ export class WorkflowEngine {
     this.wpTo(plan.id, wp.metadata.id, "Running", `${ex.harness} session ${session.sessionId}${tierNote}`);
     this.emit("agent.execution.started", ex, { harness: ex.harness, sessionId: session.sessionId, pid: session.pid, attempt: ex.attempt,
       ...(ex.modelTier && { tier: ex.modelTier.tier, model: ex.modelTier.model ?? null, effort: ex.modelTier.effort ?? null, escalated: !!ex.modelTier.escalated,
-        ...(ex.modelTier.ignored && { tierIgnored: ex.modelTier.ignored }) }) }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
+        ...(ex.modelTier.ignored && { tierIgnored: ex.modelTier.ignored }), ...(ex.modelTier.source && { tierSource: ex.modelTier.source }),
+        ...(ex.modelTier.sourceId && { tierSourceId: ex.modelTier.sourceId }) }) }, { actor: { type: "agent", identity: ex.executionId, harness: ex.harness } });
     const agentTimer = setTimeout(() => {
       this.emit("agent.execution.interrupted", ex, { reason: "timeout budget exceeded" });
       live.cancelled = true;

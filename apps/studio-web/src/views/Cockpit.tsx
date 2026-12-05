@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { tierChoiceWords, tierSourceWords } from "../tierWords";
 import { api } from "../api";
 import { toast, useAction, useApi, useEventStream } from "../hooks";
 import { ago, Badge, Btn, Card, CheckMark, checkLabel, Disclosure, Empty, humanState, KV, Loading, short, time } from "../ui";
@@ -133,7 +134,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
           <div className="list-rows flush">{execs.map(e => (
             <button key={e.executionId} className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} onClick={() => setPicked(e.executionId)}>
               <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>{repoOf(e.workPackageId) && <span className="chip repo-chip">{repoOf(e.workPackageId)}</span>}
-                <div className="dim">Attempt {e.attempt} · {e.harness} · {ago(e.startedAt)}</div></span>
+                <div className="dim">Attempt {e.attempt} · {e.harness}{e.modelTier ? ` · ${e.modelTier.tier} tier${e.modelTier.source === "runner" || e.modelTier.source === "environment" ? ` (${e.modelTier.source} default)` : ""}` : ""} · {ago(e.startedAt)}</div></span>
               <Badge>{e.state}</Badge>
             </button>))}
           </div>
@@ -175,7 +176,8 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
               <KV items={[["Execution", <span className="mono">{ex.executionId}</span>], ["Agent", ex.harness], ["Session", <span className="mono">{ex.sessionId ?? "—"}</span>], ["Started", `${time(ex.startedAt)} (${ago(ex.startedAt)})`], ["Finished", ex.endedAt ? time(ex.endedAt) : "—"], ["Plan", <span className="mono">{ex.planId}</span>]]} />
               <KV items={[
                 ["Environment", detail.environment ? <>{detail.environment.environmentId} <Badge>{detail.environment.state}</Badge> r{detail.environment.revision}</> : "—"],
-                ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId}` : "—"],
+                ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId}${ex.placement?.environmentId ? ` · environment ${ex.placement.environmentId}` : ""}` : "—"],
+                ["Model tier", ex.modelTier ? <>{tierChoiceWords(ex.modelTier)}<div className="dim">from {tierSourceWords(ex.modelTier)}{ex.modelTier.ignored ? ` · ${ex.modelTier.ignored}` : ""}</div></> : "—"],
                 ["Lease", detail.lease ? <>{detail.lease.status} · fencing token <b>{detail.lease.fencingToken}</b></> : "—"],
                 ["Checkpoint", detail.checkpoint ? <>{detail.checkpoint.checkpointId ?? ex.checkpointRef} · {detail.checkpoint.completedRequirements?.length ?? 0} completed · {detail.checkpoint.diffBytes} B portable diff</> : "—"]]} />
             </div>

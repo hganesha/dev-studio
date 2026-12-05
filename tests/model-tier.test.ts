@@ -181,9 +181,9 @@ test("a forced failure with the fixture harness escalates one tier before switch
   await waitFor(() => { const all = attemptsOf(p, plan.id); return all.length === 3 && all.every(terminal); }, 90_000, 50);
   const [first, second, third] = attemptsOf(p, plan.id);
   assert.equal(first.harness, "fixture");
-  assert.deepEqual(first.modelTier, { tier: "low", model: "fixture-small", effort: "low" });
+  assert.deepEqual(first.modelTier, { tier: "low", model: "fixture-small", effort: "low", source: "table" });
   assert.equal(second.harness, "fixture", "the retry stays on the same harness");
-  assert.deepEqual(second.modelTier, { tier: "medium", model: "fixture-medium", effort: "medium", escalated: true }, "one tier up");
+  assert.deepEqual(second.modelTier, { tier: "medium", model: "fixture-medium", effort: "medium", escalated: true, source: "table" }, "one tier up");
   assert.equal(second.dispatchOptions?.tier, "medium");
   assert.ok(first.promptRefs?.length, "the first attempt recorded its prompt revisions");
   assert.deepEqual(second.promptRefs, first.promptRefs, "the tier-up retry reuses the prompt revisions of the attempt it continues");
@@ -253,7 +253,7 @@ test("the tier is editable before approval only, Settings stores the table on th
   assert.match(locked.body, /chosen before the plan is approved/);
   const ex = await p.engine.dispatch(plan.id, "WP-01", { harness: "fixture" });
   await waitFor(() => terminal(ex), 60_000, 50);
-  assert.deepEqual(ex.modelTier, { tier: "high", model: "fixture-tuned", effort: "high" });
+  assert.deepEqual(ex.modelTier, { tier: "high", model: "fixture-tuned", effort: "high", source: "table" });
   const reset = await app.inject({ method: "PUT", url: "/api/settings/model-tiers", payload: { table: null } });
   assert.deepEqual(reset.json<any>().stored, {});
   await app.close();

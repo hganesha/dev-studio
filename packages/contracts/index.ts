@@ -269,6 +269,28 @@ export interface PackageComplexity {
 export interface ModelTierChoice { model?: string; effort?: string }
 /** The model tier table: per harness, the model and effort for each complexity level. */
 export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<ComplexityLevel, ModelTierChoice>>>>;
+/**
+ * Where an attempt's model and effort came from, most specific first: values pinned on the package, the defaults of the runner
+ * it landed on, the defaults of the environment (a runtime, optionally narrowed to one runner pool) it landed in, then the
+ * tier table in Settings (or its built-in defaults).
+ */
+export type ModelTierSource = "package" | "runner" | "environment" | "table";
+
+/**
+ * A named place where work runs: one runtime, optionally narrowed to one runner pool. A step lands in the environment that
+ * matches its runtime and its runner's pool, else in the one for its runtime alone. It can carry model-tier defaults and
+ * secrets (stored apart from this record; only whether one is set is ever shown).
+ */
+export interface RunEnvironment {
+  id: string;
+  name: string;
+  runtime: "native" | "docker" | "remote";
+  pool?: string;
+  /** Model-tier defaults for steps that land here, over the global table and under a runner's own defaults. */
+  modelTiers?: ModelTierTable;
+  createdAt: string;
+  createdBy: string;
+}
 
 export type WorkPackageState =
   | "Planned" | "Ready" | "Provisioning" | "Running" | "Verifying" | "IntegrationQueued" | "Integrated" | "Delivered"
@@ -828,7 +850,14 @@ export interface ExecutionAttempt {
    * The model tier this attempt ran on and what reached the harness. `escalated` marks an automatic retry one tier up after a
    * failed verification. `ignored` says why the harness ran on its own default instead (it takes no model or effort setting).
    */
-  modelTier?: { tier: ComplexityLevel; model?: string; effort?: string; escalated?: boolean; ignored?: string };
+  modelTier?: { tier: ComplexityLevel; model?: string; effort?: string; escalated?: boolean; ignored?: string;
+    /** Which layer chose the model and effort (see ModelTierSource), and which runner or environment that was. */
+    source?: ModelTierSource; sourceId?: string };
+  /**
+   * Where the attempt ran: its runner, the runtime it reached (`remote` for a runner daemon), the runner's pool and the
+   * environment that matched. Delivery reads it to pick that environment's or runner's credentials; it holds no secret.
+   */
+  placement?: { runnerId: string; runtime: string; poolId?: string; environmentId?: string };
   /** Prompt template revisions the attempt used. A retry or resume reuses those of the attempt it continues. */
   promptRefs?: PromptRef[];
   /** The rendered task brief (TASK.md), as an artifact. */
@@ -966,7 +995,9 @@ export interface DeliveryRecord {
   /** What the destination held before publication, so a failed group delivery can restore it. */
   undo?: { previousRef?: string; createdFile?: boolean; createdPullRequest?: boolean };
   /** A package published to a registry with this delivery. `ready` means checked and waiting; `unpublished` means taken back down. */
-  package?: { name: string; version: string; registry: string; tag?: string; tokenEnv?: string; state: "ready" | "publishing" | "published" | "unpublished" };
+  package?: { name: string; version: string; registry: string; tag?: string; tokenEnv?: string; state: "ready" | "publishing" | "published" | "unpublished";
+    /** Whose credential publishes it (the steps' environment and runner), kept so the undo uses the same one. Never a value. */
+    credentialScope?: { environmentId?: string; runnerId?: string } };
   idempotencyKey: string;
   createdAt: string;
 }
