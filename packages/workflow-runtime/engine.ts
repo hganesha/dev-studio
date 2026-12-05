@@ -210,7 +210,11 @@ export class WorkflowEngine {
   private sourceFor(repositoryId: string, commit: string) {
     const s = this.d.store.state;
     const snap = Object.values(s.snapshots).find(x => x.repositoryId === repositoryId && x.commitSha === commit && x.sourcePath);
-    return snap?.sourcePath ?? s.repositories[repositoryId].path;
+    if (snap?.sourcePath) return snap.sourcePath;
+    // mounted upstream code is an integrated commit: delivered as a patch or pull request, it exists only in the integration candidate
+    const batch = Object.values(s.batches).find(b => (b.repositoryId === repositoryId || b.destinationRepositoryId === repositoryId) &&
+      (b.acceptedHead === commit || b.validatedHead === commit) && b.candidatePath && existsSync(b.candidatePath));
+    return batch?.candidatePath ?? s.repositories[repositoryId].path;
   }
 
   /**

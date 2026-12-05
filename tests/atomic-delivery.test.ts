@@ -173,6 +173,22 @@ test("a failed check in one repository delivers nothing in either", { timeout: 2
   assert.equal(t.initiative().status, "delivered");
 });
 
+test("a batch left validated by a failed group does not block newer delivery to the same repository", { timeout: 240_000 }, async () => {
+  const t = await twoRepositoryTask();
+  const group = await engineFor(t, { failWebCheck: () => true }).processGroup(t.ini.id, [t.apiBatch.id, t.webBatch.id]);
+  assert.equal(group.state, "failed");
+  assert.equal(t.apiBatch.state, "validated");
+  // newer work for the api repository arrives as a batch of its own
+  t.studio.store.mutate(s => { delete s.idempotency[`integration:${t.ini.id}:${t.apiBatch.changeSetIds[0]}`]; });
+  const newer = t.studio.integration.enqueue(t.ini.id, t.apiBatch.changeSetIds);
+  assert.notEqual(newer.id, t.apiBatch.id);
+  await t.studio.integration.process(newer.id);
+  assert.equal(newer.state, "published", newer.steps.map(step => step.detail).join("; "));
+  assert.equal(refOf(t.apiPath, t.branch), newer.acceptedHead);
+  assert.equal(t.apiBatch.state, "queued", "the stopped group's batch goes back to the queue instead of blocking");
+  assert.equal(t.apiBatch.candidatePath, undefined);
+});
+
 test("a repository that cannot be published undoes the one that already was, and a retry delivers both", { timeout: 240_000 }, async () => {
   const t = await twoRepositoryTask();
   const before = refOf(t.apiPath, "main");
