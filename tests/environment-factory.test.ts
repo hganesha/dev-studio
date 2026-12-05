@@ -124,6 +124,7 @@ test("registry governance: agents may propose but never certify (§10.3)", () =>
   assert.equal(registry.get("media.sox")!.metadata.lifecycle, "proposed");
   registry.transition("media.sox", "validated", { type: "agent", identity: "EXEC-1" });
   assert.throws(() => registry.transition("media.sox", "certified", { type: "agent", identity: "EXEC-1" }), /may not certify/);
+  assert.throws(() => registry.transition("media.sox", "certified", { type: "agent", identity: "EXEC-1" }), (e: Error) => !e.message.includes("§"));
   assert.throws(() => registry.transition("media.sox", "active", { type: "human", identity: "lead" }), /invalid lifecycle/);
   registry.transition("media.sox", "certified", { type: "human", identity: "lead" });
   assert.equal(registry.get("media.sox")!.metadata.lifecycle, "certified");

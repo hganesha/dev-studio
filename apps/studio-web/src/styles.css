@@ -160,7 +160,7 @@ textarea { resize: vertical; min-height: 80px; }
 .ev-t { color: var(--dim); font: 12px var(--mono); padding-top: 3px; }
 .ev-d { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); margin-top: 8px; }
 .ev-d.agent { background: var(--accent2); } .ev-d.environment { background: var(--run); } .ev-d.verification, .ev-d.integration, .ev-d.delivery { background: var(--ok); } .ev-d.change { background: var(--bad); } .ev-d.runner { background: var(--warn); }
-.ev-type { font: 600 12.5px var(--mono); color: var(--muted); } .ev-body { color: var(--muted); overflow-wrap: anywhere; }
+.ev-type { font-weight: 600; font-size: 13px; color: var(--muted); } .ev-body { color: var(--muted); overflow-wrap: anywhere; }
 
 /* ---------- Environment center ---------- */
 .env-layer { display: grid; grid-template-columns: 160px 1fr; gap: 12px; padding: 12px 0; border-bottom: 1px dashed var(--line2); }

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { checkLabel, time } from "../ui";
+import { eventLabel } from "../eventLabels";
 
 export function describe(e: any): string {
   const p = e.payload ?? {};
@@ -13,7 +14,7 @@ export function describe(e: any): string {
   return s === "{}" ? "" : s.length > 220 ? s.slice(0, 220) + "…" : s;
 }
 
-/** The raw event stream (event types and payloads), for people who want everything. */
+/** The full event stream (every event and its details), for people who want everything. */
 export function Timeline({ events, follow = true, max }: { events: any[]; follow?: boolean; max?: number }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (follow && ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [events.length, follow]);
@@ -23,8 +24,8 @@ export function Timeline({ events, follow = true, max }: { events: any[]; follow
       {events.map((e) => (
         <div className="ev" key={e.eventId}>
           <span className="ev-t">{time(e.timestamp)}</span>
-          <span className={`ev-d ${e.eventType.split(".")[0]}`} />
-          <div><span className="ev-type">{e.eventType}</span>{e.workPackageId && <span className="dim mono"> · {e.workPackageId}</span>}<div className="ev-body">{describe(e)}</div></div>
+          <span className={`ev-d ${String(e.eventType ?? "").split(".")[0]}`} />
+          <div><span className="ev-type" title={e.eventType}>{eventLabel(e.eventType)}</span>{e.workPackageId && <span className="dim mono"> · {e.workPackageId}</span>}<div className="ev-body">{describe(e)}</div></div>
         </div>
       ))}
     </div>

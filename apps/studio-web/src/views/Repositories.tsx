@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, Disclosure, Empty, Field, KV, Page, plural, short, Table, Tabs, time } from "../ui";
 import type { RepositoryKnowledge, RkpSummary } from "../../../../packages/contracts/index.ts";
+import { componentKind, coverageLabel, coverageValue, evidenceStatus, topologyLabel, words } from "../rkpWords";
 
 const RKP_GROUPS: Record<string, string> = {
   contracts: "APIs, contracts and events", data: "Data and storage", deployment: "Build and deployment",
@@ -25,11 +26,11 @@ function KnowledgeReports({ repositoryId, initial }: { repositoryId: string; ini
     {runs.map(run => <option value={run.id} key={run.id}>{short(run.commitSha, 8)} · {time(run.createdAt)}</option>)}
   </select> : null}>
     {listError || error ? <div className="errbox">{listError ?? error}</div> : !analysis ? <Empty>
-      {runs?.length === 0 ? <>Run brownfield RKP analysis from <a href="#/launchpad">Launchpad</a>.</> : "Loading repository knowledge…"}
+      {runs?.length === 0 ? <>Not studied yet. On <a href="#/work">Work</a>, open Advanced options and choose “Study the existing code first”.</> : "Loading repository knowledge…"}
     </Empty> : <div className="stack">
       <div>
         <div className="row gap wrap"><Badge tone={analysis.analysis.status === "complete" ? "ok" : "warn"}>{analysis.analysis.status === "complete" ? "Complete" : "Partial"}</Badge>
-          <span>{analysis.summary.topology ?? "Unknown topology"} · {plural(analysis.analysis.counts.files ?? 0, "file")} · {plural(analysis.analysis.counts.entities ?? 0, "entity", "entities")} read</span></div>
+          <span>{topologyLabel(analysis.summary.topology)} · {plural(analysis.analysis.counts.files ?? 0, "file")} · {plural(analysis.analysis.counts.entities ?? 0, "entity", "entities")} read</span></div>
         {analysis.analysis.scannersRef && <div style={{ marginTop: 8 }}><a href={`#/registry?tab=scanners&repo=${repositoryId}&rkp=${runId}`}>View scanner evidence</a></div>}
       </div>
       <Disclosure summary="Run details">
@@ -37,29 +38,29 @@ function KnowledgeReports({ repositoryId, initial }: { repositoryId: string; ini
           ["Commit", <span className="mono">{analysis.analysis.commitSha}</span>],
           ["Models", Object.values(analysis.summary.models).join(" · ") || "Rules only"],
           ["Evidence", `${analysis.analysis.counts.evidence ?? 0} cited spans`],
-          ["Decisions", Object.entries(analysis.summary.decisions).map(([key, count]) => `${key.replaceAll("_", " ")} ${count}`).join(" · ") || "—"],
-          ["Abstentions", Object.entries(analysis.summary.abstentions).map(([key, count]) => `${key.replaceAll("_", " ")} ${count}`).join(" · ") || "None"],
+          ["Decided by", Object.entries(analysis.summary.decisions).map(([key, count]) => `${words(key)}: ${count}`).join(" · ") || "—"],
+          ["Left undecided", Object.entries(analysis.summary.abstentions).map(([key, count]) => `${words(key)}: ${count}`).join(" · ") || "None"],
           ["Manifest", <a target="_blank" rel="noreferrer" href={`/api/artifacts/${analysis.analysis.manifestRef.split("/").at(-1)}`}>Open manifest</a>],
         ]} />
       </Disclosure>
       <div className="tbl-fit"><h4>Services and component classifications</h4><Table rows={analysis.summary.components} empty="No components classified."
-        cols={[{ k: "name", h: "Component", r: row => <><b>{row.name}</b><div className="sub mono">{row.root || "."}</div></> }, { k: "kind", h: "Kind" },
-          { k: "status", h: "Evidence", r: row => <Badge>{row.status}</Badge> }, { k: "citations", h: "Source", r: row => <Citations values={row.citations} /> }]} /></div>
+        cols={[{ k: "name", h: "Component", r: row => <><b>{row.name}</b><div className="sub">{row.root ? <span className="mono">{row.root}</span> : "Repository root"}</div></> }, { k: "kind", h: "Kind", r: row => componentKind(row.kind) },
+          { k: "status", h: "Evidence", r: row => { const status = evidenceStatus(row.status); return <Badge tone={status.tone}>{status.label}</Badge>; } }, { k: "citations", h: "Source", r: row => <Citations values={row.citations} /> }]} /></div>
       <div className="stack">{Object.entries(RKP_GROUPS).map(([key, title]) => {
         const group = analysis.summary.groups?.[key];
         if (!group?.total) return null;
         return <details key={key} className="rkp-group" open={key === "contracts" || key === "deployment" ? true : undefined}>
           <summary>{title} <span className="dim">{group.items.length < group.total ? `${group.items.length} of ${group.total}` : group.total}</span></summary>
-          <div className="tbl-fit"><Table rows={group.items} cols={[{ k: "name", h: "Name" }, { k: "kind", h: "Kind" },
+          <div className="tbl-fit"><Table rows={group.items} cols={[{ k: "name", h: "Name" }, { k: "kind", h: "Kind", r: row => words(row.kind) },
             { k: "source", h: "Source", r: row => <Citations values={row.citations} /> }]} /></div>
         </details>;
       })}</div>
       <Disclosure summary={`Inventory by kind (${Object.keys(analysis.summary.kinds).length})`}><div className="row gap wrap">
         {Object.entries(analysis.summary.kinds).sort(([a], [b]) => a.localeCompare(b)).map(([kind, count]) =>
-          <span className="chip" key={kind}>{kind} · {count}</span>)}
+          <span className="chip" key={kind}>{words(kind)} · {count}</span>)}
       </div></Disclosure>
       <Disclosure summary="Coverage"><Table rows={Object.entries(analysis.summary.coverage).map(([domain, totals]) => ({ domain, ...totals }))}
-        cols={[{ k: "domain", h: "Domain" }, { k: "coverage", h: "Observed / Total", r: row => `${row.numerator} / ${row.denominator}` }]} /></Disclosure>
+        cols={[{ k: "domain", h: "What was checked", r: row => coverageLabel(row.domain) }, { k: "coverage", h: "Covered", r: row => coverageValue(row.numerator, row.denominator) }]} /></Disclosure>
     </div>}
   </Card>;
 }

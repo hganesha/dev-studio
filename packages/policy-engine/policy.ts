@@ -31,12 +31,12 @@ export function evaluatePolicy(graph: DependencyGraph, policy: Policy, registry:
   for (const n of graph.nodes) {
     const c = registry.get(n.componentId)!;
     if (!policy.allowLifecycles.includes(c.metadata.lifecycle)) decisions.push({ rule: "component.lifecycle", effect: approvals.has(n.componentId) ? "allow" : "deny", subject: n.componentId, reason: `lifecycle '${c.metadata.lifecycle}' is not permitted for execution` });
-    if (c.spec.security.privileged && policy.denyPrivileged) decisions.push({ rule: "security.privileged", effect: "deny", subject: n.componentId, reason: "privileged components (e.g. Docker-in-Docker) are prohibited by default (§32.2)" });
+    if (c.spec.security.privileged && policy.denyPrivileged) decisions.push({ rule: "security.privileged", effect: "deny", subject: n.componentId, reason: "privileged components (such as Docker-in-Docker) are not allowed by default" });
     if (policy.requireApprovalCategories.includes(c.metadata.category)) decisions.push({ rule: "category.approval", effect: approvals.has(n.componentId) ? "allow" : "require-approval", subject: n.componentId, reason: `${c.metadata.category} allocation requires explicit approval` });
     if (!policy.allowedNetworkProfiles.includes(c.spec.security.networkProfile)) decisions.push({ rule: "network.profile", effect: "deny", subject: n.componentId, reason: `network profile ${c.spec.security.networkProfile} not allowed` });
     for (const p of n.provides) if (policy.deniedCapabilities.includes(p)) decisions.push({ rule: "capability.denied", effect: "deny", subject: n.componentId, reason: `capability ${p} denied by policy` });
   }
-  for (const p of graph.pendingApprovals) decisions.push({ rule: "inferred.requires-approval", effect: "require-approval", subject: p.capability, reason: `inferred from ${p.source?.path ?? p.source?.ref}; not installed until approved (§9.2)` });
+  for (const p of graph.pendingApprovals) decisions.push({ rule: "inferred.requires-approval", effect: "require-approval", subject: p.capability, reason: `inferred from ${p.source?.path ?? p.source?.ref}; not installed until approved` });
   for (const c of graph.conflicts) decisions.push({ rule: `resolution.${c.kind}`, effect: "deny", subject: c.capability, reason: c.detail });
   if (!decisions.some((d) => d.effect !== "allow")) decisions.push({ rule: "default", effect: "allow", subject: "environment", reason: "all components satisfy policy" });
   // pending inferred approvals do not block: the requirement is simply not installed (reported for review)

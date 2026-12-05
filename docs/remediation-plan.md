@@ -39,9 +39,9 @@ Today nothing rates a work package's difficulty, and no adapter passes `--model`
 ## 5. Review leftovers from PR #1
 - An engine auto-retry after a failed fixture dispatch can switch harness and inherit the task's recorded network consent. Decide: require fresh consent on a harness switch.
 - Settings shows a second page heading under its tabs.
-- Timeline still shows raw event types.
-- Agent-certify server errors still mention a spec section number.
-- Scanner and RKP views were checked only with mocked responses.
+- Timeline still shows raw event types. **Fixed:** the timeline and the event-ledger filter show a plain label for every event type the server records (`apps/studio-web/src/eventLabels.ts`), with a readable fallback for new ones; `tests/event-labels.test.ts` fails when a new event type has no label. Event details in the full timeline are still shown as recorded.
+- Agent-certify server errors still mention a spec section number. **Fixed:** the error, two policy reasons, the generated Dockerfile and cloud-init headers, and a CLI help line are reworded without section numbers. Left as is: one runtime limitation line in `adapters/runtime-native` (owned by another change).
+- Scanner and RKP views were checked only with mocked responses. **Fixed:** checked against the real engine on the python-app and customer-platform fixtures. The scanner list no longer shows only the scanners that ran while the full list is loading, and the server keeps the scanner list once loaded; engine values (kinds, evidence status, layout, coverage) read as plain words, and counts use the right plural. Covered by `tests/rkp-words.test.ts`; a browser test was not added because Playwright is not installed here.
 - Done when: each is fixed or recorded as accepted.
 
 ## 6. Known limits (accept or schedule)
