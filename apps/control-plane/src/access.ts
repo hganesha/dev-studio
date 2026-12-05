@@ -4,7 +4,12 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 
 const roles = ["viewer", "operator", "approver", "admin", "runner"] as const;
 type Role = typeof roles[number];
-interface Identity { id: string; role: Role; runnerId?: string }
+/**
+ * `workspaces` are the Studio workspaces (control-plane scope, not execution checkouts) the identity may see and act in;
+ * "*" means all. Left out, it is the default workspace only, which holds everything made before workspaces existed.
+ * `projects`, when given, narrows that further to those projects. An admin sees every workspace.
+ */
+export interface Identity { id: string; role: Role; runnerId?: string; workspaces?: string[]; projects?: string[] }
 interface Credential { identity: Identity; digest: Buffer }
 export interface AccessConfig { origin?: string; credentials: Credential[] }
 
@@ -37,8 +42,10 @@ export function parseCredentials(config: unknown, origin?: string): AccessConfig
   if (!Array.isArray(config) || !config.length) throw new Error("auth configuration requires an array of identities");
   const ids = new Set<string>(), tokens = new Set<string>(), runners = new Set<string>();
   const credentials = config.map(value => {
-    const { id, role, runnerId, token } = value ?? {};
-    if (typeof id !== "string" || !/^[a-zA-Z0-9_.@-]{1,128}$/.test(id) || ids.has(id) ||
+    const { id, role, runnerId, token, workspaces, projects } = value ?? {};
+    const scopeList = (list: unknown) => list === undefined || Array.isArray(list) && list.length > 0 && list.length <= 256 &&
+      list.every(entry => typeof entry === "string" && /^(?:\*|[a-zA-Z0-9_.-]{1,64})$/.test(entry));
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_.@-]{1,128}$/.test(id) || ids.has(id) || !scopeList(workspaces) || !scopeList(projects) ||
         typeof token !== "string" || !/^[a-zA-Z0-9._~+/-]{32,256}$/.test(token) || tokens.has(token) || !roles.includes(role) ||
         (role === "runner" ? typeof runnerId !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(runnerId) || runners.has(runnerId) : runnerId !== undefined)) {
       throw new Error("invalid or duplicate control-plane identity, token, role or runner assignment");
@@ -46,7 +53,7 @@ export function parseCredentials(config: unknown, origin?: string): AccessConfig
     ids.add(id);
     tokens.add(token);
     if (runnerId) runners.add(runnerId);
-    return { identity: { id, role: role as Role, runnerId }, digest: hash(token) };
+    return { identity: { id, role: role as Role, runnerId, ...(workspaces && { workspaces }), ...(projects && { projects }) }, digest: hash(token) };
   });
   return { credentials, origin };
 }
@@ -134,4 +141,55 @@ export function installAccess(app: FastifyInstance, config: AccessConfig,
       audit?.({ identity: request.studioIdentity, route: request.routeOptions.url, method: request.method, status: reply.statusCode });
     }
   });
+}
+
+// ───────── Studio workspace and project checks (wave 1, B2) ─────────
+
+/** Where a resource lives: the Studio workspace and, when it has one, the project. */
+export interface ScopePair { studioWorkspaceId: string; projectId?: string }
+/** A resource that belongs to no workspace (installation-wide: runners, the registry, global events). */
+export const GLOBAL_SCOPE = "*";
+const DEFAULT_WORKSPACES = ["default"];
+
+/** True when the identity sees everything: no sign-in (loopback edition), an admin, or a "*" workspace grant with no project limit. */
+export function unrestricted(identity: Identity | undefined) {
+  return !identity || identity.role === "admin" || identity.role === "runner" || (identity.workspaces ?? DEFAULT_WORKSPACES).includes("*") && !identity.projects;
+}
+
+/**
+ * Whether an identity may see a resource that lives in any of `pairs`. A resource found in no workspace is visible only to
+ * unrestricted identities; one whose pairs include `GLOBAL_SCOPE` is visible to everyone signed in.
+ */
+export function canSee(identity: Identity | undefined, pairs: ScopePair[]) {
+  if (unrestricted(identity)) return true;
+  const workspaces = identity!.workspaces ?? DEFAULT_WORKSPACES;
+  return pairs.some(pair => pair.studioWorkspaceId === GLOBAL_SCOPE || (workspaces.includes("*") || workspaces.includes(pair.studioWorkspaceId)) &&
+    (!identity!.projects || !!pair.projectId && identity!.projects.includes(pair.projectId)));
+}
+
+export interface ScopeChecks {
+  /**
+   * The scopes of the resource a request names by ID (path parameters, or IDs in the body or query), or undefined when it
+   * names none. An unknown ID yields [], which only an unrestricted identity passes.
+   */
+  resourceScopes(request: FastifyRequest): ScopePair[][] | undefined;
+  /** Removes from a response what the identity may not see (list filters, usage lookups, event lists). */
+  filterResponse(request: FastifyRequest, payload: unknown, visible: (pairs: ScopePair[]) => boolean): unknown;
+}
+
+/**
+ * Extends the role gate with workspace and project checks: direct navigation, artifacts, usage lookups and event streams
+ * that name a resource outside the identity's workspaces answer 404 (so an ID's existence is not revealed), and lists drop
+ * what the identity cannot see. Runs after `installAccess` (its identity) and before any handler.
+ */
+export function installScopeChecks(app: FastifyInstance, checks: ScopeChecks) {
+  app.addHook("preHandler", async (request, reply) => {
+    if (reply.sent) return;
+    const identity = request.studioIdentity;
+    if (unrestricted(identity)) return;
+    const named = checks.resourceScopes(request);
+    if (named && !named.every(pairs => canSee(identity, pairs))) return reply.code(404).send({ error: "not found" });
+  });
+  app.addHook("preSerialization", async (request, _reply, payload) =>
+    checks.filterResponse(request, payload, pairs => canSee(request.studioIdentity, pairs)));
 }
