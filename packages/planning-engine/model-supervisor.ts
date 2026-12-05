@@ -4,6 +4,8 @@ import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/schedul
 import type { PiSupervisor } from "./supervisor.ts";
 import { MAX_PACKAGES, parseProposalText, validateProposal, type ProposedPackage } from "./plan-validation.ts";
 import { exportNames, planningPrompt, type PlanProposer } from "./plan-proposer.ts";
+import { directoryNames } from "../common/names.ts";
+import { compositeCommand } from "../workspace-manager/composite.ts";
 
 /** Only workflows that produce changes may be split; review, audit and demo plans are never decomposed. */
 export const DECOMPOSABLE: readonly Workflow[] = ["feature", "fix", "bootstrap", "modernization", "performance", "migration", "conversion"];
@@ -81,13 +83,16 @@ export class ModelSupervisor implements PiSupervisor {
     const checked = validateProposal(parsed, loaded.length > 1
       ? { repositories: loaded.map(r => ({ id: r.repository.id, name: r.repository.name, paths: r.paths })) } : { paths: loaded[0].paths });
     if (!checked.ok) throw new Error(`the proposed plan was rejected: ${checked.reason}`);
-    const packages = checked.proposal.packages.map(item => this.build(item, templates[Math.max(0, repos.findIndex(r => r.repo.id === item.repositoryId))], initiative.objective));
+    const names = directoryNames(repos.map(r => r.repo.name));
+    const packages = checked.proposal.packages.map(item => this.build(item, templates, repos.map(r => r.repo.id), names, initiative.objective));
     const layers = layerPlan(packages); // throws on cycles
     const conflicts = detectScopeConflicts(packages);
-    const crossRepo = packages.filter(p => p.spec.dependencies.some(d => packages.find(q => q.metadata.id === d.package)?.spec.repositories[0].id !== p.spec.repositories[0].id));
+    const crossRepo = packages.filter(p => p.spec.dependencies.some(d => { const upstream = packages.find(q => q.metadata.id === d.package); return !!upstream && !upstream.spec.repositories.some(r => r.id === p.spec.repositories[0].id); }));
+    const shared = packages.filter(p => p.spec.repositories.length > 1);
     const decisions = [...heuristic.solutionDesign.decisions,
       `Split into ${packages.length} work package${packages.length === 1 ? "" : "s"} in ${layers.length} layer${layers.length === 1 ? "" : "s"}${repos.length > 1 ? ` across ${repos.length} repositories` : ""} by a model (${proposal.via}); a person approves the plan before anything runs.`,
       ...checked.proposal.rationale ? [`Why it was split this way: ${checked.proposal.rationale.slice(0, 600)}`] : [],
+      ...shared.map(p => `${p.metadata.id} changes ${p.spec.repositories.length} repositories together, in one shared workspace.`),
       ...crossRepo.map(p => `${p.metadata.id} waits for work in another repository to be integrated first.`),
       ...conflicts.slice(0, 3).map(c => `${c.a} and ${c.b} touch overlapping paths (${c.detail}); they will run one at a time.`)];
     return { ...heuristic, packages, planner: `model-supervisor via ${proposal.via}`,
@@ -95,13 +100,23 @@ export class ModelSupervisor implements PiSupervisor {
   }
 
   /** One proposed package on top of the heuristic package: it keeps the skill lock, checks, harness choice and protected defaults. */
-  private build(item: ProposedPackage, template: WorkPackage, overall: string): WorkPackage {
+  private build(item: ProposedPackage, templates: WorkPackage[], repositoryIds: string[], dirs: string[], overall: string): WorkPackage {
+    const indexOf = (id?: string) => Math.max(0, repositoryIds.indexOf(id ?? repositoryIds[0]));
+    const template = templates[indexOf(item.repositoryId)];
     const w = structuredClone(template);
-    const verifiable = !!template.spec.verifyCommand;
+    const spans = (item.repositoryIds?.length ?? 0) > 1;
+    // one step over several repositories: each repository keeps its own baseline and check, and the combined check runs each in its directory
+    if (spans) {
+      const members = item.repositoryIds!.map(id => ({ template: templates[indexOf(id)], dir: dirs[indexOf(id)] }));
+      w.spec.repositories = members.map(({ template: t, dir }) => ({ ...structuredClone(t.spec.repositories[0]), dir, ...(t.spec.verifyCommand && { verifyCommand: t.spec.verifyCommand }) }));
+      w.spec.verifyCommand = compositeCommand(members.map(({ template: t, dir }) => ({ dir, command: t.spec.verifyCommand })));
+    }
+    const verifiable = !!w.spec.verifyCommand;
     w.metadata.id = item.id;
     w.spec.title = item.title;
     w.spec.objective = `${item.objective}\n\nThis is one part of a larger request; leave the other parts to the other work packages. Full request: ${overall}`;
-    w.spec.scope = { writable: item.writable, protected: [...new Set([...template.spec.scope.protected, ...item.protected])] };
+    const inherited = spans ? item.repositoryIds!.flatMap(id => templates[indexOf(id)].spec.scope.protected.map(glob => `${dirs[indexOf(id)]}/${glob}`)) : template.spec.scope.protected;
+    w.spec.scope = { writable: item.writable, protected: [...new Set([...inherited, ...item.protected])] };
     w.spec.dependencies = item.dependsOn.map(dep => ({ package: dep, kind: "artifact" as const, condition: "integrated" }));
     // The model may add criteria, never remove the ones the heuristic plan requires; tests_pass needs a verification command.
     w.spec.acceptance = [...new Set([...template.spec.acceptance, ...item.acceptance.filter(name => verifiable || name !== "tests_pass")])];

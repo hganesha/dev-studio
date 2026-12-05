@@ -19,7 +19,8 @@ const TWO_WORD = new Set(["npm", "npx", "pnpm", "yarn", "python", "python3", "pi
 /** `cd x && npm test --silent | tail` → ["npm test", "tail"]. Shell builtins that only move around are dropped. */
 export function commandPrefixes(command?: string): string[] {
   const out = new Set<string>();
-  for (const part of (command ?? "").split(/&&|\|\||;|\|/)) {
+  // a step over several repositories checks each in a subshell: (cd 'api' && npm test) && (cd 'web' && npm test)
+  for (const part of (command ?? "").replace(/[(){}]/g, " ").split(/&&|\|\||;|\|/)) {
     const words = part.trim().split(/\s+/).filter(Boolean);
     if (!words.length || ["cd", "export", "set", "env"].includes(words[0])) continue;
     const second = words[1] && !words[1].startsWith("-") ? words[1] : undefined;

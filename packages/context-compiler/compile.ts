@@ -3,7 +3,7 @@ import type { ArtifactStore } from "../artifact-store/cas.ts";
 import { matchesAny } from "../common/glob.ts";
 
 /** Context compiler (§28): the minimum sufficient, versioned engineering context for one work package. */
-export function compileContext(a: { wp: WorkPackage; plan: ExecutionPlan; profile?: RepositoryProfile; snapshotRef: string; commit?: string; artifacts: ArtifactStore; policyRef: string; checkpointRef?: string; steering?: string[]; dependencyInputs?: ExecutionAttempt["dependencyInputs"] }): { bundle: AgentContextBundle; ref: string } {
+export function compileContext(a: { wp: WorkPackage; plan: ExecutionPlan; layout?: AgentContextBundle["workspaceLayout"]; profile?: RepositoryProfile; snapshotRef: string; commit?: string; artifacts: ArtifactStore; policyRef: string; checkpointRef?: string; steering?: string[]; dependencyInputs?: ExecutionAttempt["dependencyInputs"] }): { bundle: AgentContextBundle; ref: string } {
   const arch = a.artifacts.putJson({ summary: a.profile?.summary, modules: a.profile?.modules, languages: a.profile?.languages, frameworks: a.profile?.frameworks, services: a.profile?.services });
   const decisions = a.artifacts.putJson(a.plan.solutionDesign.decisions);
   const contracts = (a.plan.solutionDesign.contracts ?? []).filter((c) => !a.wp.spec.scope.writable.some((w) => matchesAny(c.replace("/**", "/x"), [w])));
@@ -16,6 +16,7 @@ export function compileContext(a: { wp: WorkPackage; plan: ExecutionPlan; profil
     contractRefs: contracts,
     decisionRefs: [decisions.uri],
     dependencyInputs: a.dependencyInputs,
+    ...(a.layout?.length && { workspaceLayout: a.layout }),
     dependencyArtifactRefs: [...new Set(a.dependencyInputs?.flatMap(d => d.evidenceRef ?? []) ?? [])],
     codingStandards: a.profile?.agentInstructions ?? [],
     acceptanceCriteria: a.wp.spec.acceptance,

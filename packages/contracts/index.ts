@@ -39,6 +39,8 @@ export interface Repository {
   registeredAt: string;
   readOnly?: boolean;
   restricted?: boolean;
+  /** Platform-created (for example a shared workspace); never listed to users or offered for tasks. */
+  internal?: boolean;
 }
 
 export interface GitTopology {
@@ -196,7 +198,11 @@ export interface WorkPackage {
   spec: {
     title: string;
     type: "implementation" | "analysis" | "testing" | "e2e" | "data" | "bootstrap" | "repair";
-    repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string }[];
+    /**
+     * The first entry is the primary repository. A step with more than one entry changes all of them in one shared workspace
+     * (scope globs are then prefixed with each repository's directory); `verifyCommand` here is that repository's own check.
+     */
+    repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string; verifyCommand?: string; /** directory in the shared workspace; set when the step spans repositories */ dir?: string }[];
     target?: PinnedTaskTarget;
     objective: string;
     dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
@@ -644,6 +650,8 @@ export interface AgentContextBundle {
   decisionRefs: string[];
   dependencyArtifactRefs: string[];
   dependencyInputs?: ExecutionAttempt["dependencyInputs"];
+  /** Present when the workspace holds several repositories side by side. */
+  workspaceLayout?: { dir: string; repository: string; access: "write" | "read" }[];
   codingStandards: string[];
   acceptanceCriteria: string[];
   allowedCapabilities: string[];
@@ -745,6 +753,8 @@ export interface ExecutionAttempt {
   changeSetId?: string;
   reportRef?: string;
   sourceBaseline?: string;
+  /** Set when the step ran in a shared workspace: what was laid out, so a retry rebuilds the identical tree. */
+  workspaceMembers?: { repositoryId: string; name: string; dir: string; access: "write" | "read"; commit: string }[];
   dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string;
     /** Set when the upstream package belongs to a different repository: what it changed there, which this checkout does not contain. */
     upstream?: { repository: string; title: string; changedFiles: string[] } }[];
@@ -788,7 +798,14 @@ export type EnvironmentState =
   | "Requested" | "Resolving" | "Compiled" | "Blocked" | "Provisioning" | "Hydrating" | "Verifying" | "Ready" | "Leased" | "Running"
   | "Checkpointing" | "Releasing" | "Released" | "Failed";
 
-export interface ChangeSet { id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string }
+export interface ChangeSet {
+  id: string; executionId: string; workPackageId: string; baseline: string; commit?: string; changedFiles: string[]; diffRef: string; createdAt: string;
+  /** Set on the part of a shared-workspace change that belongs to one repository; `derivedFrom` is the whole change. */
+  repositoryId?: string;
+  derivedFrom?: string;
+  /** directory of this repository in the shared workspace, and where its commit lives (see `splitComposite`) */
+  memberDir?: string;
+}
 
 /** `level: "warn"` marks an advisory check: it passed, but a person should look (it never fails the result). */
 export interface VerificationCheck { name: string; passed: boolean; detail: string; level?: "warn" }

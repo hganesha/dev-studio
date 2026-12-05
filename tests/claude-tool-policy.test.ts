@@ -21,6 +21,10 @@ test("verification commands become narrow shell rules", () => {
   assert.deepEqual(commandPrefixes("cd app && ./gradlew test | tail -20"), ["./gradlew test", "tail"]);
   assert.deepEqual(commandPrefixes("node test.cjs"), ["node test.cjs"]);
   assert.deepEqual(commandPrefixes(undefined), []);
+  assert.deepEqual(commandPrefixes("(cd 'api' && npm test) && (cd 'web' && npm test)"), ["npm test"], "subshell parentheses never leak into a rule");
+  const rules = allowed(claudeToolPolicy(rt("native"), ctx({ verifyCommand: "(cd 'api' && mvn -q test) && (cd 'web' && npm test)", output: "change" })));
+  assert.ok(rules.includes("Bash(mvn:*)") && rules.includes("Bash(npm test:*)"));
+  assert.ok(rules.every((rule) => !/[(){}]/.test(rule.replace(/^Bash\(|:\*\)$/g, ""))), "no malformed rule");
 });
 
 test("native runs get a scoped shell, no web tools and no blanket Bash", () => {

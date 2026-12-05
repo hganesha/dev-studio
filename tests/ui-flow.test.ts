@@ -164,9 +164,10 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     const [producer, consumer] = plan.packages;
     producer.spec.title = "Health helper"; consumer.spec.title = "Status panel";
     consumer.spec.dependencies = [{ package: producer.metadata.id, kind: "artifact", condition: "integrated" }];
-    for (const [w, path, content] of [[producer, "src/health.js", "export const health = () => 'ok';\n"], [consumer, "src/status.js", "export const status = () => 'up';\n"]] as const) {
+    for (const [w, path, content] of [[producer, "src/health.js", "export const health = () => 'ok';\n"], [consumer, "web/src/status.js", "export const status = () => 'up';\n"]] as const) {
       w.spec.execution.preferredHarness = "fixture"; w.spec.execution.fallbackHarnesses = ["fixture"];
-      w.spec.execution.fixture = { edits: [{ path, content }] }; w.spec.scope = { writable: [path], protected: [] };
+      w.spec.execution.fixture = { edits: [{ path, content }] };
+      w.spec.scope = { writable: [path.replace(/^web\//, "")], protected: [] }; // scope is relative to the step's own repository
     }
     return task;
   })();

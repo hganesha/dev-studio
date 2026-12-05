@@ -46,7 +46,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   }));
 
   // ── repositories ──
-  app.get("/api/repositories", async () => Object.values(S().repositories).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
+  app.get("/api/repositories", async () => Object.values(S().repositories).filter((r) => !r.internal).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
   app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted }); await p.inspectRepository(repo.id); return repo; }));
   app.post("/api/repositories/:id/inspect", wrap(async (req) => p.inspectRepository(req.params.id)));
   app.get("/api/repositories/:id/source-options", wrap(async (req) => p.repositorySourceOptions(req.params.id, req.query?.branch)));

@@ -3,6 +3,7 @@ import { tmpdir, homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { HarnessId, Initiative, Repository, RepositoryProfile, RepositorySnapshot } from "../contracts/index.ts";
 import { checkedGit, run } from "../common/fsutil.ts";
+import { directoryNames } from "../common/names.ts";
 
 /**
  * Where a decomposition comes from. The supervisor owns validation and fallback; a proposer only turns a request into
@@ -63,8 +64,8 @@ export function planningPrompt(i: Pick<PlanProposerInput, "initiative"> & { path
     `- Return between 1 and ${i.maxPackages} packages. Use one package when the request is a single cohesive change; split only when parts are separable.`,
     "- Ids are WP-01, WP-02, and so on.",
     ...many ? [
-      '- A package changes exactly one repository. Give every package a "repository" field with that repository\'s name, exactly as written above, and cover every repository listed.',
-      '- Scope globs are relative to that repository\'s root: do not include the repository directory name.',
+      '- Give every package a "repository" field with one repository\'s name, exactly as written above, and cover every repository listed. Scope globs are then relative to that repository\'s root: do not include the directory name.',
+      '- Only when a change cannot be written or tested apart (a service and the client that calls it, a library and its first user), make ONE package for both: give "repositories" (a list of names) instead of "repository", and start every writable glob with that repository\'s directory, for example "api/src/health.js" and "web/src/status.js". Each listed repository needs at least one glob. Do this sparingly: separate packages in separate repositories run in parallel and are easier to review.',
       '- When one repository\'s change must exist before another repository can use it (a consumer calling an API, a client of a library), make the consumer package depend on the producer package, and say in both objectives what the interface is (names, signatures, shapes), so each side can be written without seeing the other. Packages in different repositories that do not need each other should not depend on each other, so they run in parallel.',
     ] : [],
     '- "writable" lists the globs a package may change: repository-relative, no leading "/", no "..". Each glob must match existing files or name a new file or directory next to existing ones. Include the package\'s tests.',
@@ -150,16 +151,7 @@ function harnessCommand(harness: HarnessId, prompt: string, checkout: string, st
 }
 
 /** Directory names repositories get in a multi-repository checkout, in order; the prompt and the export both use them. */
-export function exportNames(names: string[]): string[] {
-  const taken = new Set<string>();
-  return names.map(name => {
-    const base = name.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "_") || "repo";
-    let candidate = base;
-    for (let n = 2; taken.has(candidate); n++) candidate = `${base}-${n}`;
-    taken.add(candidate);
-    return candidate;
-  });
-}
+export const exportNames = directoryNames;
 
 /**
  * Runs an installed, authenticated coding harness headless over a scratch export of the pinned snapshot. The harness gets

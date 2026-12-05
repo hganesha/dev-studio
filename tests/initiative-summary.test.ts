@@ -129,3 +129,10 @@ test("steps name their repository only when the task spans more than one", () =>
   assert.deepEqual(across.packages.map((p) => p.repository), ["api", "web"]);
   assert.equal(across.packages[1].label, "Waiting", "a step in another repository waits for its dependency like any other");
 });
+
+test("a step over several repositories names all of them", () => {
+  const { ini, deps } = make({ repos: ["R1", "R2"] });
+  const together = { metadata: { id: "WP-09" }, spec: { title: "Together", repositories: [{ id: "R1" }, { id: "R2" }], dependencies: [], execution: { maxAttempts: 1 } } };
+  deps.state.plans.P1.packages.push(together as any);
+  assert.equal(summarizeInitiative(ini, deps).packages.find((p) => p.id === "WP-09")?.repository, "api + web");
+});

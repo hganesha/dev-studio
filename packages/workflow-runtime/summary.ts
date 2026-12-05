@@ -66,10 +66,11 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   const stateOf = (id: string): WorkPackageState => state.packageStates[packageKey(plan.id, id)]?.state ?? "Planned";
   const executions = Object.values(state.executions).filter((e) => e.planId === plan.id);
   const attemptsOf = (id: string) => executions.filter((e) => e.workPackageId === id);
-  const spansRepositories = new Set(plan.packages.map((w) => w.spec.repositories?.[0]?.id)).size > 1;
+  const spansRepositories = new Set(plan.packages.flatMap((w) => (w.spec.repositories ?? []).map((r) => r.id))).size > 1;
   const packages: PackageSummary[] = plan.packages.map((w) => {
     const st = stateOf(w.metadata.id);
-    const repository = spansRepositories ? state.repositories[w.spec.repositories?.[0]?.id ?? ""]?.name : undefined;
+    // a step that changes several repositories together names all of them
+    const repository = spansRepositories ? (w.spec.repositories ?? []).map((r) => state.repositories[r.id]?.name).filter(Boolean).join(" + ") || undefined : undefined;
     return { id: w.metadata.id, title: w.spec.title, state: st, label: PACKAGE_LABEL[st], attempts: attemptsOf(w.metadata.id).length, ...(repository && { repository }) };
   });
   const count = (states: WorkPackageState[]) => packages.filter((p) => states.includes(p.state)).length;

@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { packageKey } from "../packages/persistence/store.ts";
-import { layerPlan } from "../packages/dependency-scheduler/scheduler.ts";
+import { detectScopeConflicts, layerPlan } from "../packages/dependency-scheduler/scheduler.ts";
 import { ModelSupervisor } from "../packages/planning-engine/model-supervisor.ts";
 import { validateProposal } from "../packages/planning-engine/plan-validation.ts";
 import { exportNames, planningPrompt, type PlanProposer, type PlanProposerInput } from "../packages/planning-engine/plan-proposer.ts";
@@ -173,6 +173,8 @@ test("a step in one repository waits for a step in another and is told what chan
     w.spec.execution.fixture = { edits: [{ path, content }] }; w.spec.scope = { writable: [path], protected: [] };
   };
   edit(producer, "src/health.js", "export const health = () => 'ok';\n"); edit(consumer, "src/status.js", "export const status = () => 'up';\n");
+  // the consumer runs beside the producer's integrated code, with its own repository in a directory of the shared workspace
+  consumer.spec.execution.fixture = { edits: [{ path: "web/src/status.js", content: "export const status = () => 'up';\n" }] };
   studio.approvePlan(plan.id);
   const state = (id: string) => studio.store.state.packageStates[packageKey(plan.id, id)]?.state;
   const ready = () => studio.engine.readiness(plan.id).filter(r => r.ready).map(r => r.packageId);
@@ -199,4 +201,55 @@ test("a step in one repository waits for a step in another and is told what chan
     { runtime: "native", workspacePath: "/w", env: {} } as any);
   assert.match(lc.args[1], /in repository api: feature · api; changed src\/health\.js/);
   assert.match(lc.args[1], /NOT in your checkout/);
+});
+
+// ───────── one step over several repositories ─────────
+
+test("a proposal may make one step over two repositories, with globs under each repository's directory", () => {
+  const ok = validateProposal(proposal(
+    item("WP-01", undefined, ["api/src/health.js", "web/src/status.js", "web/test/status.test.js"], { repositories: ["api", "web"], repository: undefined })),
+    { repositories: REPOS });
+  assert.equal(ok.ok, true, ok.ok ? "" : ok.reason);
+  if (ok.ok) assert.deepEqual([ok.proposal.packages[0].repositoryId, ok.proposal.packages[0].repositoryIds], ["R-API", ["R-API", "R-WEB"]]);
+  const reason = (raw: unknown) => { const r = validateProposal(raw, { repositories: REPOS }); assert.equal(r.ok, false); return r.ok ? "" : r.reason; };
+  const both = (writable: string[], extra: object = {}) => proposal(item("WP-01", undefined, writable, { repositories: ["api", "web"], repository: undefined, ...extra }));
+  assert.match(reason(both(["src/health.js", "src/status.js"])), /must start with one of the listed repository directories \(api, web\)/, "unprefixed globs are ambiguous");
+  assert.match(reason(both(["api/src/health.js"])), /lists repository web but has no writable scope in it/);
+  assert.match(reason(both(["api/src/health.js", "billing/src/x.js"])), /must start with one of the listed repository directories/);
+  assert.match(reason(both(["api/a/b/c/d/e.js", "web/src/status.js"])), /matches nothing in api/);
+  assert.match(reason(both(["api/src/health.js", "web/src/s.js"], { repository: "api" })), /both "repository" and "repositories"/);
+  assert.match(reason(proposal(item("WP-01", undefined, ["api/src/a.js", "api/src/b.js"], { repositories: ["api", "api"], repository: undefined }))), /lists repository api twice/);
+  // the other repository still has to be covered by something
+  assert.match(reason(proposal(item("WP-01", undefined, ["src/a.js"], { repositories: ["api"], repository: undefined }))), /no package covers the selected repository web/, "a list of one repository is an ordinary step");
+});
+
+test("the model supervisor builds a step over two repositories with a combined check and per-repository baselines", async () => {
+  const { studio, api, web } = await setup();
+  const initiative = { ...(await studio.createInitiative("Health", "Add a health helper to api and show it in web", [api.id, web.id], "feature")), decompose: true };
+  const repos = [];
+  for (const repo of [api, web]) repos.push({ repo, profile: studio.store.state.profiles[repo.id], snapshot: await studio.snapshotRepository(repo.id) });
+  const input = { initiative, repos, availability: await studio.harnessAvailability() };
+  const proposer = new FakeProposer(proposal(
+    item("WP-01", undefined, ["api/src/health.js", "web/src/status.js"], { repositories: ["api", "web"], repository: undefined, title: "Health end to end" }),
+    item("WP-02", "web", ["src/docs.js"], { title: "Docs", dependsOn: ["WP-01"] })));
+  const planned = await new ModelSupervisor(studio.supervisor, proposer).plan(input);
+  const [together, alone] = planned.packages;
+  assert.deepEqual(together.spec.repositories.map(r => [r.id, r.dir, r.verifyCommand]), [[api.id, "api", "npm test"], [web.id, "web", "npm test"]]);
+  assert.deepEqual(together.spec.repositories.map(r => r.baseline), repos.map(r => r.snapshot.commitSha), "each repository keeps its own pinned baseline");
+  assert.equal(together.spec.verifyCommand, "(cd 'api' && npm test) && (cd 'web' && npm test)");
+  assert.deepEqual(together.spec.scope.writable, ["api/src/health.js", "web/src/status.js"]);
+  assert.deepEqual(alone.spec.scope.writable, ["src/docs.js"], "a one-repository step keeps repository-relative globs");
+  assert.equal(alone.spec.repositories.length, 1);
+  assert.ok(planned.solutionDesign.decisions.some(d => /WP-01 changes 2 repositories together, in one shared workspace/.test(d)));
+  assert.ok(together.spec.acceptance.includes("tests_pass"));
+});
+
+test("scope conflicts are found per repository, including between a shared step and an ordinary one", () => {
+  const step = (id: string, repositories: any[], writable: string[], protectedGlobs: string[] = []): any =>
+    ({ metadata: { id }, spec: { repositories, scope: { writable, protected: protectedGlobs }, dependencies: [] } });
+  const shared = step("WP-01", [{ id: "A", dir: "api" }, { id: "W", dir: "web" }], ["api/src/**", "web/src/**"]);
+  assert.equal(detectScopeConflicts([shared, step("WP-02", [{ id: "A" }], ["src/health.js"])]).length, 1, "api/src/** overlaps api's own src/health.js");
+  assert.equal(detectScopeConflicts([shared, step("WP-03", [{ id: "A" }], ["docs/**"])]).length, 0);
+  assert.equal(detectScopeConflicts([shared, step("WP-04", [{ id: "Z" }], ["src/**"])]).length, 0, "another repository entirely");
+  assert.equal(detectScopeConflicts([step("WP-05", [{ id: "A" }], ["src/**"]), step("WP-06", [{ id: "W" }], ["src/**"])]).length, 0, "same path, different repositories");
 });
