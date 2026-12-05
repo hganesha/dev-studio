@@ -21,12 +21,12 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
   return <div className="stack">
     {summary.stage === "done" && summary.delivery && <div className="hero" role="status">
       <h2 style={{ margin: 0 }}>Delivered</h2>
-      <p style={{ marginTop: 6 }}>{summary.delivery.detail}</p>
+      <p style={{ marginTop: 6 }}>{summary.delivery.detail}{summary.delivery.ref && <> · <span className="mono">{summary.delivery.ref.split("@")[0]}</span></>}</p>
     </div>}
     {!mine.length && summary.stage !== "done" && <Card><Empty>Nothing has been delivered yet. When the steps are reviewed, use “Deliver changes” above.</Empty></Card>}
-    {mine.map(b => {
+    {mine.map((b, n) => {
       const done = Object.fromEntries(b.steps.map((s: any) => [s.step, s]));
-      return <Card key={b.id} title="Bringing the changes together" extra={<div className="row gap"><Badge tone={tone(b.state)}>{BATCH[b.state] ?? b.state}</Badge><span className="dim">{ago(b.createdAt)}</span>
+      return <Card key={b.id} title={mine.length > 1 ? `Delivery ${mine.length - n}` : "Bringing the changes together"} extra={<div className="row gap"><Badge tone={tone(b.state)}>{BATCH[b.state] ?? b.state}</Badge><span className="dim">{ago(b.createdAt)}</span>
         {["queued", "failed", "validated"].includes(b.state) && <Btn small busy={busy === "Retry"} onClick={() => run("Retry", () => api(`/delivery/${b.id}/publish`, {}), reload)}>Try again</Btn>}</div>}>
         <div className="layer-flow">{STEPS.map(([id, label], i) => <React.Fragment key={id}>{i > 0 && <span className="arrow">→</span>}<span className={`step ${done[id] ? (done[id].ok ? "ok" : "bad") : ""}`}>{done[id] ? (done[id].ok ? "✓ " : "✗ ") : ""}{label}</span></React.Fragment>)}</div>
         <Disclosure summary="Step by step">

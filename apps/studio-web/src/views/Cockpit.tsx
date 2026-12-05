@@ -112,6 +112,8 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const checks: any[] = detail?.evidence?.acceptanceValidation?.checks ?? [];
   const status = ex ? `${stateWord(ex.state)}${checks.length ? `, ${checks.filter(c => c.passed).length} of ${checks.length} checks passed` : ""}` : "";
 
+  const starting = packages.some(p => ["Provisioning", "Running", "Verifying"].includes(p.state));
+  if (planId && !execs.length && starting) return <Card><Empty><span className="spin" /> Starting work…</Empty></Card>;
   if (!planId || (all && !execs.length && !blocked)) return <Card><Empty>Nothing has run yet. Once work starts, you can follow it here.</Empty></Card>;
   return (
     <div className="stack">

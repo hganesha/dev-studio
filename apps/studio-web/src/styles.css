@@ -221,7 +221,7 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 .step-i.past .step-dot { background: var(--tone-done-bg); color: var(--tone-done-fg); }
 .step-i.now .step-dot { background: var(--accent-strong); color: var(--on-accent); }
 .step-line { width: 28px; height: 2px; background: var(--line2); border-radius: 2px; } .step-line.past { background: var(--accent); }
-.now { display: flex; gap: 24px; align-items: center; justify-content: space-between; flex-wrap: wrap; background: var(--panel); border-radius: var(--r); padding: 22px 24px; margin-bottom: 20px; }
+.now-card { display: flex; gap: 24px; align-items: center; justify-content: space-between; flex-wrap: wrap; background: var(--panel); border-radius: var(--r); padding: 22px 24px; margin-bottom: 20px; }
 .now-line { font-size: 18px; font-weight: 600; line-height: 1.4; margin: 0 0 10px; }
 .now-progress { display: flex; align-items: center; gap: 14px; max-width: 460px; } .now-progress .bar { flex: 1; }
 .now-actions { flex: none; }
@@ -230,9 +230,9 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 /* ---------- Run tab ---------- */
 .status-line { font-size: 17px; font-weight: 600; margin: 0; }
 .feed { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.feed-row { display: grid; grid-template-columns: 78px 1fr; gap: 10px; padding: 4px 0; overflow-wrap: anywhere; }
+.feed-row { display: grid; grid-template-columns: 96px 1fr; gap: 10px; padding: 4px 0; overflow-wrap: anywhere; }
 .feed-row.attention { color: var(--tone-attn-fg); } .feed-row.done { color: var(--tone-done-fg); }
-.feed-t { color: var(--dim); font: 12px var(--mono); padding-top: 3px; }
+.feed-t { white-space: nowrap; color: var(--dim); font: 12px var(--mono); padding-top: 3px; }
 .step-change { padding: 16px 24px; min-width: 0; }
 .step-change > summary { cursor: pointer; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; list-style-position: inside; }
 

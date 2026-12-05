@@ -150,14 +150,14 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
       </section>
 
       <Card title="What should change?">
-        <Field label="Describe the change you want">
+        <div className="field">
           <textarea ref={promptRef} aria-label="What should change?" value={objective} onChange={e => setObjective(e.target.value)} className="prompt"
             placeholder="For example: add a farewell helper next to the greeting helper, with tests." />
-        </Field>
+        </div>
         <Field label="Repository" hint={available.length ? undefined : "Choose a project folder for Studio to work in."}>
           <div className="stack" style={{ gap: 10 }}>
             {available.length > 5 && <input aria-label="Filter repositories" placeholder="Filter repositories" value={filter} onChange={e => setFilter(e.target.value)} />}
-            <div className="list-box" role="group" aria-label="Repositories">
+            <div className="list-box" role="group" aria-label="Repositories" style={{ maxHeight: 188 }}>
               {!available.length && <Empty>
                 <span>No repositories yet.</span>
                 <Btn small onClick={() => setFolderPicker("source")}>Add a folder</Btn>

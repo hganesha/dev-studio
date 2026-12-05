@@ -120,7 +120,7 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
     <Page title={summary.title} subtitle={plan?.solutionDesign.summary} actions={<a href="#/work" className="btn ghost">← All tasks</a>}>
       <Stepper summary={summary} tab={tab} go={t => openTab(t)} />
 
-      <section className="now" aria-label="Where things stand">
+      <section className="now-card" aria-label="Where things stand">
         <div className="grow">
           <p className="now-line" role="status">{summary.headline}</p>
           {total > 0 && <div className="now-progress"><Bar value={done} max={total} tone="ok" /><span className="muted">{done} of {total} step{total === 1 ? "" : "s"} done</span></div>}

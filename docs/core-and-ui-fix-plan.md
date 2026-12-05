@@ -15,7 +15,11 @@ Goal: a **calm but powerful** Studio. One obvious path for the common job, with 
 | C5 planner | **Done (core)**; opt-in per initiative (`decompose`, CLI `--decompose`); a model proposes packages through an installed harness (Pi, else Claude, else Codex) run read-only; validated, with a single-package fallback and a plain-language note. The UI checkbox is not built yet. Verified live: a four-part request became four scoped packages in two layers |
 | C6 harness capability honesty | **Done**; `supports.resume` is now false for every adapter (resume always restores the portable checkpoint, and capability output says so); headless harnesses carry `limitations` that Governance shows; finished sessions are evicted once collected or cancelled, keeping the last 20 |
 | U7 inspectors | **Done**; Registry actions live in a selected-component panel, Environment Center opens on a plain-language summary with the detail behind a disclosure, Runners states the what-if in words, Governance leads with the harness matrix and a readable policy; Changes, Repositories and Scanners tidied; clipping check clean at 1024/1280/1440 in both themes |
-| U3, U4, U5, U6, T1 | In progress (spine UI agent) |
+| U3 Launchpad | **Done**; one prompt and a repository picker, everything else under Advanced (including the "Break into steps" checkbox, which sends `decompose`); attention list, recent tasks, one "Ready to run" line, fixtures in a Developer menu |
+| U4 Initiative page | **Done**; `#/work/:id[/plan\|run\|review\|deliver]` with a stage stepper, one primary button from `summary.nextAction` (approve starts the run, delivering carries on into remaining steps), Run settings popover, step drawer, optional Layers view |
+| U5 navigation | **Done**; Work, Environments, Runners, Settings; old hash routes redirect; the standalone Planning page is removed and Changes, Integration and Cockpit are tabs |
+| U6 exception-first Cockpit | **Done**; status line, plain activity feed, pinned approvals and network consent, technical details and raw events on request |
+| T1 browser smoke test | **Done**; `tests/ui-flow.test.ts` drives create, approve, run, review, deliver in Chromium (skips if Playwright or Chromium is missing) and checks 1024/1280/1440 in both themes |
 
 ## Decisions (recorded)
 

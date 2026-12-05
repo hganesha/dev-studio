@@ -54,8 +54,15 @@ test("create a task, approve, run, review and deliver it in the browser", { time
   const page = await context.newPage();
   const problems: string[] = [];
   page.on("pageerror", (e: Error) => problems.push(e.message));
-  const shot = async (name: string) => { if (shots) await page.screenshot({ path: join(shots, `${name}.png`) }); };
-  const see = (locator: any, timeout = 20_000) => locator.waitFor({ state: "visible", timeout });
+  const shot = async (name: string) => {
+    if (!shots) return;
+    for (const theme of THEMES) {
+      await page.evaluate((th: string) => { document.documentElement.dataset.theme = th; }, theme);
+      await page.screenshot({ path: join(shots, `${name}-${theme}.png`) });
+    }
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  };
+  const see = (locator: any, timeout = 15_000) => locator.waitFor({ state: "visible", timeout });
   const button = (name: string | RegExp) => page.getByRole("button", { name });
 
   await t.test("the front door starts with one prompt and a repository", async () => {
@@ -63,7 +70,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.getByRole("heading", { name: "Work", exact: true }));
     await see(page.getByText("Nothing needs you."));
     await shot("01-launchpad-empty");
-    await button("Developer").click();
+    await page.getByText("Developer", { exact: true }).click();
     await button("Load conformance fixtures").click();
     const repo = page.getByRole("checkbox", { name: /node-service/ });
     await see(repo);
@@ -82,6 +89,9 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await shot("03-plan");
     await button("Approve and start").click();
     await see(page.locator('nav[aria-label="Progress"] button[aria-current="step"]', { hasText: "Run" }));
+    // what the agent is doing is told in plain sentences, with the step named by its title
+    await see(page.getByText("Agent started working").first());
+    await see(page.getByText(/^WP-0\d (Farewell|Emphasis) helper/).first());
     await shot("04-running");
   });
 
@@ -100,6 +110,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
         await shot("05-review");
       }
       await deliver.click();
+      await deliver.waitFor({ state: "hidden", timeout: 15_000 });
     }
     await see(done);
     assert.ok(reviewed, "the review stage was shown at least once");
@@ -115,6 +126,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(row);
     assert.match(await row.innerText(), /Delivered/);
     await see(page.getByText("Nothing needs you."));
+    await shot("07-work-list");
   });
 
   const [ini] = await (await fetch(`${base}/api/initiatives`)).json() as any[];
@@ -128,6 +140,8 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await at("integration", new RegExp(`#/work/${ini.id}/deliver`));
     await at("registry?tab=scanners", /#\/settings\/registry\?tab=scanners/);
     await at("governance", /#\/settings\/governance/);
+    await see(page.getByRole("heading", { name: "Settings", exact: true }));
+    await shot("08-settings");
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
@@ -159,7 +173,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
         assert.ok(m.page <= 0, `page overflows horizontally: ${where}`);
         assert.ok(m.main <= 0, `content overflows horizontally: ${where}`);
         assert.deepEqual(m.clipped, [], `primary button clipped: ${where}`);
-        if (shots && width === 1280 && (hash === "work" || hash === `work/${second.id}`)) await shot(`layout-${hash === "work" ? "launchpad" : "plan"}-${theme}`);
+        
       }
     }
   });
