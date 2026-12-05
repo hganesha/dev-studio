@@ -166,7 +166,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
             <div key={step} className="step-attempts" role="group" aria-label={`${step} ${title(step)}`}>
               <button className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} aria-current={e.executionId === exId ? "true" : undefined} onClick={() => setPicked(e.executionId)}>
                 <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>{repoOf(e.workPackageId) && <span className="chip repo-chip">{repoOf(e.workPackageId)}</span>}
-                  <div className="dim">Attempt {e.attempt} · {e.harness}{e.modelTier ? ` · ${e.modelTier.tier} tier${e.modelTier.source === "runner" || e.modelTier.source === "environment" ? ` (${e.modelTier.source} default)` : ""}` : ""} · {ago(e.startedAt)}</div></span>
+                  <div className="dim">Attempt {e.attempt} · {e.harness}{e.modelTier ? ` · ${e.modelTier.tier} tier${e.modelTier.source && !["package", "table"].includes(e.modelTier.source) ? ` (${e.modelTier.source} default)` : ""}` : ""} · {ago(e.startedAt)}</div></span>
                 <Badge>{e.state}</Badge>
               </button>
               {earlier.length > 0 && <div className="retries" aria-label={`Earlier attempts of ${step}`}>{earlier.map(r => (

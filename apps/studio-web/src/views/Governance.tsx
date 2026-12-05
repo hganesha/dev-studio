@@ -87,14 +87,14 @@ export function Governance() {
   const [type, setType] = useState("");
   const [hist] = useApi<any>(`/events?limit=300${type ? `&type=${type}` : ""}`, { deps: [type] });
   const { events: liveEvents, connected } = useEventStream("/api/events/stream");
-  const [tab, setTab] = useState("harness");
+  const [tab, setTab] = useState("policy");
   const events = [...(hist?.events ?? []), ...liveEvents.filter((e) => (!type || e.eventType === type) && !(hist?.events ?? []).some((h: any) => h.eventId === e.eventId))];
   const harnesses = Object.values(harn ?? {}) as any[];
 
   return (
-    <Page title="Governance" subtitle="What each coding harness can and cannot do, what policy allows, and the record of everything that happened.">
-      <Tabs value={tab} onChange={setTab} tabs={[{ id: "harness", label: `Harnesses${harnesses.length ? ` (${harnesses.filter((h) => h.available).length} of ${harnesses.length} available)` : ""}` }, { id: "policy", label: "Policy" }, { id: "ledger", label: "Event ledger" }]} />
-      {tab === "harness" && <HarnessMatrix harnesses={harnesses} />}
+    <Page title="Governance" subtitle="What policy allows, and the record of everything that happened.">
+      <p className="dim">What each coding harness can do is under <a href="#/settings/agents">Settings → Agents</a>{harnesses.length ? ` (${harnesses.filter((h) => h.available).length} of ${harnesses.length} available)` : ""}.</p>
+      <Tabs value={tab} onChange={setTab} tabs={[{ id: "policy", label: "Policy" }, { id: "ledger", label: "Event ledger" }]} />
       {tab === "policy" && <PolicyView policy={policy} />}
       {tab === "ledger" && <Card title={<>Everything recorded <span className="dim" style={{ fontWeight: 400 }}>· {plural(events.length, "event")} shown</span></>} extra={<div className="row gap"><span className="row gap dim" style={{ fontSize: 12 }}><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Not live"}</span>
         <select aria-label="Event type" value={type} onChange={(e) => setType(e.target.value)} style={{ width: 240 }}><option value="">All event types</option>{(hist?.catalog ?? []).map((t: string) => <option key={t} value={t}>{eventLabel(t)}</option>)}</select></div>}>
