@@ -166,5 +166,5 @@ export function finalizePlan(base: Awaited<ReturnType<PiSupervisor["plan"]>>, re
 }
 
 export function approvedPlanDigest(plan: ExecutionPlan) {
-  return digestOf({ id: plan.id, revision: plan.revision, initiativeId: plan.initiativeId, packages: plan.packages, design: plan.solutionDesign, conflicts: plan.conflicts });
+  return digestOf({ id: plan.id, revision: plan.revision, initiativeId: plan.initiativeId, packages: plan.packages, design: plan.solutionDesign, conflicts: plan.conflicts, ...(plan.executionTarget && { executionTarget: plan.executionTarget }) });
 }

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { permissionRules, permissionDecision, onceOption } from "../adapters/harness-acp/permissions.ts";
-import type { AgentContextBundle, RuntimeHandle } from "../packages/contracts/index.ts";
+import { canAnswer, permissionRules, permissionDecision, onceOption } from "../adapters/harness-acp/permissions.ts";
+import type { AgentContextBundle, HarnessExecutionRequest, RuntimeHandle } from "../packages/contracts/index.ts";
 
 const rules = (runtime = "native", output = "change", verifyCommand = "npm test --silent") => permissionRules(
   { runtime, workspacePath: "/repo" } as RuntimeHandle,
@@ -40,4 +40,18 @@ test("ACP never grants or rejects permanently, even when only permanent options 
   assert.deepEqual(onceOption(always, "reject_once"), { outcome: "cancelled" });
   assert.deepEqual(onceOption([...always, { optionId: "permanent", kind: "allow_once" }], "allow_once"), { outcome: "cancelled" });
   assert.deepEqual(onceOption([...always, { optionId: "temporary", kind: "allow_once" }], "allow_once"), { outcome: "selected", optionId: "temporary" });
+});
+test("ACP raises an approval card only when someone can answer it; otherwise it rejects and says why", () => {
+  const request = (output: string, readOnlySource = false) => ({ runtime: { readOnlySource },
+    context: { workPackage: { spec: { output } } } } as unknown as HarnessExecutionRequest);
+  assert.equal(canAnswer(request("change"), true), true);
+  assert.equal(canAnswer(request("change"), false), false, "the harness declares no approvals");
+  assert.equal(canAnswer(request("report"), true), false, "a review never asks, as with Codex approvalPolicy never");
+  assert.equal(canAnswer(request("change", true), true), false, "read-only source");
+  for (const kind of ["other", "move", "delete"]) {
+    const tool = { kind, rawInput: { path: "src/a.ts" } };
+    const unattended = permissionDecision(tool, rules(), false);
+    assert.deepEqual([unattended.outcome, unattended.rule], ["reject_once", "no one can answer"], kind);
+    assert.equal(permissionDecision(tool, rules(), true).outcome, "ask", kind);
+  }
 });

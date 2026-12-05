@@ -1,5 +1,5 @@
 import { posix, win32 } from "node:path";
-import type { AgentContextBundle, AgentInteraction, RuntimeHandle } from "../../packages/contracts/index.ts";
+import type { AgentContextBundle, AgentInteraction, HarnessExecutionRequest, RuntimeHandle } from "../../packages/contracts/index.ts";
 import { matchesAny } from "../../packages/common/glob.ts";
 import { claudeToolPolicy } from "../harness-claude/index.ts";
 import type { JsonObject } from "../harness-common/jsonrpc.ts";
@@ -74,7 +74,18 @@ export function permissionDecision(tool: JsonObject, rules: PermissionRules, int
     })) return decision("reject_once", "outside writable scope or missing path");
   }
   if (rules.allowedKinds.has(kind)) return decision("allow_once", `allowed kind: ${kind}`);
-  return decision(interactive ? "ask" : "reject_once", interactive ? "requires human approval" : "no approver");
+  return decision(interactive ? "ask" : "reject_once", interactive ? "requires human approval" : NO_APPROVER);
+}
+
+export const NO_APPROVER = "no one can answer";
+
+/**
+ * Whether a person can answer an approval card for this run. It follows the same signals as the rest of Studio: the
+ * harness must declare `supports.approvals` (Governance: "when off, anything not pre-approved is refused"), and a
+ * read-only review never asks, as Codex App Server runs reviews with `approvalPolicy: "never"`.
+ */
+export function canAnswer(req: HarnessExecutionRequest, supportsApprovals: boolean) {
+  return supportsApprovals && !req.runtime.readOnlySource && req.context.workPackage.spec.output !== "report";
 }
 
 export function approvalCard(id: string, tool: JsonObject, decision: ReturnType<typeof permissionDecision>): AgentInteraction {

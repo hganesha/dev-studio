@@ -95,7 +95,7 @@ export function Integration({ summary: outer }: { summary: InitiativeSummary }) 
       <Table rows={[...delivered, ...pendingRows]} cols={[
         { k: "repository", h: "Repository", r: (d) => <b>{repositoryName(d)}</b> },
         { k: "strategy", h: "How", r: (d) => <>{STRATEGY[d.strategy] ?? d.strategy}{d.strategy === "pull-request" &&
-          <div className="sub">{d.pullRequest?.via === "app" ? "GitHub App" : "Legacy token delivery"}</div>}</> },
+          <div className="sub">{d.pullRequest?.via === "app" ? "GitHub App" : d.pullRequest?.personalGitHub ? `GitHub CLI · ${d.pullRequest.personalGitHub.account}` : "Legacy token delivery"}</div>}</> },
         { k: "destination", h: "Destination", r: (d) => destination(d) },
         { k: "validated", h: "Validated commit", r: (d) => { const head = validatedHead(d); return head ? <span className="mono" title={head}>{short(head, 10)}</span> : <span className="dim">—</span>; } },
         { k: "outcome", h: "Result", r: (d) => { const stopped = blocked(d); return <>{d.pending ? <Badge>{batchLabel(d.pending)}</Badge> : <Badge>{d.outcome}</Badge>}

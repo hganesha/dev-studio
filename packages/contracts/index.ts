@@ -245,7 +245,8 @@ export interface WorkPackage {
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
-      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean };
+      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean;
+        /** keep working after session/cancel, so an interrupt is never acknowledged */ ignoreCancel?: boolean };
         edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
         recordPrompt?: { prompt?: string; task?: string } };
@@ -445,7 +446,10 @@ export interface RehearsalInventory {
   records: RehearsalInventoryRecord[];
 }
 
+export interface ExecutionTarget { runnerId: string; runtime: RuntimeKind; platform: Platform }
+
 export interface ExecutionPlan {
+  executionTarget?: ExecutionTarget;
   id: string;
   initiativeId: string;
   revision: number;
@@ -766,6 +770,7 @@ export interface RuntimeService extends ServiceRecipe {
 }
 
 export interface PhysicalRuntimePlan {
+  platform?: Platform;
   id: string;
   environmentDigest: string;
   runtime: RuntimeKind;
@@ -1128,6 +1133,7 @@ export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: num
 
 /** §39 */
 export interface ExecutionEvidence {
+  executionTarget?: ExecutionTarget;
   executionId: string;
   sourceBaseline: string;
   resultCommit?: string;
@@ -1199,6 +1205,8 @@ export interface DeliveryGroup {
   updatedAt: string;
 }
 
+export interface PersonalGitHubBinding { host: "github.com"; account: string; accountId: number; repositoryId: number }
+
 export interface DeliveryRecord {
   id: string;
   batchId?: string;
@@ -1228,7 +1236,10 @@ export interface DeliveryRecord {
  * controller-wide DEVSTUDIO_GITHUB_TOKEN. Never a credential.
  */
 export interface PullRequestRouting {
-  via?: "app" | "legacy-token";
+  /** Which credential carries the delivery: the GitHub App binding, the selected personal GitHub CLI account, or the server token. */
+  via?: "app" | "personal-github" | "legacy-token";
+  /** The personal GitHub account and repository IDs the delivery was validated with (personal-github only). */
+  personalGitHub?: PersonalGitHubBinding;
   /** The RepositoryBinding the target was resolved from (app only). Delivery re-checks it before every write. */
   bindingId?: string;
   /** GitHub's numeric repository ID: the identity. Owner and name are display and routing fields that can change. */

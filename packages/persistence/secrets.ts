@@ -99,14 +99,19 @@ export class SecretStore {
   private key?: Buffer;
 
   /** `kinds`: the named secrets this store accepts; SECRET_NAMES unless a caller (a test) adds an opted-in kind. */
-  constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile(), readonly kinds: Record<string, SecretKind> = SECRET_NAMES) {
+  constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile(), readonly kinds: Record<string, SecretKind> = SECRET_NAMES, hostKey?: Buffer) {
     for (const [name, kind] of Object.entries(kinds)) {
       if (!/^[a-z][a-z0-9-]{1,47}$/.test(name)) throw new Error(`invalid secret name ${name}`);
       if (kind.reach === "runner-checks" && !/^[A-Z][A-Z0-9_]{1,63}$/.test(kind.runnerEnv ?? "")) throw new Error(`secret ${name} reaches runners but names no variable`);
     }
     this.path = resolve(dataDir, "secrets.json");
-    const data = realDir(dataDir), keyDir = realDir(dirname(keyFile));
-    if (keyDir === data || keyDir.startsWith(data + sep)) throw new Error("the secrets key must be kept outside the data directory (set DEVSTUDIO_SECRETS_KEY_FILE)");
+    if (hostKey !== undefined) {
+      if (hostKey.length !== 32) throw new Error("The desktop host must supply a 32-byte secrets key");
+      this.key = Buffer.from(hostKey);
+    } else {
+      const data = realDir(dataDir), keyDir = realDir(dirname(keyFile));
+      if (keyDir === data || keyDir.startsWith(data + sep)) throw new Error("the secrets key must be kept outside the data directory (set DEVSTUDIO_SECRETS_KEY_FILE)");
+    }
     this.file = existsSync(this.path) ? JSON.parse(readFileSync(this.path, "utf8")) as FileShape : { version: 1, entries: {} };
     if (existsSync(this.path)) chmodSync(this.path, 0o600);
   }

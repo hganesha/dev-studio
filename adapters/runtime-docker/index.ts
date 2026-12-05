@@ -1,3 +1,5 @@
+import { harnessRedactor, releaseHarnessCredentials } from "../harness-common/credentials.ts";
+import { workerPlatform } from "../../packages/common/platform.ts";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -19,10 +21,19 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
   constructor(private artifacts: ArtifactStore) {}
   async discover(): Promise<RuntimeCapabilities> {
     const r = await run("docker", ["info", "--format", "{{.OSType}}/{{.Architecture}}"], { timeoutMs: 5000 });
-    const ok = r.code === 0;
-    return { runtime: "docker", available: ok, reason: ok ? undefined : "Docker engine not available on this host", isolation: ["container", "network-namespace", "cgroup-limits", "seccomp"], platform: { os: "linux", architecture: /arm|aarch/.test(r.stdout) ? "arm64" : "amd64" } };
+    const [os, arch] = r.stdout.trim().split("/");
+    const platform = workerPlatform(os, arch);
+    const ok = r.code === 0 && platform?.os === "linux";
+    return { runtime: "docker", available: ok, reason: ok ? undefined : r.code ? "Docker engine not available on this host" : "Unsupported Docker worker " + r.stdout.trim(), isolation: ["container", "network-namespace", "cgroup-limits", "seccomp"], platform: platform ?? { os: "linux", architecture: "amd64" } };
   }
   async provision(plan: PhysicalRuntimePlan, workspacePath: string, options?: ProvisionOptions): Promise<RuntimeHandle> {
+    if (plan.platform) {
+      const worker = await this.discover();
+      if (!worker.available) throw new Error(worker.reason);
+      if (worker.platform.os !== plan.platform.os || worker.platform.architecture !== plan.platform.architecture) {
+        throw new Error("Docker worker platform differs from the approved target");
+      }
+    }
     const runtimeId = newId("CTR").toLowerCase();
     const net = `devstudio-${runtimeId}`;
     const readOnlySource = options?.readOnlySource;
@@ -35,17 +46,20 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     const uid = process.platform === "linux" && process.getuid?.() ? process.getuid() : 10001;
     const gid = process.platform === "linux" && process.getgid?.() ? process.getgid() : 10001;
     const image = options?.imageId ?? `devstudio/env:${plan.imageKey.slice(7, 19)}`;
-    const inspect = () => run("docker", ["image", "inspect", "--format", "{{.Id}}", image]);
+    const inspect = () => run("docker", ["image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", image]);
     let imageInfo = await inspect();
     if (imageInfo.code) {
       if (options?.imageId) throw new Error(`locked Docker image unavailable: ${options.imageId}`);
       const df = plan.artifacts.find(a => a.kind === "dockerfile");
       if (!df) throw new Error("Docker runtime plan has no image recipe");
-      const b = await run("docker", ["build", "-t", image, "-"], { input: df.content, timeoutMs: 30 * 60_000 });
+      const b = await run("docker", ["build", ...(plan.platform ? ["--platform", plan.platform.os + "/" + plan.platform.architecture] : []), "-t", image, "-"], { input: df.content, timeoutMs: 30 * 60_000 });
       if (b.code !== 0) throw new Error(`image build failed: ${b.stderr.slice(-500)}`);
       imageInfo = await inspect();
     }
-    const imageId = imageInfo.stdout.trim();
+    const [imageId, imagePlatform] = imageInfo.stdout.trim().split(" ");
+    if (plan.platform && !imageInfo.code && imagePlatform !== plan.platform.os + "/" + plan.platform.architecture) {
+      throw new Error("Docker image platform differs from the approved target");
+    }
     if (imageInfo.code || !/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("cannot identify provisioned Docker image");
     const network = await run("docker", ["network", "create", "--internal", net]);
     if (network.code) throw new Error(`network creation failed: ${network.stderr}`);
@@ -91,6 +105,7 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     const envArgs = Object.keys(spec.env).flatMap(key => ["-e", key]);
     const child = spawn("docker", ["exec", "-i", ...envArgs, "-w", "/workspace", rt.runtimeId, spec.command, ...spec.args], { env: { ...process.env, ...spec.env } });
     this.processes.set(rt.runtimeId, child);
+    const redact = harnessRedactor(rt);
     const pipe = (stream: NodeJS.ReadableStream | null, name: "stdout" | "stderr") => {
       let buffer = "";
       stream?.setEncoding("utf8");
@@ -98,11 +113,11 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
         buffer += chunk;
         let index;
         while ((index = buffer.indexOf("\n")) !== -1) {
-          onLine(name, buffer.slice(0, index));
+          onLine(name, redact(buffer.slice(0, index)));
           buffer = buffer.slice(index + 1);
         }
       });
-      stream?.on("end", () => { if (buffer) onLine(name, buffer); });
+      stream?.on("end", () => { if (buffer) onLine(name, redact(buffer)); });
     };
     pipe(child.stdout, "stdout");
     pipe(child.stderr, "stderr");
@@ -125,5 +140,5 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     return { checkpointId: newId("CKPT"), artifact: this.artifacts.put(r.stdout, "text/x-diff") };
   }
   async terminate(rt: RuntimeHandle): Promise<void> { await run("docker", ["rm", "-f", rt.runtimeId]); }
-  async release(rt: RuntimeHandle): Promise<void> { await removeRuntimeResources(rt.runtimeId); }
+  async release(rt: RuntimeHandle): Promise<void> { releaseHarnessCredentials(rt); await removeRuntimeResources(rt.runtimeId); }
 }

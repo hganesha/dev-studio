@@ -10,9 +10,11 @@ import { ArtifactStore } from "../packages/artifact-store/cas.ts";
 import type { AgentContextBundle, AgentEvent, ExecutionRequest, PhysicalRuntimePlan } from "../packages/contracts/index.ts";
 import { checkedGit } from "../packages/common/fsutil.ts";
 
-async function start(t: TestContext, fixture: object, drainMs = 2000) {
+async function start(t: TestContext, fixture: object, drainMs = 2000, opts: { approvals?: boolean; output?: "change" | "report" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "studio-acp-"));
   const adapter = fixtureAcpAdapter({ drainMs, graceMs: 300 });
+  // a harness that declares no approvals: nobody can answer an approval card
+  if (opts.approvals === false) (adapter as unknown as { acp: { cli: { capabilities: { supports: { approvals: boolean } } } } }).acp.cli.capabilities.supports.approvals = false;
   const real = new NativeRuntimeAdapter(new ArtifactStore(join(dir, ".devstudio", "artifacts")));
   const rt = await real.provision({} as PhysicalRuntimePlan, dir);
   t.after(async () => { await real.release(rt); rmSync(dir, { recursive: true, force: true }); });
@@ -20,7 +22,7 @@ async function start(t: TestContext, fixture: object, drainMs = 2000) {
   writeFileSync(join(dir, ".gitignore"), ".devstudio/\n");
   await checkedGit(dir, "add", ".gitignore");
   await checkedGit(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "base");
-  const context = { workPackage: { metadata: { id: "WP-1" }, spec: { title: "fixture", scope: { writable: ["**"], protected: [] },
+  const context = { workPackage: { metadata: { id: "WP-1" }, spec: { title: "fixture", scope: { writable: ["**"], protected: [] }, output: opts.output ?? "change",
     execution: { fixture: { stepDelayMs: 5, ...fixture } } } }, renderedBrief: { text: "Implement the fixture" } } as unknown as AgentContextBundle;
   await real.hydrate(rt, { contextBundle: context, instructionFiles: {} });
   const launch = await adapter.prepare(context, rt);
@@ -70,15 +72,25 @@ test("ACP fixture negotiates, normalizes events, answers permissions and drains 
   assert.deepEqual((await adapter.collect(handle, rt)).changedFiles, ["notes.txt"]);
   assert.equal(readFileSync(join(rt.workspacePath, "notes.txt"), "utf8"), "hello\n");
 });
-for (const reason of ["refusal", "max_tokens", "max_turn_requests", "cancelled"]) {
+for (const reason of ["refusal", "max_tokens", "max_turn_requests"]) {
   test("ACP maps " + reason, async t => {
     const { adapter, handle } = await start(t, { acp: { stopReason: reason } });
     const events = [];
     for await (const e of adapter.events(handle)) events.push(e);
-    assert.equal((await adapter.inspect(handle)).state, reason === "cancelled" ? reason : "failed");
+    assert.equal((await adapter.inspect(handle)).state, "failed");
     assert.ok(events.some(e => e.type === "error" && e.text?.includes(reason)));
   });
 }
+test("ACP fails a turn the agent cancelled on its own; only a Studio cancel is a cancellation", async t => {
+  const { adapter, handle, rt, real } = await start(t, { acp: { stopReason: "cancelled" } });
+  const events: AgentEvent[] = [];
+  for await (const e of adapter.events(handle)) events.push(e);
+  const status = await adapter.inspect(handle);
+  assert.equal(status.state, "failed");
+  assert.equal(status.detail, "the agent cancelled its own turn");
+  assert.ok(events.some(e => e.type === "error" && e.text === "the agent cancelled its own turn"));
+  assert.equal((await real.inspect(rt)).alive, false);
+});
 for (const interrupt of [false, true]) {
   test("ACP cancels a pending permission " + (interrupt ? "and prompts with steering" : "before exit"), async t => {
     const { adapter, handle } = await start(t, { acp: { permissions: true }, hangSeconds: 20 });
@@ -92,10 +104,43 @@ for (const interrupt of [false, true]) {
     }
     assert.deepEqual(adapter.pendingInteractions(handle), []);
     assert.ok(events.some(e => e.type === "interaction.resolved" && (e.data as any).decision === "cancelled"));
-    assert.equal((await adapter.inspect(handle)).state, interrupt ? "completed" : "cancelled");
+    const status = await adapter.inspect(handle);
+    // The fixture rejects a `cancelled` permission reply that reaches it before session/cancel.
+    assert.doesNotMatch(status.detail ?? "", /protocol violation/);
+    assert.ok(!events.some(e => e.text?.startsWith("Review fixture action: ")), "the agent did not take the cancelled reply as a single rejection");
+    assert.equal(status.state, interrupt ? "completed" : "cancelled");
     if (interrupt) assert.ok(events.some(e => e.text === "received steering: new task"));
   });
 }
+test("ACP interrupt-and-steer fails the session when the agent never stops its turn", { timeout: 8000 }, async t => {
+  const { adapter, handle, rt, real } = await start(t, { acp: { ignoreCancel: true }, hangSeconds: 20 });
+  const begun = Date.now();
+  let interrupted = false;
+  for await (const e of adapter.events(handle)) {
+    if (e.type === "message" && !interrupted) {
+      interrupted = true;
+      await adapter.steer(handle, "new task", true);
+    }
+  }
+  assert.ok(interrupted);
+  const status = await adapter.inspect(handle);
+  assert.equal(status.state, "failed");
+  assert.match(status.detail!, /did not stop its turn within 300 ms of an interrupt/);
+  assert.ok(Date.now() - begun < 5000, "bounded by the grace period, not the execution timeout");
+  assert.equal((await real.inspect(rt)).alive, false);
+});
+test("ACP rejects undecided permissions when no one can answer, and records why", async t => {
+  const { adapter, handle } = await start(t, { acp: { permissions: true } }, 2000, { approvals: false });
+  const events: AgentEvent[] = [];
+  for await (const e of adapter.events(handle)) events.push(e);
+  assert.equal((await adapter.inspect(handle)).state, "completed");
+  assert.ok(!events.some(e => e.type === "interaction.requested"), "no approval card is raised");
+  const resolved = events.filter(e => e.type === "interaction.resolved").map(e => e.data as any);
+  assert.deepEqual(resolved.map(d => [d.decidedBy, d.decision, d.rule]), [
+    ["policy", "allow_once", "allowed kind: read"], ["policy", "reject_once", "denied kind: fetch"], ["policy", "reject_once", "no one can answer"],
+  ]);
+  assert.ok(events.some(e => e.text === "Review fixture action: id-reject_once"));
+});
 test("ACP drain deadline fails a session whose nested child never confirms completion", async t => {
   const { adapter, handle, rt, real } = await start(t, { acp: { children: true, stalledChild: true } }, 200);
   for await (const e of adapter.events(handle)) {

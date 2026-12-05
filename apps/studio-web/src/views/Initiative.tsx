@@ -19,8 +19,8 @@ const DUPLICATES_PRIMARY = new Set(["start", "plan-approval", "review"]);
 /** The server's remedy label names a network profile; the button only needs to say what happens. */
 const buttonLabel = (a: NextAction) => a.label.replace(/^Allow \S+ access and continue$/, "Allow and continue");
 
-function RunSettings({ stage, value, onChange, ov }: { stage: Stage; value: Overrides & { strategy?: string }; onChange: (v: Overrides & { strategy?: string }) => void; ov: any }) {
-  const [inventory] = useApi<{ runners: { runnerId: string; status: string; declaredOnly?: boolean; executionUnavailable?: string }[] }>("/runners", { poll: 8000 });
+function RunSettings({ stage, value, onChange, ov, pinned }: { pinned?: string; stage: Stage; value: Overrides & { strategy?: string }; onChange: (v: Overrides & { strategy?: string }) => void; ov: any }) {
+  const [inventory] = useApi<{ runners: { runnerId: string; platform: {os: string; architecture: string}; runtimes: string[]; status: string; declaredOnly?: boolean; executionUnavailable?: string }[] }>("/runners", { poll: 8000 });
   const changed = !!(value.network || value.runnerId || value.harness || value.strategy || value.briefVariant);
   const set = (patch: Partial<typeof value>) => onChange({ ...value, ...patch });
   return <Popover label={changed ? "Run settings •" : "Run settings"}>
@@ -33,9 +33,9 @@ function RunSettings({ stage, value, onChange, ov }: { stage: Stage; value: Over
       </select>
     </Field>
     <Field label="Runner">
-      <select aria-label="Execution runner" value={value.runnerId ?? ""} onChange={e => set({ runnerId: e.target.value || undefined })}>
+      <select aria-label="Execution runner" disabled={!!pinned} value={pinned ?? value.runnerId ?? ""} onChange={e => set({ runnerId: e.target.value || undefined })}>
         <option value="">Automatic</option>
-        {(inventory?.runners ?? []).filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable).map(r => <option key={r.runnerId}>{r.runnerId}</option>)}
+        {(inventory?.runners ?? []).filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable).map(r => <option key={r.runnerId} value={r.runnerId}>{r.runnerId} · {r.platform.os}/{r.platform.architecture} · {r.runtimes.join(", ")}</option>)}
       </select>
     </Field>
     <Field label="Coding agent">
@@ -90,6 +90,7 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
   }, [summary?.stage]);
 
   const overrides = (a: NextAction): Record<string, unknown> => {
+    if (a.endpoint.endsWith("/approve")) return { executionTarget: { runnerId: settings.runnerId, harness: settings.harness, network: settings.network } };
     if (/dispatch/.test(a.endpoint)) return { network: settings.network, runnerId: settings.runnerId, harness: settings.harness, briefVariant: settings.briefVariant };
     if (a.endpoint.endsWith("/integration/enqueue")) return { strategy: settings.strategy };
     return {};
@@ -125,10 +126,11 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
       <section className="now-card" aria-label="Where things stand">
         <div className="grow">
           <p className="now-line" role="status">{summary.headline}</p>
+          {plan?.executionTarget && <p>Approved target · {plan.executionTarget.runnerId} · {plan.executionTarget.runtime} · {plan.executionTarget.platform.os}/{plan.executionTarget.platform.architecture}</p>}
           {total > 0 && <div className="now-progress"><Bar value={done} max={total} tone="ok" /><span className="muted">{done} of {total} step{total === 1 ? "" : "s"} done</span></div>}
         </div>
         <div className="row gap wrap now-actions">
-          {summary.stage !== "done" && <RunSettings stage={summary.stage} value={settings} onChange={setSettings} ov={ov} />}
+          {summary.stage !== "done" && <RunSettings pinned={plan?.executionTarget?.runnerId} stage={summary.stage} value={settings} onChange={setSettings} ov={ov} />}
           {next && <Btn kind="primary" busy={!!busy} onClick={() => perform(next)}>{buttonLabel(next)}</Btn>}
         </div>
       </section>

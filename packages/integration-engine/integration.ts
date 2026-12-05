@@ -674,9 +674,8 @@ export class IntegrationEngine {
       if (!pr) return;
       if (!this.pullRequests?.rollback) throw new Error("the pull-request publisher cannot undo a delivery");
       const [branch, head] = record.ref!.split("@");
-      // wave1-B5: the routing fields say which binding (App) or the legacy token undoes it; never a credential
-      await this.pullRequests.rollback({ target: { owner: pr.owner, repository: pr.repository, base: pr.base,
-        ...(pr.via && { via: pr.via }), ...(pr.bindingId && { bindingId: pr.bindingId, githubRepositoryId: pr.githubRepositoryId }) }, branch, head, number: pr.number,
+      // the stored target carries its routing (App binding, personal GitHub account or legacy token), never a credential
+      await this.pullRequests.rollback({ target: pr, branch, head, number: pr.number,
         previous: record.undo?.previousRef, created: record.undo?.createdPullRequest });
     }
   }

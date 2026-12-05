@@ -33,8 +33,9 @@ export function Connections() {
       {!view ? <Empty>Loading…</Empty> : <div className="stack">
         {view.connections.filter(c => c.state === "active").map(c => <ConnectionCard key={c.id} connection={c} view={view} reload={reload} />)}
         {!view.connections.some(c => c.state === "active") && <RegisterApp reload={reload} />}
+        <PersonalGitHubSettings />
         <Card title="Legacy token delivery">
-          <p className="muted" style={{ marginTop: 0 }}>Repositories that are not bound to the App still deliver draft pull requests with the server-wide
+          <p className="muted" style={{ marginTop: 0 }}>Repositories that are not bound to the App deliver draft pull requests with the GitHub CLI account chosen above, when there is one, else with the server-wide
             <span className="mono"> DEVSTUDIO_GITHUB_TOKEN</span>. A repository the App manages never uses it.</p>
           {view.legacyTokenConfigured ? <Badge tone="attention">Configured on this server</Badge> : <Badge tone="neutral">Not configured</Badge>}
         </Card>
@@ -173,4 +174,27 @@ export function GitHubImportPicker({ attach, close, projectId }: { attach: (repo
 export function useGitHubConnected() {
   const [view] = useApi<ConnectionsView>("/github/connections");
   return !!view?.connections.some(c => c.state === "active" && c.installations.some(i => i.state === "active"));
+}
+
+/**
+ * Which credential publishes draft pull requests for repositories the App does not manage, on a desktop controller: the active
+ * GitHub CLI account on this computer, or the configured token. Hidden where personal GitHub is not available.
+ */
+export function PersonalGitHubSettings() {
+  const [settings, error, reload] = useApi<{ enabled: boolean; account: string | null }>("/settings/personal-github");
+  const [login, setLogin] = useState("");
+  const { run, busy } = useAction();
+  const select = (account: string | null) => run("Save GitHub account", () => api("/settings/personal-github", { account }, "PUT"), () => { setLogin(""); void reload(); });
+  if (error) return <p role="alert">{error}</p>;
+  if (!settings?.enabled) return null;
+  return <Card title="GitHub pull request publishing">
+    <p>Credential source · {settings.account ? "GitHub CLI · " + settings.account : "Configured token"}</p>
+    <Field label="GitHub.com login" hint="Use the active gh account on this computer. On Windows, sign in inside the selected WSL distro.">
+      <input aria-label="GitHub.com login" value={login} onChange={e => setLogin(e.target.value)} />
+    </Field>
+    <div className="row gap">
+      <Btn disabled={!!busy || !login.trim()} onClick={() => select(login.trim())}>Use GitHub CLI account</Btn>
+      {settings.account && <Btn disabled={!!busy} onClick={() => select(null)}>Use configured token</Btn>}
+    </div>
+  </Card>;
 }

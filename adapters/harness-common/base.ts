@@ -1,20 +1,24 @@
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import os from "node:os";
+import { probeCredential, harnessLaunchEnv, boundStatus, discoverHarnessCommand } from "./credentials.ts";
 import type {
   CodingHarnessAdapter, HarnessCapabilities, HarnessId, EnvironmentLease, RuntimeHandle, PreflightResult, AgentContextBundle, LaunchSpec,
   HarnessExecutionRequest, RuntimeAdapter, SessionHandle, AgentEvent, SessionStatus, ApprovalDecision, ResumeRequest, ExecutionArtifacts, ResourceBinding,
 } from "../../packages/contracts/index.ts";
 import { renderBrief, renderLaunchPrompt, renderServicesNote } from "../../packages/prompts/index.ts";
-import { run, git } from "../../packages/common/fsutil.ts";
+import { git } from "../../packages/common/fsutil.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 
 /** Finished sessions kept so late events() / inspect() calls still work. Older ones are dropped from memory. */
 export const SESSION_RETENTION = 20;
 export const PORTABLE_RESUME_NOTE = "Resume restores work from the portable checkpoint, not the provider's own session.";
 export const HEADLESS_NOTE = "Headless: cannot ask for approval; actions outside the pre-approved set are refused.";
+/**
+ * Failure reason when a harness ends its turn as cancelled or interrupted although Studio did not ask it to. Only a
+ * Studio-requested cancel yields a cancelled session; this one is an ordinary failure that is verified and may be retried.
+ */
+export const AGENT_CANCELLED_TURN = "the agent cancelled its own turn";
 
 interface Session { handle: SessionHandle; runtime: RuntimeHandle; adapter: RuntimeAdapter; events: AgentEvent[]; waiters: (() => void)[]; done: boolean; status: SessionStatus["state"]; log: string[]; collected: boolean; retired: boolean }
 
@@ -72,7 +76,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
 
   async discover(force = false): Promise<HarnessCapabilities> {
     if (this.cached && !force) return this.cached;
-    const r = await run(this.cfg.binary, this.cfg.versionArgs, { timeoutMs: 8000 });
+    const r = await discoverHarnessCommand(this.cfg.binary, this.cfg.versionArgs);
     const available = r.code === 0;
     this.cached = {
       harness: this.id, available, version: available ? (r.stdout.match(/\d+\.\d+\.\d+/)?.[0] ?? r.stdout.trim().slice(0, 40)) : undefined,
@@ -91,22 +95,19 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   }
 
   authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } {
-    const envHit = this.cfg.credentialEnv.find((e) => process.env[e]);
-    if (envHit) return { ok: true, detail: `brokered credential ${envHit}` };
-    if (runtime?.runtime === "docker") return { ok: false, detail: `Docker requires a configured ${this.id} API credential on the executing runner` };
-    const fileHit = this.cfg.credentialFiles.map((f) => join(os.homedir(), f)).find((f) => existsSync(f));
-    if (fileHit) return { ok: true, detail: `harness login present (${fileHit.replace(os.homedir(), "~")})` };
-    return { ok: false, detail: `no credential for ${this.id} (${this.cfg.credentialEnv.join(" / ")})` };
+    return boundStatus(this.cfg, runtime);
   }
 
+  protected get needsCredential() { return this.id !== "fixture"; }
+
   async preflight(_lease: EnvironmentLease, runtime: RuntimeHandle): Promise<PreflightResult> {
-    const caps = await this.discover();
-    const auth = this.authStatus(runtime);
-    const cli = runtime.runtime === "docker" ? await runtimeCommand(runtime, [this.cfg.binary, ...this.cfg.versionArgs]
-      .map(arg => "'" + arg.replaceAll("'", "'\''") + "'").join(" "), 15_000) : undefined;
-    const present = cli ? cli.code === 0 : caps.available;
+    const auth = this.needsCredential ? await probeCredential(runtime, this.cfg) : this.authStatus(runtime);
+    const env = harnessLaunchEnv(runtime);
+    const cli = await runtimeCommand(runtime, [this.cfg.binary, ...this.cfg.versionArgs]
+      .map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "), 15_000, { secretEnv: env });
+    const version = cli.stdout.match(/\d+\.\d+\.\d+/)?.[0];
     const checks = [
-      { probe: `${this.id}.executable`, ok: present, detail: cli ? (cli.stdout || cli.stderr).trim().slice(0, 160) : caps.available ? `${this.cfg.binary} ${caps.version}` : caps.unsupportedReason!, durationMs: 0 },
+      { probe: `${this.id}.executable`, ok: cli.code === 0, detail: `${this.id} on ${runtime.runtime}: ${cli.code === 0 ? version ?? "available" : "executable unavailable"}`, durationMs: 0 },
       { probe: `${this.id}.authentication`, ok: auth.ok, detail: auth.detail, durationMs: 0 },
       ...(runtime.runtime === "docker" && this.id !== "fixture" ? [{ probe: `${this.id}.model-proxy`,
         ok: !!runtime.env.DEVSTUDIO_MODEL_PROXY, detail: runtime.env.DEVSTUDIO_MODEL_PROXY ? "isolated model egress enabled" : "select approved-model-endpoints for a model-backed Docker job", durationMs: 0 }] : []),
@@ -117,8 +118,7 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
 
   async prepare(context: AgentContextBundle, runtime: RuntimeHandle): Promise<LaunchSpec> {
     const prompt = launchPrompt(context);
-    const creds = brokerCredentials(this.cfg.credentialEnv);
-    return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: creds.env, cwd: runtime.workspacePath };
+    return { command: this.cfg.binary, args: this.cfg.buildArgs(prompt, runtime.runtime === "docker" ? "/workspace" : runtime.workspacePath, runtime, context), env: harnessLaunchEnv(runtime), cwd: runtime.workspacePath };
   }
 
   /** Called when a session may no longer be needed: once it has finished and been collected or cancelled it joins the bounded recent window. */

@@ -121,7 +121,8 @@ export function generateVmProvisioning(plan: EnvironmentPlan, imageKey: string):
 
 /** Local OCI image index — records built/certified images by content-addressed key (§15). */
 export class ImageIndex {
-  private path = resolve(DATA_DIR, "oci-index.json");
+  private path: string;
+  constructor(dataDir = DATA_DIR) { this.path = resolve(dataDir, "oci-index.json"); }
   list(): Record<string, { builtAt: string; environmentDigest: string; status: "built" | "certified" }> { return readJson(this.path, {}); }
   has(imageKey: string) { return !!this.list()[imageKey]; }
   record(imageKey: string, environmentDigest: string, status: "built" | "certified" = "built") { const l = this.list(); l[imageKey] = { builtAt: nowIso(), environmentDigest, status }; writeJsonAtomic(this.path, l); }

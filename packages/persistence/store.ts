@@ -44,7 +44,7 @@ export interface OperationalState {
    * defaults, kept here because a runner's registration is replaced each time its daemon registers. Secrets are never here:
    * they live encrypted in `secrets.json` (packages/persistence/secrets.ts).
    */
-  settings: { modelTiers?: ModelTierTable; environments?: Record<string, RunEnvironment>; runnerModelTiers?: Record<string, ModelTierTable>;
+  settings: { personalGitHubAccount?: string; modelTiers?: ModelTierTable; environments?: Record<string, RunEnvironment>; runnerModelTiers?: Record<string, ModelTierTable>;
     /**
      * Installation-scope defaults for the scoped settings (apps/control-plane/src/scope.ts). The installation's model tier
      * table stays in `modelTiers` above; this record holds the other keys, the installation's policy locks and the revision

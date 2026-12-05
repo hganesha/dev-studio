@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import type { AgentEvent, AgentInteraction, AgentInteractionResponse, HarnessExecutionRequest, RuntimeAdapter, SessionHandle, SessionStatus } from "../../packages/contracts/index.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
-import { renderTaskBrief } from "../harness-common/base.ts";
+import { AGENT_CANCELLED_TURN, renderTaskBrief } from "../harness-common/base.ts";
 import { AcpEvents } from "./events.ts";
 import { approvalCard, object, onceOption, permissionDecision, string, type PermissionRules } from "./permissions.ts";
 
@@ -46,10 +46,13 @@ export class AcpSession {
   private canClose = false;
   private lastActivity = 0;
   private killTimer?: NodeJS.Timeout;
+  private interruptTimer?: NodeJS.Timeout;
   private readonly grace: number;
   private readonly drain: number;
 
-  constructor(private req: HarnessExecutionRequest, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {}) {
+  /** `approver`: whether a person can answer an approval card for this run (see canAnswer). */
+  constructor(private req: HarnessExecutionRequest, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {},
+    private readonly approver = true) {
     this.handle = { sessionId: newId("SES"), harness: req.execution.agent.harness, interactive: true };
     this.grace = timing.graceMs ?? 3000;
     this.drain = timing.drainMs ?? 15_000;
@@ -136,13 +139,13 @@ export class AcpSession {
       }
       const response = await this.peer.call("session/prompt", { sessionId: root, prompt: blocks }, 0);
       this.inTurn = false;
+      clearTimeout(this.interruptTimer);
       this.updates.flush(root);
       if (this.cancelling) break;
-      if (response.stopReason !== "end_turn" && !(this.interrupting && response.stopReason === "cancelled")) {
-        if (response.stopReason === "cancelled") this.status = "cancelled";
-        else throw new Error(`ACP prompt stopped: ${String(response.stopReason)}`);
-        break;
-      }
+      // §4.4 maps `cancelled` to a cancelled session only when Studio asked for it (cancel, or interrupt-and-steer).
+      // An agent that cancels its own turn has failed: the engine verifies its work and may retry.
+      if (response.stopReason === "cancelled" && !this.interrupting) throw new Error(AGENT_CANCELLED_TURN);
+      if (response.stopReason !== "end_turn" && response.stopReason !== "cancelled") throw new Error(`ACP prompt stopped: ${String(response.stopReason)}`);
       this.interrupting = false;
       const deadline = Date.now() + this.drain;
       while (!this.stopping && !this.cancelling && !this.instructions.length) {
@@ -175,7 +178,7 @@ export class AcpSession {
       return;
     }
     const tool = this.updates.toolDetails(id, object(params.toolCall));
-    const d = permissionDecision(tool, this.rules, !!this.handle.interactive);
+    const d = permissionDecision(tool, this.rules, this.approver);
     const request = approvalCard(newId("INT"), tool, d);
     const pending: Pending = { request, rpcId, sessionId: id, options: params.options, toolCallId: string(tool.toolCallId) };
     if (d.outcome === "ask" && onceOption(params.options, "allow_once").outcome === "selected") {
@@ -205,17 +208,25 @@ export class AcpSession {
     this.instructions.push(instruction);
     if (interrupt && this.inTurn && !this.interrupting) {
       this.interrupting = true;
+      // Bounded like cancel: an agent that does not end the turn within the grace period fails the attempt.
+      this.interruptTimer = setTimeout(() => {
+        if (this.interrupting && this.inTurn && !this.cancelling) {
+          void this.fail(new Error(`ACP agent did not stop its turn within ${this.grace} ms of an interrupt`));
+        }
+      }, this.grace);
       await this.cancelTurn();
     }
     this.signal();
   }
 
   private async cancelTurn() {
-    await Promise.all([...this.waiting.values()].map(p => this.answer(p, "cancelled", "turn cancelled", "studio")));
+    // The agent must see session/cancel before the replies. Otherwise a `cancelled` reply reads as one rejected tool
+    // call, and the agent may run its next tool before the cancel arrives.
     await this.peer.notify("session/cancel", { sessionId: this.updates.root });
     for (const child of this.updates.children.values()) {
       if (child.canCancel && child.state !== "idle") await this.peer.notify("session/cancel", { sessionId: child.id });
     }
+    await Promise.all([...this.waiting.values()].map(p => this.answer(p, "cancelled", "turn cancelled", "studio")));
   }
 
   async cancel() {
@@ -252,6 +263,7 @@ export class AcpSession {
     if (this.done) return;
     this.done = true;
     clearTimeout(this.killTimer);
+    clearTimeout(this.interruptTimer);
     this.peer.close();
     this.updates.flush();
     this.waiting.clear();

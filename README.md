@@ -15,6 +15,8 @@ Requires Node ≥ 20 and git. Docker, the harness CLIs and cloud runners are opt
 
 Harness components in `registries/components/03-harnesses.yaml` select an integration per harness. The defaults are `integration: auto` and `protocol: cli`. Codex uses App Server when the executing runtime has Codex 0.171 or later and its App Server command is available. To force an integration for live checks, set `DEVSTUDIO_HARNESS_INTEGRATION=codex:exec,claude:cli`. To exercise ACP on the verified fixture, set `DEVSTUDIO_HARNESS_PROTOCOL=fixture:acp`. The standalone demo selects ACP automatically and prints the workspace containing its evidence. Set `B` to an existing Studio API URL to run the demo using that server's settings.
 
+The desktop harness guide covers selecting developer credentials and independently qualifying Codex, Claude Code, Pi and OpenCode on macOS and WSL2. [Desktop harness execution](docs/desktop-harness-execution.md)
+
 ## Try it in the Studio
 
 1. **Launchpad → Load conformance fixtures.** This registers 7 repositories from `fixtures/`, each copied into `.devstudio-data/repos` as a real git repo. `node-service` is deliberately left *dirty*: it has an uncommitted README note and an untracked `scratch.txt`.
@@ -202,6 +204,8 @@ For comparison, benchmark and migration workflows, `inputFiles` can pin dataset 
 Set `services` to capabilities such as `["database.postgresql", "cache.redis"]` when a workflow needs them. Docker starts disposable services and health-checks them before granting the lease. Verification recreates the exact service images with fresh state. The runtime exports connection parameters under `DEVSTUDIO_POSTGRESQL_` and `DEVSTUDIO_REDIS_` prefixes. Service credentials live in the container environment.
 
 ## Shared control plane
+
+For the shared macOS and Windows launcher interface, profile selection, readiness, and shutdown, see the [desktop startup contract](docs/desktop-startup.md).
 
 Loopback mode works without credentials. For shared access, terminate TLS at a reverse proxy and set `DEVSTUDIO_PUBLIC_ORIGIN` to the browser-facing HTTPS origin. Set `DEVSTUDIO_AUTH_FILE` to a JSON array of identities. Each entry has `id`, `role`, and a unique random `token` of at least 32 characters. Runner identities also specify `runnerId`. An identity may also list `workspaces` (Studio workspace IDs, or `"*"` for all) and `projects`; left out, it sees the `default` workspace, which holds everything made before workspaces existed. Tasks, plans, attempts, artifacts, usage lookups and event streams outside those answer 404, and lists leave them out. Admins see every workspace. Keep the file outside the workspace. Non-loopback mode requires both settings. Roles apply within the identity's workspaces.
 

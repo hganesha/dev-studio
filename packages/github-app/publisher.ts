@@ -255,7 +255,9 @@ export class RoutingPublisher implements PullRequestPublisher {
     if (coordinates && this.svc.coveredByApp("github.com", coordinates.owner, coordinates.repository)) {
       throw new GitHubAccessError(`${coordinates.owner}/${coordinates.repository} is managed by the GitHub App, but this Studio repository is not bound to it. Import it from Settings → Connections.`);
     }
-    return { ...await this.legacy.target(repositoryPath), via: "legacy-token" };
+    // the desktop publisher picks the selected personal GitHub CLI account, else the server token; the target says which
+    const target = await this.legacy.target(repositoryPath);
+    return { ...target, via: target.personalGitHub ? "personal-github" : "legacy-token" };
   }
   async push(request: PushRequest) {
     if (this.viaApp(request.target)) return this.app.push(request);

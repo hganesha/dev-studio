@@ -28,6 +28,9 @@ const table = (rows: Record<string, unknown>[]) => { if (flags.json) return out(
 const list = (s?: string) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
 
 const commands: Record<string, [string, () => Promise<void>]> = {
+  startup: ["Show controller readiness, instance and backend capabilities", async () => out(await call("GET", "/startup"))],
+  "github-account": ["github-account [LOGIN | --token] — show or choose the local publication identity", async () =>
+    out(pos[0] || flags.token ? await call("PUT", "/settings/personal-github", { account: flags.token ? null : pos[0] }) : await call("GET", "/settings/personal-github"))],
   overview: ["Platform overview", async () => out(await call("GET", "/overview"))],
   bootstrap: ["Register the sample repositories used for checks", async () => table((await call("POST", "/demo/bootstrap", {})).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind })))],
   repos: ["List repositories", async () => table((await call("GET", "/repositories")).map((r: any) => ({ id: r.id, name: r.name, kind: r.kind, path: r.path })))],
@@ -68,7 +71,7 @@ const commands: Record<string, [string, () => Promise<void>]> = {
     table(p.packages.map((w: any) => { const id = w.metadata.id; const r = p.readiness?.find((x: any) => x.packageId === id); return { id, state: p.states?.[id]?.state ?? "Planned", ready: r?.ready, blockers: (r?.reasons ?? []).join("; ").slice(0, 80) }; }));
     table((p.executions ?? []).map((e: any) => ({ execution: e.executionId, wp: e.workPackageId, attempt: e.attempt, harness: e.harness, state: e.state, error: (e.error ?? "").slice(0, 60) })));
   }],
-  approve: ["approve <planId>", async () => out(await call("POST", `/plans/${pos[0]}/approve`, {}))],
+  approve: ["approve <planId> [--runner id] [--runtime kind] [--harness h] [--network profile]", async () => out(await call("POST", `/plans/${pos[0]}/approve`, { executionTarget: { runnerId: flags.runner, runtime: flags.runtime, harness: flags.harness, network: flags.network } }))],
   "approve-contract": ["approve-contract <planId> <contractPath>", async () => out(await call("POST", `/plans/${pos[0]}/contracts/approve`, { contract: pos[1] }))],
   run: ["run <planId> [--network profile] [--runner id]", async () => table(await call("POST", `/plans/${pos[0]}/dispatch-ready`, { network: flags.network, runnerId: flags.runner }))],
   dispatch: ["dispatch <wpId> --plan P [--harness h] [--runner id] [--network profile] [--approve cap1,cap2]", async () => out(await call("POST", `/packages/${pos[0]}/dispatch`, { planId: flags.plan, harness: flags.harness, approvals: list(flags.approve), network: flags.network, runnerId: flags.runner }))],

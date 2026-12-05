@@ -80,6 +80,7 @@ export type VerifyContext = {
   candidate?: string;
   run: (commit: string, command: string, overlay?: { commit: string; paths: string[] }) => ReturnType<VerifyTree>;
   artifacts: ArtifactStore;
+  checkReport?: (json: string) => void;
 };
 
 export async function verifyRegression(wp: WorkPackage, ctx: VerifyContext) {
@@ -117,14 +118,14 @@ async function readSource(source: string, baseline: string, path: string) {
   return result.stdout.split(/\r?\n/);
 }
 
-function readReport(source: string): FindingsReport {
+function readReport(source: string): string {
   const path = join(source, REPORT_FILE);
   if (realpathSync(path) !== join(realpathSync(source), REPORT_FILE)) throw new Error("report is outside the private output directory");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stats = fstatSync(fd);
     if (!stats.isFile() || stats.size > MAX_REPORT_BYTES) throw new Error("report must be a regular JSON file of at most 256 KB");
-    return JSON.parse(readFileSync(fd, "utf8"));
+    return readFileSync(fd, "utf8");
   } finally {
     closeSync(fd);
   }
@@ -136,7 +137,10 @@ export async function verifyFindings(ctx: VerifyContext, zeroEdits: boolean, app
     if (reportOutput !== undefined && (!reportOutput.trim() || Buffer.byteLength(reportOutput) > MAX_REPORT_BYTES)) {
       throw new Error("final reply must contain a JSON report of at most 256 KB");
     }
-    const report: FindingsReport = reportOutput === undefined ? readReport(ctx.source) : JSON.parse(reportOutput);
+    const text = reportOutput ?? readReport(ctx.source);
+    ctx.checkReport?.(text);
+    const report: FindingsReport = JSON.parse(text);
+    ctx.checkReport?.(JSON.stringify(report));
     if (!report || !Array.isArray(report.reviewedPaths) || !report.reviewedPaths.length || !report.reviewedPaths.every(isSourcePath) ||
         new Set(report.reviewedPaths).size !== report.reviewedPaths.length || !Array.isArray(report.findings)) {
       throw new Error("report requires distinct reviewedPaths and an explicit findings array");

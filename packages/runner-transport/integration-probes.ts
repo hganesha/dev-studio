@@ -3,7 +3,7 @@ import type { HarnessRegistry } from "../../adapters/harness-common/registry.ts"
 import { probeFixtureAcp } from "../../adapters/harness-acp/adapter.ts";
 import { codexSupportsAppServer } from "../../adapters/harness-codex/index.ts";
 import { nowIso } from "../common/canonical.ts";
-import { run } from "../common/fsutil.ts";
+import { discoverHarnessCommand } from "../../adapters/harness-common/credentials.ts";
 import { runtimeCommand } from "../verification-engine/runtime.ts";
 
 type IntegrationProbes = NonNullable<RunnerRegistration["integrationProbes"]>;
@@ -16,7 +16,7 @@ async function probeModes(harness: HarnessId, available: boolean, version?: stri
   if (harness === "codex") {
     const eligible = available && codexSupportsAppServer(version);
     const help = eligible && (runtime ? await runtimeCommand(runtime, "codex app-server --help", 8000)
-      : await run("codex", ["app-server", "--help"], { timeoutMs: 8000 }));
+      : await discoverHarnessCommand("codex", ["app-server", "--help"]));
     const ok = !!help && help.code === 0;
     probes["codex.app-server"] = { ok, at: nowIso(), version, detail: ok ? "app-server command available"
       : eligible ? "app-server command unavailable" : "Codex App Server requires Codex 0.171 or newer" };
@@ -30,8 +30,7 @@ async function probeModes(harness: HarnessId, available: boolean, version?: stri
 export async function probeHarnessIntegrations(registry: HarnessRegistry, harness: HarnessId, runtime?: RuntimeHandle): Promise<IntegrationProbes> {
   if (!Object.hasOwn(cliModes, harness)) throw new Error("unknown runner harness");
   if (runtime?.runtime === "docker") {
-    if (harness === "fixture") return probeModes(harness, false, undefined, runtime);
-    const binary = await runtimeCommand(runtime, harness + " --version", 8000);
+    const binary = await runtimeCommand(runtime, (harness === "fixture" ? "node" : harness) + " --version", 8000);
     return probeModes(harness, binary.code === 0, binary.stdout.match(/\d+\.\d+\.\d+/)?.[0], runtime);
   }
   const caps = await registry[harness].discover(true);

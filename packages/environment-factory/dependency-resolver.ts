@@ -40,7 +40,14 @@ export function resolveDependencies(input: Requirement[], registry: ComponentReg
   while (queue.length) {
     const r = queue.shift()!;
     const cap = r.capability;
-    if (r.conditions?.length && !r.conditions.some((c) => (!c.os || c.os === platform.os) && (!c.architecture || c.architecture === platform.architecture))) continue;
+    if (r.conditions?.length && !r.conditions.some((c) => (!c.os || c.os === platform.os) && (!c.architecture || c.architecture === platform.architecture))) {
+      if (!r.optional && r.source?.kind === "repository" && (r.classification !== "inferred" || approvals.has(cap))) {
+        const required = r.conditions.map(c => [c.os ?? "*", c.architecture ?? "*"].join("/")).join(" or ");
+        conflicts.push({ capability: cap, kind: "platform", detail: cap + " requires " + required + ", selected " + pk,
+          constraints: [{ constraint: required, source: r.source }], resolutionOptions: ["Select a compatible runner"] });
+      }
+      continue;
+    }
     if (r.classification === "inferred" && !approvals.has(cap) && !nonInferred.has(cap) && !capProvider.has(cap)) {
       if (!pendingApprovals.some((p) => p.capability === cap)) pendingApprovals.push(r);
       continue;
