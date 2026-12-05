@@ -8,7 +8,8 @@ export interface PublishedPullRequest { number: number; url: string; created?: b
 export interface PullRequestRollback { target: PullRequestTarget; branch: string; head: string; number?: number;
   /** Branch head before this publication; absent when the branch did not exist. */ previous?: string; created?: boolean }
 export interface PullRequestPublisher {
-  target(repositoryPath: string): Promise<PullRequestTarget>;
+  /** `context.studioWorkspaceId` is the workspace of the task being delivered (a GitHub App binding must belong to it). */
+  target(repositoryPath: string, context?: { studioWorkspaceId?: string }): Promise<PullRequestTarget>;
   /**
    * Put the delivery branch on the remote without opening a pull request. Pushing a branch notifies nobody; opening a pull
    * request does. A group delivery pushes every repository first and opens the pull requests only once all of them are there.

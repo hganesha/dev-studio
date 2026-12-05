@@ -262,7 +262,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       const profile = store.state.profiles[rid] ?? (await inspectRepository(rid));
       const selected = ini.sources?.[rid];
       // wave1-B5: a bound repository is fetched from GitHub through the App first, so the plan pins the commit GitHub has
-      if (github.bindingFor(rid)) await github.fetchSource(rid, selected?.branch);
+      if (github.bindingFor(rid)) await github.fetchSource(rid, selected?.branch, scope.workspaceOfTask(ini));
       const snapshot = await snapshotRepository(rid, false, selected?.branch);
       if (selected?.folder && (await checkedGit(snapshot.sourcePath!, "cat-file", "-t", snapshot.commitSha + ":" + selected.folder)) !== "tree") {
         throw new Error(`${repo.name}: source folder is not a directory in the selected snapshot`);

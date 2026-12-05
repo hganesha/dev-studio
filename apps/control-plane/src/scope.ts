@@ -67,6 +67,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     if (!found) throw new ScopeError(`unknown Studio workspace ${id}`, 404);
     return found;
   }
+  /** The Studio workspace a task belongs to, through its project. */
+  const workspaceOfTask = (ini: Pick<Initiative, "projectId">) => S().projects[projectIdOf(ini)]?.studioWorkspaceId ?? DEFAULT_STUDIO_WORKSPACE_ID;
   const installation = (): ScopedSettingsRecord => S().settings.installation ?? { defaults: {}, revision: 0 };
   const installationDefaults = (): ScopedDefaults => ({ ...installation().defaults,
     ...(S().settings.modelTiers && Object.keys(S().settings.modelTiers!).length && { modelTiers: S().settings.modelTiers }) });
@@ -407,7 +409,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
   const eventVisible = (identity: Identity | undefined) => (e: EngineeringEvent) => canSee(identity, ofEvent(e));
 
   return {
-    projectIdOf, listProjects, project, workspace, createWorkspace, createProject, updateProject, deleteProject, adoptRepository, projectForTask,
+    projectIdOf, workspaceOfTask, listProjects, project, workspace, createWorkspace, createProject, updateProject, deleteProject, adoptRepository, projectForTask,
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },

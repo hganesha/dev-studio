@@ -52,7 +52,9 @@ export class GitHubAppPublisher implements PullRequestPublisher {
   private settle(entry: GitHubOperation, state: GitHubOperation["state"], extra: Partial<Pick<GitHubOperation, "outcome" | "detail">> = {}) {
     this.store.mutate(() => Object.assign(entry, { state, updatedAt: nowIso() }, extra));
     if (state === "blocked") this.ledger.emitEvent({ eventType: "github.operation.blocked", initiativeId: "-",
-      payload: { key: entry.key, kind: entry.kind, bindingId: entry.bindingId, branch: entry.branch, head: entry.head, detail: entry.detail } });
+      // the Studio repository scopes the event: only those who can see the repository read why its delivery stopped
+      payload: { key: entry.key, kind: entry.kind, bindingId: entry.bindingId, repositoryId: this.store.state.repositoryBindings[entry.bindingId]?.repositoryId,
+        branch: entry.branch, head: entry.head, detail: entry.detail } });
   }
   private blocked(entry: GitHubOperation, detail: string): never {
     this.settle(entry, "blocked", { detail });
@@ -62,8 +64,8 @@ export class GitHubAppPublisher implements PullRequestPublisher {
   // ───────── targets ─────────
 
   /** The target for a bound Studio repository, read from GitHub by numeric ID (renames and a new default branch are followed). */
-  async targetFor(repositoryId: string): Promise<PullRequestTarget> {
-    const { binding, app } = this.svc.requireBinding(repositoryId);
+  async targetFor(repositoryId: string, studioWorkspaceId?: string): Promise<PullRequestTarget> {
+    const { binding, app } = this.svc.requireBinding(repositoryId, studioWorkspaceId);
     const response = await this.svc.broker.asInstallation({ connectionId: app.id, installationId: binding.installationId, operation: "read",
       repositoryIds: [binding.githubRepositoryId] }, `/repositories/${binding.githubRepositoryId}`);
     if (response.status === 404) throw new GitHubAccessError("GitHub no longer lets the App installation reach this repository; refresh the connection");
@@ -74,13 +76,14 @@ export class GitHubAppPublisher implements PullRequestPublisher {
     if (data.name && data.owner?.login && (data.name !== binding.name || data.owner.login !== binding.owner || data.default_branch !== binding.defaultBranch)) {
       this.store.mutate(() => Object.assign(binding, { owner: data.owner!.login, name: data.name, defaultBranch: data.default_branch, updatedAt: nowIso() }));
     }
-    return { owner: binding.owner, repository: binding.name, base: data.default_branch, via: "app", bindingId: binding.id, githubRepositoryId: binding.githubRepositoryId };
+    return { owner: binding.owner, repository: binding.name, base: data.default_branch, via: "app", bindingId: binding.id, githubRepositoryId: binding.githubRepositoryId,
+      studioWorkspaceId: binding.studioWorkspaceId };
   }
 
-  async target(repositoryPath: string) {
+  async target(repositoryPath: string, context?: { studioWorkspaceId?: string }) {
     const repo = Object.values(this.store.state.repositories).find(r => r.path === repositoryPath);
     if (!repo) throw new GitHubAccessError("this folder is not a Studio repository");
-    return this.targetFor(repo.id);
+    return this.targetFor(repo.id, context?.studioWorkspaceId);
   }
 
   /**
@@ -92,7 +95,8 @@ export class GitHubAppPublisher implements PullRequestPublisher {
     if (target.base === branch || !DELIVERY_BRANCH.test(branch)) throw new Error("pull requests must use a Dev Studio delivery branch");
     const named = target.bindingId ? this.store.state.repositoryBindings[target.bindingId] : undefined;
     if (!named) throw new GitHubAccessError("this delivery names no GitHub binding Studio knows");
-    const { binding, app } = this.svc.requireBinding(named.repositoryId, named.studioWorkspaceId);
+    // the task's workspace was checked when the target was resolved; a target from before that was recorded is the default's
+    const { binding, app } = this.svc.requireBinding(named.repositoryId, target.studioWorkspaceId);
     if (binding.id !== named.id || binding.githubRepositoryId !== target.githubRepositoryId) {
       throw new GitHubAccessError("the delivery target does not match the repository bound in Studio");
     }
@@ -160,7 +164,9 @@ export class GitHubAppPublisher implements PullRequestPublisher {
       let created = false;
       if (pull) {
         // reuse only a draft whose head Studio can confirm; one we opened before a crash is recognised by the commit it names
-        if (pull.head?.sha && pull.head.sha !== head) this.blocked(entry, `Pull request #${pull.number} for ${branch} points at ${pull.head.sha.slice(0, 12)}, not the validated head, so Studio did not adopt it.`);
+        // the branch was just confirmed at the validated head; GitHub updates a pull request's head a little later, so Studio's own
+        // previous head there is that lag, not someone else's commit
+        if (pull.head?.sha && pull.head.sha !== head && pull.head.sha !== request.expected) this.blocked(entry, `Pull request #${pull.number} for ${branch} points at ${pull.head.sha.slice(0, 12)}, not the validated head, so Studio did not adopt it.`);
         created = (entry.state === "succeeded" && !!entry.outcome?.created) || (wasIntended && (pull.body ?? "").includes(`\`${head}\``));
       } else {
         const response = await this.svc.broker.asInstallation(scope, `${r.api}/pulls`, { body: { title: title.slice(0, 200), head: branch, base: target.base, draft: true, body: draftBody(head) } });
@@ -240,9 +246,9 @@ export class RoutingPublisher implements PullRequestPublisher {
 
   private viaApp(target: PullRequestTarget) { return target.via === "app" || !!target.bindingId; }
 
-  async target(repositoryPath: string): Promise<PullRequestTarget> {
+  async target(repositoryPath: string, context?: { studioWorkspaceId?: string }): Promise<PullRequestTarget> {
     const repo = Object.values(this.repositories()).find(r => r.path === repositoryPath);
-    if (repo && this.svc.bindingFor(repo.id)) return this.app.targetFor(repo.id);
+    if (repo && this.svc.bindingFor(repo.id)) return this.app.targetFor(repo.id, context?.studioWorkspaceId);
     const origin = await git(repositoryPath, "config", "--local", "--get", "remote.origin.url");
     let coordinates: { owner: string; repository: string } | undefined;
     try { coordinates = origin.code ? undefined : repositoryCoordinates(origin.stdout.trim()); } catch { coordinates = undefined; }

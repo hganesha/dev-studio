@@ -138,8 +138,14 @@ function scopeChecks(p: Platform): ScopeChecks {
         // wave1-B5: bindings follow their Studio repository; the write journal follows the task whose delivery branch it wrote
         case "/api/github/bindings": return keep<{ repositoryId: string }>(payload, b => of.repository(b.repositoryId));
         case "/api/github/connections": {
-          const bindings = (payload as { bindings?: unknown }).bindings;
-          return Array.isArray(bindings) ? { ...payload, bindings: keep<{ repositoryId: string }>(bindings, b => of.repository(b.repositoryId)) } : payload;
+          // a restricted identity sees the bindings it can see, and of each installation's repositories only those bound to them
+          const view = payload as { bindings?: { repositoryId: string; githubRepositoryId: number; host: string }[]; connections?: { host: string; installations?: { repositories?: { id: number }[] }[] }[] };
+          const bindings = Array.isArray(view.bindings) ? keep<{ repositoryId: string; githubRepositoryId: number; host: string }>(view.bindings, b => of.repository(b.repositoryId)) as typeof view.bindings : undefined;
+          if (unrestricted(request.studioIdentity)) return bindings ? { ...view, bindings } : payload;
+          const reachable = new Set((bindings ?? []).map(b => `${b.host}:${b.githubRepositoryId}`));
+          const connections = view.connections?.map(c => ({ ...c, installations: c.installations?.map(i => ({ ...i,
+            repositories: (i.repositories ?? []).filter(r => reachable.has(`${c.host}:${r.id}`)) })) }));
+          return { ...view, ...(bindings && { bindings }), ...(connections && { connections }) };
         }
         case "/api/github/operations": return keep<{ branch: string }>(payload, op => of.initiative(initiativeIdOf(op.branch.replace(/^devstudio\/delivery\//, ""))));
         case "/api/projects": return Array.isArray(payload) ? (payload as { id: string }[]).filter(item => visible(of.project(item.id))) : payload;

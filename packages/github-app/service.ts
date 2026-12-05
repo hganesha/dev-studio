@@ -299,8 +299,8 @@ export function createGitHubService(d: GitHubServiceDeps) {
   const managedPath = (host: string, githubRepositoryId: number) => resolve(ensureDir(join(d.dataDir, "github", host)), String(githubRepositoryId));
 
   /** Fetch one branch of a bound repository into its managed clone and return the immutable commit it resolved to. */
-  async function fetchSource(repositoryId: string, requestedBranch?: string) {
-    const { binding, app } = requireBinding(repositoryId);
+  async function fetchSource(repositoryId: string, requestedBranch?: string, studioWorkspaceId = DEFAULT_STUDIO_WORKSPACE_ID) {
+    const { binding, app } = requireBinding(repositoryId, studioWorkspaceId);
     const repo = s().repositories[repositoryId];
     if (!repo) throw new GitHubAccessError("unknown repository", 404);
     const branch = requestedBranch ?? binding.defaultBranch;
@@ -378,11 +378,20 @@ export function createGitHubService(d: GitHubServiceDeps) {
         binding.repositoryId = studioRepo.id;
         d.store.mutate(st => { st.repositoryBindings[binding.id] = binding; });
         try {
-          await fetchSource(studioRepo.id, defaultBranch);
+          await fetchSource(studioRepo.id, defaultBranch, studioWorkspaceId);
           const checkout = await git(path, "checkout", "--quiet", "-B", defaultBranch, `refs/remotes/origin/${defaultBranch}`);
           if (checkout.code) throw new Error(`could not check out ${defaultBranch}: ${checkout.stderr.trim()}`);
         } catch (e) {
-          d.store.mutate(st => { delete st.repositoryBindings[binding.id]; });
+          d.store.mutate(st => {
+            delete st.repositoryBindings[binding.id];
+            // a repository this import registered goes again, with its project memberships, so a failed import leaves nothing behind
+            if (fresh) {
+              delete st.repositories[studioRepo.id]; delete st.profiles[studioRepo.id];
+              for (const project of Object.values(st.projects ?? {})) {
+                if (project.repositoryIds.includes(studioRepo.id)) { project.repositoryIds = project.repositoryIds.filter(id => id !== studioRepo.id); project.revision += 1; }
+              }
+            }
+          });
           throw e;
         }
         record("github.repository.bound", { bindingId: binding.id, repositoryId: studioRepo.id, studioWorkspaceId, connectionId,
@@ -396,12 +405,15 @@ export function createGitHubService(d: GitHubServiceDeps) {
     return out;
   }
 
-  /** Stop using a binding. The managed clone and its Studio repository stay (past work refers to them); GitHub is not touched. */
+  /**
+   * Stop using a binding. The managed clone and its Studio repository stay (past work refers to them), but new planning and
+   * delivery for it are refused until it is imported again: it never falls back to the legacy token. GitHub is not touched.
+   */
   function unbind(bindingId: string, actor: Actor | undefined) {
     const by = person(actor);
     const binding = s().repositoryBindings[bindingId];
     if (!binding) throw new GitHubAccessError("Unknown binding", 404);
-    d.store.mutate(() => Object.assign(binding, { state: "revoked", reason: "Unbound in Studio.", updatedAt: nowIso() }));
+    d.store.mutate(() => Object.assign(binding, { state: "revoked", reason: "Unbound in Studio. Import it again from Settings → Connections to work on it.", updatedAt: nowIso() }));
     broker.purge({ repositoryId: binding.githubRepositoryId });
     record("github.repository.unbound", { bindingId, repositoryId: binding.repositoryId, githubRepositoryId: binding.githubRepositoryId }, by);
     return binding;

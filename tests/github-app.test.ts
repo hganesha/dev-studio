@@ -258,3 +258,55 @@ test("an import from a project adds the repository to that project, and a worksp
   await assert.rejects(p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [102], studioWorkspaceId: "elsewhere", projectId: "side" }, ALICE), /another Studio workspace/);
   assert.equal(Object.values(p.store.state.repositoryBindings).filter(b => b.githubRepositoryId === 102).length, 0, "nothing was bound by a refused import");
 });
+
+test("a repository bound in another Studio workspace is fetched and planned for that workspace's tasks only, and a failed import leaves no repository", { timeout: 120_000 }, async () => {
+  const { fx, p, connection } = await connectedStudio(join(DATA, "import-workspace"));
+  p.scope.createWorkspace({ id: "team-b", name: "Team B" }, "alice");
+  p.scope.createProject({ id: "pb", name: "Team B project", studioWorkspaceId: "team-b" }, "alice");
+  const [binding] = await p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [101], projectId: "pb" }, ALICE);
+  assert.equal(binding.studioWorkspaceId, "team-b");
+  assert.equal(binding.fetched?.commit, await fx.refOf(101, "main"), "the import fetched through the binding in its own workspace");
+  assert.ok(p.github.requireBinding(binding.repositoryId, "team-b"));
+  assert.throws(() => p.github.requireBinding(binding.repositoryId, "default"), /another Studio workspace/);
+
+  const moved = await fx.commitOnGitHub(101, "main", "readme.txt", "changed on GitHub");
+  const task = await p.createInitiative("Team B task", "Add one file", [binding.repositoryId], "feature", { test: "test -f done.txt" }, undefined, undefined, undefined, undefined, "pb");
+  const plan = await p.planInitiative(task.id);
+  assert.equal(plan.packages[0].spec.repositories[0].baseline, moved, "planning fetched for the task's workspace");
+
+  // the default branch is gone on GitHub, so the fetch fails: neither the repository nor its project membership stays behind
+  const before = Object.keys(p.store.state.repositories).length;
+  const empty = await fx.addRepo(103, "acme", "empty");
+  await checkedGit(empty.bare, "update-ref", "-d", "refs/heads/main");
+  fx.install(80, "acme", [103], { metadata: "read", contents: "write", pull_requests: "write" });
+  await p.github.addInstallation(connection.id, 80, ALICE);
+  await assert.rejects(p.github.importRepositories({ connectionId: connection.id, installationId: 80, githubRepositoryIds: [103], projectId: "pb" }, ALICE), /does not exist on GitHub/);
+  assert.equal(Object.keys(p.store.state.repositories).length, before, "the failed import's repository was removed");
+  assert.deepEqual(p.store.state.projects.pb.repositoryIds, [binding.repositoryId]);
+  assert.equal(Object.values(p.store.state.repositoryBindings).filter(b => b.githubRepositoryId === 103).length, 0);
+});
+
+test("someone limited to another workspace sees no binding, installation repository or blocked delivery of this one", { timeout: 60_000 }, async () => {
+  const { p, connection } = await connectedStudio(join(DATA, "github-scope"));
+  const OUTSIDER = "synthetic_outsider_token_for_loopback_tests_0003";
+  const ADMIN = "synthetic_admin_token_for_loopback_tests_only_0003";
+  p.scope.createWorkspace({ id: "other", name: "Other" }, "alice");
+  const app = Fastify();
+  installAccess(app, parseCredentials([{ id: "alice", role: "admin", token: ADMIN }, { id: "outsider", role: "approver", workspaces: ["other"], token: OUTSIDER }]));
+  await registerRoutes(app, p);
+  const [binding] = await p.github.importRepositories({ connectionId: connection.id, installationId: 77, githubRepositoryIds: [101] }, ALICE);
+  const get = async (url: string, token: string) => (await app.inject({ url, headers: { authorization: `Bearer ${token}` } })).json();
+
+  const mine = await get("/api/github/connections", ADMIN);
+  assert.equal(mine.bindings.length, 1);
+  assert.equal(mine.connections[0].installations.find((i: any) => i.installationId === 77).repositories.length, 2);
+  const theirs = await get("/api/github/connections", OUTSIDER);
+  assert.deepEqual(theirs.bindings, []);
+  assert.ok(theirs.connections[0].installations.every((i: any) => i.repositories.length === 0), "no repository of an installation reaches another workspace");
+  assert.deepEqual(await get("/api/github/bindings", OUTSIDER), []);
+
+  // a blocked delivery's event carries the repository, so it stays in its workspace's stream
+  p.ledger.emitEvent({ eventType: "github.operation.blocked", initiativeId: "-", payload: { bindingId: binding.id, repositoryId: binding.repositoryId, branch: "devstudio/delivery/x", detail: "moved" } });
+  const events = await get("/api/events?limit=500", OUTSIDER);
+  assert.ok(!(events.events ?? events).some((e: any) => e.eventType === "github.operation.blocked" || e.eventType === "github.repository.bound"));
+});

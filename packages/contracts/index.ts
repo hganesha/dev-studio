@@ -1235,6 +1235,8 @@ export interface PullRequestRouting {
   githubRepositoryId?: number;
   /** GitHub's node ID of the pull request, once one exists (app only). */
   nodeId?: string;
+  /** The Studio workspace of the task the target was resolved for (app only). Every write re-checks the binding against it. */
+  studioWorkspaceId?: string;
 }
 
 /** A GitHub permission level as GitHub names it; `write` includes `read`. */
