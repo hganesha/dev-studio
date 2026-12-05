@@ -48,8 +48,9 @@ export class SkillAttempt {
 
   /**
    * Moves the attempt to the integration the runner actually negotiated (chunk A's launch descriptor). A staged copy still
-   * serves an integration with the same discovery root, so only the recorded ID changes. Otherwise the brief and the staged
-   * files no longer match what will run, so every natively staged skill is blocked before the harness starts.
+   * serves an integration with the same discovery root, so only the recorded ID changes. Otherwise the staged files are not
+   * discovered by what will run: a `native-required` skill is blocked before the harness starts, and one that allows the brief
+   * falls back to the approved procedure the brief already carries, with the reason recorded.
    */
   retarget(actual: HarnessIntegrationId): string[] {
     if (actual === this.integration) return [];
@@ -59,8 +60,11 @@ export class SkillAttempt {
       item.evidence.integrationId = actual;
       const r = item.evidence.resolution;
       if (keep || r.route !== "native") continue;
-      item.evidence.resolution = { route: "blocked", candidates: r.candidates,
-        blockedReason: `${item.entry.id}: resolved for ${from}, but the runner negotiated ${actual}, which does not discover skills staged for ${from}` };
+      const why = `the runner negotiated ${actual}, which does not discover skills staged for ${from}`;
+      item.evidence.resolution = item.evidence.bindingPolicy === "native-required"
+        ? { route: "blocked", candidates: r.candidates, blockedReason: `${item.entry.id}: resolved for ${from}, but ${why}` }
+        : downgradeAfterStaging(r, item.evidence.bindingPolicy, item.entry.id, this.harness, actual, why);
+      if (item.evidence.resolution.route === "task-brief") item.evidence.resolution.fallbackReason = why;
       this.requestFact(item);
     }
     return this.blocked();

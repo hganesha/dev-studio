@@ -213,7 +213,7 @@ test("Codex integrations stage into .agents/skills; other harnesses use the task
   assert.match(pi.note(), /no native skill binding is available here/);
 });
 
-test("a negotiated integration that does not discover the staged copy blocks before launch; one that does keeps it (wave 1 merge)", async () => {
+test("a negotiated integration that does not discover the staged copy falls back to the brief, or blocks a native-required skill; one that does keeps it (wave 1 merge)", async () => {
   const root = mkdtempSync(join(tmpdir(), "skills-retarget-"));
   const store = new ArtifactStore(join(root, "cas"));
   const skill = (await createPlatform({ dataDir: join(DATA, "retarget"), reconcile: false })).registry.skill(SKILL)!;
@@ -227,11 +227,24 @@ test("a negotiated integration that does not discover the staged copy blocks bef
   assert.equal(codex.evidence()[0].integrationId, "codex.app-server");
   assert.equal(codex.evidence()[0].resolution.route, "native");
 
+  // the brief is allowed: the skill falls back to the approved procedure the brief carries, and says why
   const claude = SkillAttempt.for(wp, "claude", "claude.cli", store)!;
   claude.resolve();
   claude.stage(mkdtempSync(join(root, "ws-")), "native");
-  const blocked = claude.retarget("claude.acp");
+  assert.deepEqual(claude.retarget("claude.acp"), []);
+  const fallback = claude.evidence()[0];
+  assert.equal(fallback.resolution.route, "task-brief");
+  assert.equal(fallback.resolution.binding?.integrationId, "claude.acp");
+  assert.match(fallback.resolution.fallbackReason!, /negotiated claude\.acp, which does not discover skills staged for claude\.cli/);
+  assert.equal(fallback.invocation.requestedVia, "approved procedure in the task brief");
+
+  // native is required: the step is blocked before the harness starts
+  const required = { spec: { skillLock: [{ ...lockEntry(skill), bindingPolicy: "native-required" }] } } as unknown as WorkPackage;
+  const strict = SkillAttempt.for(required, "claude", "claude.cli", store)!;
+  strict.resolve();
+  strict.stage(mkdtempSync(join(root, "ws-")), "native");
+  const blocked = strict.retarget("claude.acp");
   assert.equal(blocked.length, 1);
   assert.match(blocked[0], /resolved for claude\.cli, but the runner negotiated claude\.acp/);
-  assert.equal(claude.evidence()[0].resolution.route, "blocked");
+  assert.equal(strict.evidence()[0].resolution.route, "blocked");
 });
