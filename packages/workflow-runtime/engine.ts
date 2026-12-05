@@ -319,18 +319,10 @@ export class WorkflowEngine {
     const pp = compiled.physicalPlan!;
     this.emit("environment.resolved", ex, { runtime: pp.runtime, runner: pp.runnerId, imageKey: pp.imageKey, reuse: pp.reuseStrategy });
     if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
-    // executions bound to another runner never run in-process: they go through the remote dispatch adapter
+    // executions bound to another runner never run in-process: they go through the remote dispatch adapter. A shared
+    // workspace travels like any other: it is one Git tree here, shipped whole (read-only members included), and its
+    // result comes back as one patch that is split per repository below, exactly as for a local run.
     const offHost = !this.d.isLocalRunner(pp.runnerId) && (pp.runtime === "native" || pp.runtime === "docker");
-    if (offHost && sharedMembers) {
-      // the shared workspace is built on this machine; a remote runner would not see the other repositories
-      const reason = "A step across several repositories, or one that builds against another repository's code, can only run on this machine, not on a remote runner";
-      this.envTo(env, "Released", reason);
-      this.exTo(ex, "Failed", { error: `environment blocked: ${reason}`, blocked: { reasons: [reason] } });
-      this.wpForce(plan.id, wp.metadata.id, "Blocked", reason);
-      this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: [reason] });
-      this.live.delete(ex.executionId);
-      return;
-    }
     const runtimeAdapter = offHost ? this.d.runtimes.remote : this.d.runtimes[pp.runtime];
     if (!runtimeAdapter) throw new Error(`no runtime adapter for ${pp.runtime}`);
     live.runtimeAdapter = runtimeAdapter;
