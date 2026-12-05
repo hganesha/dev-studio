@@ -175,8 +175,10 @@ export class WorkflowEngine {
       if (batch && batch.acceptedHead && batch.candidatePath && upstreamRepository && !wp.spec.repositories.some(r => r.id === upstreamRepository)) {
         mounts.set(upstreamRepository, { commit: batch.acceptedHead, sourcePath: batch.candidatePath }); // its integrated code is mounted read-only
       }
+      const published = batch ? Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created")?.package : undefined;
       dependencyInputs.push({ package: edge.package, condition: edge.condition, commit, evidenceRef: execution.reportRef ?? verifierEvidence ?? execution.evidenceRef,
-        ...otherRepository && { upstream: { repository: otherRepository.name, title: predecessor!.spec.title, changedFiles: (s.changeSets[execution.changeSetId ?? ""]?.changedFiles ?? []).slice(0, 40) } } });
+        ...otherRepository && { upstream: { repository: otherRepository.name, title: predecessor!.spec.title, changedFiles: (s.changeSets[execution.changeSetId ?? ""]?.changedFiles ?? []).slice(0, 40),
+          ...(published?.state === "published" && { package: { name: published.name, version: published.version, registry: published.registry } }) } } });
       if (batch && predecessor?.spec.repositories[0].id === target.id && batch.acceptedHead !== snapshot.commitSha) {
         const containsPrior = await git(batch.candidatePath!, "merge-base", "--is-ancestor", snapshot.commitSha, batch.acceptedHead!);
         if (containsPrior.code === 0) {

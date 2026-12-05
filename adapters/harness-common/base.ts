@@ -37,7 +37,8 @@ export function renderTaskBrief(ctx: AgentContextBundle, reportDelivery: "file" 
       ...(ctx.dependencyInputs.some(input => input.upstream) ? ["",
         "Items below were done in a different repository. They are already merged there and are NOT in your checkout: do not recreate them here; write against the interface the task describes.",
         ...ctx.dependencyInputs.flatMap(input => input.upstream
-          ? [`- ${input.package} in repository ${input.upstream.repository}: ${input.upstream.title}${input.upstream.changedFiles.length ? `; changed ${input.upstream.changedFiles.join(", ")}` : ""}`] : [])] : [])] : []),
+          ? [`- ${input.package} in repository ${input.upstream.repository}: ${input.upstream.title}${input.upstream.changedFiles.length ? `; changed ${input.upstream.changedFiles.join(", ")}` : ""}`,
+            ...(input.upstream.package ? [`  It is published as ${input.upstream.package.name}@${input.upstream.package.version} on ${input.upstream.package.registry}. Depend on exactly that version (for example "${input.upstream.package.name}": "${input.upstream.package.version}" in package.json) rather than a local path.`] : [])] : [])] : [])] : []),
     ...(ctx.codingStandards.length ? ["", "## Repository instructions", ...ctx.codingStandards.map(path => `- Read ${path} if applicable to the assigned scope.`)] : []),
     ...(ctx.repositoryKnowledge ? ["", "## Repository knowledge",
       "Read .devstudio/repository-knowledge.json for the pinned RKP inventory and component classifications.",

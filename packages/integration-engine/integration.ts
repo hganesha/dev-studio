@@ -13,6 +13,7 @@ import type { PullRequestPublisher, PullRequestTarget } from "./github.ts";
 import { approvedPlanDigest } from "../planning-engine/supervisor.ts";
 import { matchesAny } from "../common/glob.ts";
 import { scopeIn } from "../common/scope.ts";
+import { NpmPublisher, type PackagePublisher } from "./registry.ts";
 import { buildComposite, inSharedWorkspace, type CompositeMember } from "../workspace-manager/composite.ts";
 
 export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-report">;
@@ -20,7 +21,7 @@ export type IntegrationStrategy = Exclude<DeliveryRecord["strategy"], "findings-
 export class IntegrationEngine {
   private busy = new Set<string>();
   private groupsBusy = new Set<string>();
-  constructor(private store: OperationalStore, private ledger: EventLedger, private artifacts: ArtifactStore, private verify: VerifyTree, private pullRequests?: PullRequestPublisher) {}
+  constructor(private store: OperationalStore, private ledger: EventLedger, private artifacts: ArtifactStore, private verify: VerifyTree, private pullRequests?: PullRequestPublisher, private packages: PackagePublisher = new NpmPublisher()) {}
 
   enqueue(initiativeId: string, changeSetIds: string[]): IntegrationBatch {
     if (!changeSetIds.length || new Set(changeSetIds).size !== changeSetIds.length) throw new Error("batch requires distinct change sets");
@@ -266,6 +267,7 @@ export class IntegrationEngine {
         }
         const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path) : undefined;
         delivery = await this.prepareDelivery(batch, scratch, head, base, strategy, branch, target);
+        delivery.package = await this.preparePackage(items.flatMap(i => i.wp.spec.publish ? [i.wp.spec.publish] : []), scratch);
         this.store.mutate(() => {
           batch.state = "validated";
           batch.pendingDelivery = delivery;
@@ -301,6 +303,8 @@ export class IntegrationEngine {
       }
       step("publish", true, delivery.detail);
       step("deliver", true, delivery.pullRequest?.url ?? delivery.ref ?? delivery.artifact!.uri);
+      // in a group the packages go out together, after every repository has been delivered
+      if (!batch.groupId) await this.publishPackage(batch, delivery, candidate);
       this.store.mutate(() => {
         batch.acceptedHead = head;
         batch.state = "published";
@@ -436,6 +440,16 @@ export class IntegrationEngine {
         }
         this.store.mutate(() => { if (!group.published!.includes(batch.id)) group.published!.push(batch.id); });
       }
+      // packages go to the registry last of all: it is the one delivery that cannot be fully taken back
+      for (const batch of group.batchIds.map(id => s.batches[id])) {
+        const record = Object.values(s.deliveries).find(d => d.batchId === batch.id && d.outcome === "created");
+        if (!record?.package || record.package.state === "published" || batch.state !== "published") continue;
+        try { await this.publishPackage(batch, record, batch.candidatePath!); }
+        catch (error) {
+          const first = (error instanceof Error ? error.message : String(error)).split("\n").find(row => row.trim())?.trim().slice(0, 200) ?? "";
+          return await this.rollbackGroup(group, `${record.package.name}@${record.package.version} could not be published to the registry: ${first}.`);
+        }
+      }
       this.setGroup(group, { state: "published", rollingBack: false, detail: `Delivered to ${group.batchIds.length} repositories together.` });
       this.ledger.emitEvent({ eventType: "delivery.group.published", initiativeId, payload: { groupId: group.id, batchIds: group.batchIds } });
       return group;
@@ -493,6 +507,7 @@ export class IntegrationEngine {
   private leftover(batch: IntegrationBatch, record: DeliveryRecord, error: unknown) {
     const where = this.repositoryName(batch);
     const why = (error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200);
+    if (record.package && record.package.state !== "unpublished" && /registry/.test(why)) return `${where}: ${why}`;
     if (record.pullRequest) return `${where}: the draft pull request${record.pullRequest.number ? ` #${record.pullRequest.number}` : ""} and its branch on GitHub may still exist (${why})`;
     if (record.strategy === "patch-bundle") return `${where}: the patch file${record.destinationPath ? ` ${record.destinationPath}` : ""} was not removed (${why})`;
     return `${where}: the branch ${record.ref?.split("@")[0] ?? ""} still has the delivered commit (${why})`;
@@ -511,8 +526,51 @@ export class IntegrationEngine {
     });
   }
 
-  /** Reverse one publication. `published` is false for a batch whose own publication failed, where our push may never have landed. */
+  /** What to publish for a batch, checked now so that nothing is delivered if the registry would refuse it. */
+  private async preparePackage(wanted: { registry: string; tokenEnv?: string; tag?: string }[], checkout: string): Promise<DeliveryRecord["package"]> {
+    if (!wanted.length) return undefined;
+    const target = wanted[0];
+    if (wanted.some(other => other.registry !== target.registry || other.tokenEnv !== target.tokenEnv || other.tag !== target.tag)) throw new Error("steps in one repository name different registries");
+    this.packages.ready(target);
+    const identity = this.packages.identify(checkout);
+    if (await this.packages.exists(target, identity)) throw new Error(`${identity.name}@${identity.version} is already published to ${target.registry}; raise the version in package.json`);
+    return { ...identity, registry: target.registry, tokenEnv: target.tokenEnv, tag: target.tag, state: "ready" };
+  }
+
+  private async publishPackage(batch: IntegrationBatch, record: DeliveryRecord, checkout: string) {
+    const pkg = record.package;
+    if (!pkg || pkg.state === "published") return;
+    const target = { registry: pkg.registry, tokenEnv: pkg.tokenEnv, tag: pkg.tag };
+    this.store.mutate(() => { pkg.state = "publishing"; }); // written down first: a crash now still lets the undo find it
+    // a retry after a crash may find it already there (it was unused when checked)
+    if (!(await this.packages.exists(target, pkg))) await this.packages.publish(checkout, target, pkg);
+    this.store.mutate(() => {
+      pkg.state = "published";
+      record.detail = `${record.detail}; published ${pkg.name}@${pkg.version} to ${pkg.registry}`;
+      batch.steps.push({ step: "publish", ok: true, detail: `package ${pkg.name}@${pkg.version} published to ${pkg.registry}`, at: nowIso() });
+    });
+  }
+
+  /** Take a package this delivery put on the registry back down. */
+  private async takeDown(record: DeliveryRecord) {
+    const pkg = record.package;
+    if (!pkg || (pkg.state !== "publishing" && pkg.state !== "published")) return;
+    const target = { registry: pkg.registry, tokenEnv: pkg.tokenEnv, tag: pkg.tag };
+    if (await this.packages.exists(target, pkg)) await this.packages.unpublish(target, pkg);
+    this.store.mutate(() => { pkg.state = "unpublished"; });
+  }
+
   private async undoPublication(batch: IntegrationBatch, record: DeliveryRecord, published: boolean) {
+    const problems: string[] = [];
+    try { await this.takeDown(record); }
+    catch (error) { problems.push(`the package ${record.package!.name}@${record.package!.version} may still be on the registry (${(error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 160)})`); }
+    try { await this.undoGit(batch, record, published); }
+    catch (error) { problems.push(error instanceof Error ? error.message : String(error)); }
+    if (problems.length) throw new Error(problems.join("; "));
+  }
+
+  /** Reverse one publication. `published` is false for a batch whose own publication failed, where our push may never have landed. */
+  private async undoGit(batch: IntegrationBatch, record: DeliveryRecord, published: boolean) {
     const s = this.store.state;
     const destination = s.repositories[batch.destinationRepositoryId ?? batch.repositoryId ?? ""];
     if (!destination) throw new Error("the delivery repository is no longer registered");

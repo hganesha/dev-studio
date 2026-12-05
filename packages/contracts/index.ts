@@ -212,6 +212,11 @@ export interface WorkPackage {
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
+    /**
+     * Publish this step's repository as a package once it is delivered (the package.json at its root). The registry is named
+     * here and nowhere else; nothing is published without it. The version in package.json must not already exist.
+     */
+    publish?: { registry: string; tokenEnv?: string; tag?: string };
     skills: string[];
     capabilities: string[];
     acceptance: string[];
@@ -757,7 +762,7 @@ export interface ExecutionAttempt {
   workspaceMembers?: { repositoryId: string; name: string; dir: string; access: "write" | "read"; commit: string }[];
   dependencyInputs?: { package: string; condition: string; commit?: string; evidenceRef?: string; contract?: string; digest?: string;
     /** Set when the upstream package belongs to a different repository: what it changed there, which this checkout does not contain. */
-    upstream?: { repository: string; title: string; changedFiles: string[] } }[];
+    upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string };
@@ -891,6 +896,8 @@ export interface DeliveryRecord {
   destinationPath?: string;
   /** What the destination held before publication, so a failed group delivery can restore it. */
   undo?: { previousRef?: string; createdFile?: boolean; createdPullRequest?: boolean };
+  /** A package published to a registry with this delivery. `ready` means checked and waiting; `unpublished` means taken back down. */
+  package?: { name: string; version: string; registry: string; tag?: string; tokenEnv?: string; state: "ready" | "publishing" | "published" | "unpublished" };
   idempotencyKey: string;
   createdAt: string;
 }
