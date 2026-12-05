@@ -208,7 +208,7 @@ function deliveryInMotion(batches: IntegrationBatch[], groups: DeliveryGroup[]) 
   return groups.some((g) => g.state === "preparing" || g.state === "publishing") || batches.some((b) => b.state === "integrating" && !stopped(b));
 }
 
-export interface DeliveryBatchView extends Pick<IntegrationBatch, "id" | "state" | "steps" | "createdAt" | "groupId"> { repository: string }
+export interface DeliveryBatchView extends Pick<IntegrationBatch, "id" | "state" | "steps" | "createdAt" | "groupId" | "pendingDelivery" | "validatedHead"> { repository: string }
 /**
  * Everything the Deliver tab shows, read from one snapshot of the store: the task's summary, its newest delivery group with the
  * state of each repository, the batches outside that group, and where the changes went. Because it is one read, the page
@@ -226,7 +226,8 @@ export function deliveryView(ini: Initiative, deps: SummaryDeps & { repositoryNa
   const { state } = deps;
   const summary = summarizeInitiative(ini, deps);
   const view = (b: IntegrationBatch): DeliveryBatchView =>
-    ({ id: b.id, state: b.state, steps: b.steps, createdAt: b.createdAt, groupId: b.groupId, repository: deps.repositoryName(b) });
+    ({ id: b.id, state: b.state, steps: b.steps, createdAt: b.createdAt, groupId: b.groupId, repository: deps.repositoryName(b),
+      ...(b.pendingDelivery && { pendingDelivery: b.pendingDelivery }), ...(b.validatedHead && { validatedHead: b.validatedHead }) });
   const mine = Object.values(state.batches).filter((b) => b.initiativeId === ini.id).reverse();
   const newest = Object.values(state.deliveryGroups ?? {}).filter((g) => g.initiativeId === ini.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
   const group = newest && { id: newest.id, initiativeId: newest.initiativeId, state: newest.state, detail: newest.detail, updatedAt: newest.updatedAt,

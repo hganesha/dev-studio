@@ -4,6 +4,7 @@ import type {
   Repository, RepositoryProfile, RepositorySnapshot, RepositoryKnowledge, Initiative, ExecutionPlan, ExecutionAttempt, EnvironmentRecord,
   EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint, ModelTierTable, RunEnvironment,
   StudioWorkspace, Project, ScopedSettingsRecord,
+  GitHubAppConnection, GitHubInstallationRecord, RepositoryBinding, GitHubOperation,
 } from "../contracts/index.ts";
 import { DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID } from "../contracts/index.ts";
 
@@ -32,6 +33,11 @@ export interface OperationalState {
   deliveries: Record<string, DeliveryRecord>;
   deliveryGroups: Record<string, DeliveryGroup>;
   idempotency: Record<string, string>;
+  // wave1-B5: GitHub App connections, their installations, repository bindings and the outbound write journal. No secrets here.
+  githubApps: Record<string, GitHubAppConnection>;
+  githubInstallations: Record<string, GitHubInstallationRecord>;
+  repositoryBindings: Record<string, RepositoryBinding>;
+  githubOperations: Record<string, GitHubOperation>;
   /**
    * Server-side settings a person changes in Settings. `modelTiers` holds only what differs from the default table.
    * `environments` are the named places work runs (with their model-tier defaults); `runnerModelTiers` are a runner's own
@@ -57,6 +63,7 @@ const empty = (): OperationalState => ({
   repositories: {}, profiles: {}, snapshots: {}, repositoryKnowledge: {}, initiatives: {}, plans: {}, packageStates: {}, executions: {}, environments: {},
   leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, deliveryGroups: {}, idempotency: {}, settings: {},
   studioWorkspaces: {}, projects: {}, repositorySettings: {},
+  githubApps: {}, githubInstallations: {}, repositoryBindings: {}, githubOperations: {},
   meta: { createdAt: new Date().toISOString(), restarts: 0 },
 });
 

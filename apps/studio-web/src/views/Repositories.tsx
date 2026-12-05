@@ -2,13 +2,25 @@ import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, Disclosure, Empty, Field, KV, Page, plural, short, Table, Tabs, time } from "../ui";
-import type { RepositoryKnowledge, RkpSummary } from "../../../../packages/contracts/index.ts";
+import type { RepositoryBinding, RepositoryKnowledge, RkpSummary } from "../../../../packages/contracts/index.ts";
+import { BINDING_WORDS } from "./Connections";
 import { componentKind, coverageLabel, coverageValue, evidenceStatus, topologyLabel, words } from "../rkpWords";
 
 const RKP_GROUPS: Record<string, string> = {
   contracts: "APIs, contracts and events", data: "Data and storage", deployment: "Build and deployment",
   jobs: "Jobs and programs", tests: "Tests", ai: "AI integrations", business: "Business knowledge",
 };
+
+/** Repository detail: whether the repository is bound to the GitHub App (wave1-B5), and through what. */
+function GitHubBinding({ binding }: { binding?: RepositoryBinding }) {
+  if (!binding) return <span className="dim">Not bound to a GitHub App installation</span>;
+  return <span className="row gap wrap">
+    <Badge tone={binding.state === "bound" ? "done" : "attention"}>{BINDING_WORDS[binding.state]}</Badge>
+    <span><b>{binding.owner}/{binding.name}</b> <span className="dim">· installation {binding.installationId} · {binding.host}</span></span>
+    {binding.fetched && <span className="dim mono" title={`Fetched ${binding.fetched.at}`}>{binding.fetched.branch}@{short(binding.fetched.commit, 8)}</span>}
+    {binding.reason && <span className="dim">{binding.reason}</span>}
+  </span>;
+}
 
 function Citations({ values }: { values?: { path: string; line: number }[] }) {
   return <>{values?.slice(0, 2).map(citation => <div className="mono dim" style={{ overflowWrap: "anywhere" }} key={`${citation.path}:${citation.line}`}>{citation.path}:{citation.line}</div>)}</>;
@@ -67,6 +79,7 @@ function KnowledgeReports({ repositoryId, initial }: { repositoryId: string; ini
 
 export function Repositories({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
   const [repos, err, reload] = useApi<any[]>("/repositories");
+  const [bindings] = useApi<RepositoryBinding[]>("/github/bindings");
   const [selId, setSelId] = useState<string | null>(q.id ?? null);
   const [profile, setProfile] = useState<any>(null);
   const [tab, setTab] = useState("facts");
@@ -104,6 +117,7 @@ export function Repositories({ q, go }: { q: Record<string, string>; go: (to: st
                 ["Git", <span className="row gap wrap">{profile.git?.branch ?? (profile.git?.isGit ? "detached" : "not a git repo")}
                   {profile.git?.dirty ? <Badge tone="attention">Uncommitted changes</Badge> : <Badge tone="done">Clean</Badge>}</span>],
                 ["Delivery", `${profile.strategy.delivery} · ${profile.strategy.checkout} checkout`],
+                ["GitHub", <GitHubBinding binding={bindings?.filter(b => b.repositoryId === repo.id).sort((a, b) => Number(b.state === "bound") - Number(a.state === "bound"))[0]} />],
               ]} />
               {profile.strategy.notes.length > 0 && <div className="note" style={{ marginTop: 12 }}>{profile.strategy.notes.map((n: string) => <div key={n}>• {n}</div>)}</div>}
               <Disclosure summary="More details">

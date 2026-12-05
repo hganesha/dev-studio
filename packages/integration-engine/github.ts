@@ -1,8 +1,10 @@
 import { checkedGit, git, run } from "../common/fsutil.ts";
+import type { PullRequestRouting } from "../contracts/index.ts";
 
-export interface PullRequestTarget { owner: string; repository: string; base: string }
+/** Where a pull request goes. The routing fields say whether a GitHub App binding or the legacy token carries it (wave1-B5). */
+export interface PullRequestTarget extends PullRequestRouting { owner: string; repository: string; base: string }
 /** `created` is false when an open draft for the branch already existed (for example from an earlier delivery). */
-export interface PublishedPullRequest { number: number; url: string; created?: boolean }
+export interface PublishedPullRequest { number: number; url: string; created?: boolean; nodeId?: string }
 export interface PullRequestRollback { target: PullRequestTarget; branch: string; head: string; number?: number;
   /** Branch head before this publication; absent when the branch did not exist. */ previous?: string; created?: boolean }
 export interface PullRequestPublisher {
@@ -21,7 +23,11 @@ export interface PullRequestPublisher {
   rollback?(request: PullRequestRollback): Promise<void>;
 }
 
-function repositoryCoordinates(remote: string) {
+/** Studio delivery branches: the only refs a publisher pushes, restores or deletes. */
+export const DELIVERY_BRANCH = /^devstudio\/delivery\/init-[a-z0-9]+$/;
+
+/** Owner and name from a github.com origin URL (lower-cased), or a plain error. */
+export function repositoryCoordinates(remote: string) {
   const path = remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9-]+)\/([a-zA-Z0-9_.-]+)\/?$/i);
   const repository = path?.[2].replace(/\.git$/i, "");
   if (!path || !repository || [".", ".."].includes(repository)) throw new Error("pull-request delivery requires a github.com origin");
@@ -30,7 +36,7 @@ function repositoryCoordinates(remote: string) {
 
 type GitRunner = typeof run;
 type Fetcher = typeof fetch;
-const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+export const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
 export class GitHubPublisher implements PullRequestPublisher {
   constructor(private token: () => string | undefined, private fetcher: Fetcher = fetch, private gitRunner: GitRunner = run) {}
@@ -52,7 +58,7 @@ export class GitHubPublisher implements PullRequestPublisher {
         (await git(repositoryPath, "check-ref-format", `refs/heads/${data.default_branch}`)).code) {
       throw new Error("GitHub repository returned an invalid default branch");
     }
-    return { ...coordinates, base: data.default_branch };
+    return { ...coordinates, base: data.default_branch, via: "legacy-token" };
   }
 
   private api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object, method = body ? "POST" : "GET") {

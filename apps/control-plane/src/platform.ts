@@ -22,6 +22,7 @@ import { WorkspaceManager } from "../../../packages/workspace-manager/workspace.
 import { WorkflowEngine } from "../../../packages/workflow-runtime/engine.ts";
 import { createTreeVerifier } from "../../../packages/verification-engine/runtime.ts";
 import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
+import { createGitHubService, GitHubAppPublisher, RoutingPublisher, type GitRunner } from "../../../packages/github-app/index.ts";
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -55,7 +56,9 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
   secretsKeyFile?: string;
   /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
-  secretKinds?: Record<string, SecretKind> } = {}) {
+  secretKinds?: Record<string, SecretKind>;
+  /** wave1-B5: GitHub's REST API and git by default; tests pass fixture HTTP and Git transports (no live GitHub) */
+  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number } } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -127,7 +130,14 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     scopedTiers: id => scope.tierTableFor(id) });
-  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN), undefined,
+  // wave1-B5: GitHub App connections and bindings. A bound repository delivers through the App with short-lived installation
+  // credentials; any other GitHub repository keeps "Legacy token delivery" with DEVSTUDIO_GITHUB_TOKEN.
+  const github = createGitHubService({ store, ledger, secrets, dataDir, registerRepository: (path, name, projectId) => registerRepository(path, name, { projectId }),
+    projectWorkspace: id => store.state.projects[id]?.studioWorkspaceId, workspaceExists: id => !!store.state.studioWorkspaces[id],
+    fetcher: opts.github?.fetcher, git: opts.github?.git, now: opts.github?.now });
+  const pullRequests = new RoutingPublisher(new GitHubAppPublisher(github, store, ledger, dataDir),
+    new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN, opts.github?.fetcher, opts.github?.git), github, () => store.state.repositories);
+  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, pullRequests, undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
   const environments = createEnvironmentService({ store, ledger, secrets, runnerInventory, isLocalRunner: id => localIds.has(id) });
@@ -251,6 +261,8 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
       const repo = store.state.repositories[rid];
       const profile = store.state.profiles[rid] ?? (await inspectRepository(rid));
       const selected = ini.sources?.[rid];
+      // wave1-B5: a bound repository is fetched from GitHub through the App first, so the plan pins the commit GitHub has
+      if (github.bindingFor(rid)) await github.fetchSource(rid, selected?.branch);
       const snapshot = await snapshotRepository(rid, false, selected?.branch);
       if (selected?.folder && (await checkedGit(snapshot.sourcePath!, "cat-file", "-t", snapshot.commitSha + ":" + selected.folder)) !== "tree") {
         throw new Error(`${repo.name}: source folder is not a directory in the selected snapshot`);
@@ -631,7 +643,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     return removed;
   }
 
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, policy, harnesses, runtimes, remoteJobs, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

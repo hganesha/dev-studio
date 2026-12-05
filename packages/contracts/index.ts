@@ -1204,7 +1204,7 @@ export interface DeliveryRecord {
   batchId?: string;
   executionId?: string;
   strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
-  pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string };
+  pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string } & PullRequestRouting;
   outcome: "created" | "failed" | "not-configured" | "rolled-back";
   ref?: string;
   artifact?: ArtifactRef;
@@ -1218,6 +1218,121 @@ export interface DeliveryRecord {
     credentialScope?: { environmentId?: string; runnerId?: string } };
   idempotencyKey: string;
   createdAt: string;
+}
+
+// ───────────────────────── GitHub App connection (wave1-B5, docs/github-integration-plan.md §3) ─────────────────────────
+
+/**
+ * How a pull-request delivery reaches GitHub. `app` deliveries go through a bound repository with short-lived installation
+ * credentials. Anything else, including every record written before the App existed, is "Legacy token delivery" with the
+ * controller-wide DEVSTUDIO_GITHUB_TOKEN. Never a credential.
+ */
+export interface PullRequestRouting {
+  via?: "app" | "legacy-token";
+  /** The RepositoryBinding the target was resolved from (app only). Delivery re-checks it before every write. */
+  bindingId?: string;
+  /** GitHub's numeric repository ID: the identity. Owner and name are display and routing fields that can change. */
+  githubRepositoryId?: number;
+  /** GitHub's node ID of the pull request, once one exists (app only). */
+  nodeId?: string;
+}
+
+/** A GitHub permission level as GitHub names it; `write` includes `read`. */
+export type GitHubPermissionLevel = "read" | "write" | "admin";
+export type GitHubPermissions = Record<string, GitHubPermissionLevel>;
+
+/**
+ * One GitHub App registration that Dev Studio acts as. The App's private key and webhook secret live in the encrypted secret
+ * store (`github-app-private-key`, `github-webhook-secret`, scope `connection:<id>`). This record holds no secret.
+ */
+export interface GitHubAppConnection {
+  id: string;
+  /** GitHub host, `github.com` first. GitHub Enterprise Server needs its own qualification. */
+  host: string;
+  /** REST base for this host (`https://api.github.com` for github.com). */
+  apiBase: string;
+  appId: number;
+  slug: string;
+  /** The organization (or user) an installation must belong to before Studio accepts it (first-rollout binding rule). */
+  expectedOwner?: string;
+  /** Bumped each time the private key is replaced. Part of the credential cache key, so an old key's tokens are never reused. */
+  keyGeneration: number;
+  state: "active" | "revoked";
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+
+/** An installation of a connected App, as GitHub last reported it. */
+export interface GitHubInstallationRecord {
+  /** `${connectionId}:${installationId}` */
+  id: string;
+  connectionId: string;
+  installationId: number;
+  account: { login: string; id?: number; type?: string };
+  repositorySelection?: "all" | "selected";
+  /** What the installation was granted, exactly as GitHub reported it. */
+  permissions: GitHubPermissions;
+  /** Required permissions the grant lacks, as `name:level` (empty when healthy). */
+  missingPermissions: string[];
+  /** Repositories the installation may reach, from GitHub's own list. */
+  repositories: { id: number; owner: string; name: string; private?: boolean; defaultBranch?: string }[];
+  state: "active" | "suspended" | "removed";
+  /** One plain sentence when the installation is not usable. */
+  detail?: string;
+  verifiedAt: string;
+  suspendedAt?: string;
+  removedAt?: string;
+}
+
+/**
+ * A GitHub repository bound into a Studio workspace: by host, App registration, installation, numeric repository ID and
+ * workspace. Owner and name follow renames. Delivery and source fetches for the Studio repository go through this binding only.
+ */
+export interface RepositoryBinding {
+  id: string;
+  /** The StudioWorkspace the repository is bound into. */
+  studioWorkspaceId: string;
+  /** The Studio Repository (a managed clone in the data directory). */
+  repositoryId: string;
+  connectionId: string;
+  installationId: number;
+  host: string;
+  githubRepositoryId: number;
+  owner: string;
+  name: string;
+  defaultBranch: string;
+  state: "bound" | "unavailable" | "revoked";
+  /** Why the binding cannot be used: removed from the installation, installation suspended, connection revoked. */
+  reason?: string;
+  boundAt: string;
+  boundBy: string;
+  updatedAt: string;
+  /** The commit the managed clone was last fetched to, and from which branch. */
+  fetched?: { branch: string; commit: string; at: string };
+}
+
+/**
+ * The outbound write journal. Each external GitHub write is recorded under its idempotency key BEFORE it runs, and its outcome
+ * after. After a crash an `intended` entry is reconciled against GitHub (the remote ref, the open pull requests) before anything
+ * is written again. `blocked` means GitHub no longer looks like what Studio left there, so Studio stopped and says why.
+ */
+export interface GitHubOperation {
+  key: string;
+  kind: "push" | "pull-request.create" | "pull-request.close" | "ref.delete" | "ref.restore";
+  bindingId: string;
+  githubRepositoryId: number;
+  branch: string;
+  head: string;
+  expected?: string;
+  state: "intended" | "succeeded" | "blocked" | "failed";
+  outcome?: { number?: number; url?: string; nodeId?: string; created?: boolean };
+  detail?: string;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // ───────────────────────── Events (§37) ─────────────────────────

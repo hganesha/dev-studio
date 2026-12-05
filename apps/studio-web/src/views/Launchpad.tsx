@@ -6,6 +6,7 @@ import { PromptVariantSelect } from "./PromptVariants";
 import type { RepositoryKnowledge, RkpModelOptions, RkpOptions, TaskSource } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { LocalFolderPicker, SourceSelection, TargetBranch, type AttachedRepository } from "./TaskAttachments";
+import { GitHubImportPicker, useGitHubConnected } from "./Connections";
 import type { EffectiveSetting, ScopedSettingKey } from "../../../../packages/contracts/index.ts";
 
 /** The project last chosen in Work, kept in this browser (a display preference, never sent anywhere else). */
@@ -91,6 +92,8 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
   const [filter, setFilter] = useState("");
   const [sources, setSources] = useState<Record<string, TaskSource>>({});
   const [folderPicker, setFolderPicker] = useState<"source" | "target">();
+  const [githubPicker, setGithubPicker] = useState(false); // wave1-B5: "Import from GitHub" once an App is connected
+  const githubConnected = useGitHubConnected();
   const [targetId, setTargetId] = useState("");
   const [targetBranch, setTargetBranch] = useState("");
   const [enableRkp, setEnableRkp] = useState(false);
@@ -212,6 +215,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               {!available.length && <Empty>
                 <span>No repositories yet.</span>
                 <Btn small onClick={() => setFolderPicker("source")}>Add a folder</Btn>
+                {githubConnected && <Btn small onClick={() => setGithubPicker(true)}>Import from GitHub</Btn>}
                 <Btn small onClick={bootstrap} busy={busy === "Load conformance fixtures"}>Use sample repositories</Btn>
               </Empty>}
               {shown.map(r => (
@@ -220,8 +224,10 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               ))}
               {available.length > 0 && !shown.length && <span className="dim">No repository matches “{filter}”.</span>}
             </div>
-            {available.length > 0 && <div><Btn small kind="ghost" onClick={() => setFolderPicker(folderPicker === "source" ? undefined : "source")}>Add a folder…</Btn></div>}
+            {available.length > 0 && <div className="row gap"><Btn small kind="ghost" onClick={() => setFolderPicker(folderPicker === "source" ? undefined : "source")}>Add a folder…</Btn>
+              {githubConnected && <Btn small kind="ghost" onClick={() => setGithubPicker(!githubPicker)}>Import from GitHub…</Btn>}</div>}
             {folderPicker === "source" && <LocalFolderPicker purpose="source" attach={attach} close={() => setFolderPicker(undefined)} projectId={projectId || undefined} />}
+            {githubPicker && <GitHubImportPicker projectId={projectId || undefined} attach={repo => { setGithubPicker(false); attach(repo); }} close={() => setGithubPicker(false)} />}
           </div>
         </Field>
 

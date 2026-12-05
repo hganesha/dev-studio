@@ -48,6 +48,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
   await registerEnvironmentRoutes(app, p);
+  await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
 
   // ── overview ──
   app.get("/api/overview", wrap(async () => {

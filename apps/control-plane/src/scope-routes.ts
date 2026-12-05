@@ -49,6 +49,8 @@ function scopeChecks(p: Platform): ScopeChecks {
   const S = () => p.store.state;
   const list = (value: unknown) => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
   const prefix = (url: string, base: string) => url === base || url.startsWith(base + "/");
+  /** Delivery branches carry the task ID in lower case; this finds the task it names (or returns the input, which matches none). */
+  const initiativeIdOf = (id: string) => S().initiatives[id] ? id : Object.keys(S().initiatives).find(key => key.toLowerCase() === id.toLowerCase()) ?? id;
   return {
     resourceScopes(request: FastifyRequest) {
       const url = request.routeOptions.url ?? "";
@@ -85,7 +87,12 @@ function scopeChecks(p: Platform): ScopeChecks {
         for (const id of list(body.repositoryIds)) out.push(of.repository(id));
         if (body.projectId) out.push(of.project(String(body.projectId)));
       } else if (url === "/api/repositories/register" && body.projectId) out.push(of.project(String(body.projectId)));
-      else if (url === "/api/projects" && request.method === "POST") {
+      else if (url === "/api/github/operations" && query.initiativeId) out.push(of.initiative(initiativeIdOf(String(query.initiativeId))));
+      else if (url === "/api/github/import") {
+        // wave1-B5: an import lands in a workspace and, from Work, in a project
+        if (body.projectId) out.push(of.project(String(body.projectId)));
+        if (body.studioWorkspaceId) out.push(of.workspace(String(body.studioWorkspaceId)));
+      } else if (url === "/api/projects" && request.method === "POST") {
         out.push(of.workspace(body.studioWorkspaceId ?? DEFAULT_STUDIO_WORKSPACE_ID));
         for (const id of list(body.repositoryIds)) out.push(of.repository(id));
       }
@@ -128,6 +135,13 @@ function scopeChecks(p: Platform): ScopeChecks {
           return { ...payload, usage: kept };
         }
         case "/api/studio-workspaces": return keep<{ id: string }>(payload, w => of.workspace(w.id));
+        // wave1-B5: bindings follow their Studio repository; the write journal follows the task whose delivery branch it wrote
+        case "/api/github/bindings": return keep<{ repositoryId: string }>(payload, b => of.repository(b.repositoryId));
+        case "/api/github/connections": {
+          const bindings = (payload as { bindings?: unknown }).bindings;
+          return Array.isArray(bindings) ? { ...payload, bindings: keep<{ repositoryId: string }>(bindings, b => of.repository(b.repositoryId)) } : payload;
+        }
+        case "/api/github/operations": return keep<{ branch: string }>(payload, op => of.initiative(initiativeIdOf(op.branch.replace(/^devstudio\/delivery\//, ""))));
         case "/api/projects": return Array.isArray(payload) ? (payload as { id: string }[]).filter(item => visible(of.project(item.id))) : payload;
         default: return payload;
       }
