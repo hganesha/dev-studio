@@ -212,7 +212,8 @@ test("a stale write is rejected with the current value, and a policy lock holds 
     const effective = (await call("GET", "/api/effective-settings?projectId=beta")).body.settings.decompose;
     assert.deepEqual([effective.value, effective.source, effective.lock.scope, effective.lock.reason], [false, "workspace", "workspace", "Plans are reviewed as one step"]);
     const task = await call("POST", "/api/initiatives", { title: "Split me", objective: "Split me", repositoryIds: [repo.id], workflow: "feature", projectId: "beta", decompose: true });
-    assert.equal(task.status, 400);
+    assert.equal(task.status, 423, "a policy lock keeps its status and body through the task routes");
+    assert.equal(task.body.code, "policy-locked");
     assert.match(task.body.error, /Policy locked/);
     // a repository in the project, not in the request's project, is refused
     assert.equal((await call("POST", "/api/projects", { id: "empty", name: "Empty" })).status, 201);
@@ -222,6 +223,32 @@ test("a stale write is rejected with the current value, and a policy lock holds 
     // projects with tasks are kept; the default project cannot be removed
     assert.equal((await call("DELETE", "/api/projects/default")).status, 409);
     assert.equal((await call("DELETE", "/api/projects/empty")).status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a policy-locked model tier holds against runner and environment defaults", async () => {
+  const studio = await createPlatform({ dataDir: join(DATA, "tier-lock"), reconcile: false });
+  const [repo] = await studio.bootstrapFixtures(["node-service"]);
+  const { app, call } = await serve(studio);
+  try {
+    studio.store.mutate(s => { s.settings.runnerModelTiers = { "runner-1": { fixture: { medium: { model: "runner-model" } } } }; });
+    const task = (await call("POST", "/api/initiatives", { title: "Tiers", objective: "Tiers", repositoryIds: [repo.id], workflow: "feature" })).body;
+    const run = (id: string) => {
+      const ex: any = { id: "EX-tier", initiativeId: id, harness: "fixture" };
+      const wp: any = { spec: { complexity: { level: "medium" }, execution: {} } };
+      const copy = (studio.engine as any).withModelTier(ex, wp, {}, {}, { runnerId: "runner-1" });
+      return { model: copy.spec.execution.model, source: ex.modelTier.source };
+    };
+    // unlocked: the runner's default wins over the workspace's table, as before scopes existed
+    const workspace = (await call("GET", "/api/scopes/workspace/default/settings")).body;
+    assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: workspace.revision, set: { modelTiers: { fixture: { medium: { model: "policy-model" } } } } })).status, 200);
+    assert.deepEqual(run(task.id), { model: "runner-model", source: "runner" });
+    // locked: nothing narrower changes it, the runner included
+    const again = (await call("GET", "/api/scopes/workspace/default/settings")).body;
+    assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: again.revision, lock: { modelTiers: "Approved models only" } })).status, 200);
+    assert.deepEqual(run(task.id), { model: "policy-model", source: "workspace" });
   } finally {
     await app.close();
   }

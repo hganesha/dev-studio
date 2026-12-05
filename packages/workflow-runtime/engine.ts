@@ -48,7 +48,7 @@ export interface EngineDeps {
   /** Prompt revisions (the Studio overlay); the seeds in git when absent. */
   prompts?: PromptResolver;
   // wave1-B: the tier table a task inherits from its repository, project and Studio workspace (apps/control-plane/src/scope.ts)
-  scopedTiers?: (initiativeId: string) => { table: ModelTierTable;
+  scopedTiers?: (initiativeId: string) => { table: ModelTierTable; locked?: boolean;
     sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
 }
 
@@ -285,10 +285,11 @@ export class WorkflowEngine {
     const tier = opts.tier ?? wp.spec.complexity?.level ?? "medium";
     const settings = this.d.store.state.settings ?? {};
     const environment = placement?.environmentId ? settings.environments?.[placement.environmentId] : undefined;
-    const layers: TierLayer[] = placement ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
-      ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
-    // wave1-B: the task's scoped table stands in for the Settings table (it already includes it); runner and environment defaults still win
+    // wave1-B: the task's scoped table stands in for the Settings table (it already includes it); runner and environment defaults
+    // still win, unless a policy locks the model tiers, in which case nothing narrower may change them
     const scoped = this.d.scopedTiers?.(ex.initiativeId);
+    const layers: TierLayer[] = placement && !scoped?.locked ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
+      ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
     const choice = resolveTierAt(scoped?.table ?? settings.modelTiers, layers, ex.harness, tier, pinned);
     const from = choice.source === "table" ? scoped?.sourceOf(ex.harness, tier) : undefined; // wave1-B
     this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),

@@ -11,6 +11,7 @@ import { attentionList, deliveryView, summarizeAll, summarizeInitiative } from "
 import { registerPromptRoutes } from "./prompt-routes.ts";
 import { registerEnvironmentRoutes } from "./environment-routes.ts";
 import { registerScopeRoutes } from "./scope-routes.ts";
+import { ScopeError } from "./scope.ts";
 import { registerSkillRoutes } from "./skill-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
@@ -40,7 +41,9 @@ function validateRunner(r: RunnerRegistration) {
   }
 }
 
-const err = (reply: FastifyReply, e: any, code = 400) => reply.code(code).send({ error: e?.message ?? String(e) });
+// a ScopeError keeps its status and body (404 unknown project, 409 stale revision, 423 policy locked with the lock)
+const err = (reply: FastifyReply, e: any, code = 400) => e instanceof ScopeError
+  ? reply.code(e.status).send({ error: e.message, ...e.body }) : reply.code(code).send({ error: e?.message ?? String(e) });
 
 /** Control plane APIs (§36). Long-running operations return identifiers with asynchronous status. */
 export async function registerRoutes(app: FastifyInstance, p: Platform) {
@@ -115,7 +118,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   // ── initiatives & plans ──
   app.get("/api/initiatives", async () => Object.values(S().initiatives).reverse());
   app.post("/api/initiatives", wrap(async (req) => p.createInitiative(req.body.title, req.body.objective ?? req.body.title,
-    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose, req.body.projectId)));
+    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose, req.body.projectId, req.studioIdentity)));
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id, { planningVariant: req.body?.planningVariant })
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));

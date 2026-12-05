@@ -148,14 +148,21 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
    * The project a new task belongs to: the one requested (its repositories must all be members), else the first project,
    * default first, that holds every repository of the task, else the default project.
    */
-  function projectForTask(repositoryIds: string[], requested?: unknown): string {
+  /**
+   * `visible` limits the choice to projects the creator can see (a restricted identity), so a new task never lands in a
+   * workspace its creator cannot read; with none visible the task is refused.
+   */
+  function projectForTask(repositoryIds: string[], requested?: unknown, visible: (projectId: string) => boolean = () => true): string {
     if (requested !== undefined && requested !== null && requested !== "") {
       const chosen = project(String(requested));
       const outside = repositoryIds.filter(id => !chosen.repositoryIds.includes(id));
       if (outside.length) throw new ScopeError(`${outside.map(id => S().repositories[id]?.name ?? id).join(", ")} ${outside.length === 1 ? "is" : "are"} not in project ${chosen.name}`, 400);
       return chosen.id;
     }
-    return listProjects().find(p => repositoryIds.every(id => p.repositoryIds.includes(id)))?.id ?? DEFAULT_PROJECT_ID;
+    const found = listProjects().find(p => visible(p.id) && repositoryIds.every(id => p.repositoryIds.includes(id)))?.id;
+    if (found) return found;
+    if (!visible(DEFAULT_PROJECT_ID)) throw new ScopeError("choose a project you can see that holds every repository of this task", 400);
+    return DEFAULT_PROJECT_ID;
   }
 
   // ───────── resolution ─────────
@@ -246,7 +253,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
    * The model tier table for a task's repositories, project and workspace over the installation table, and which scope
    * named each tier (for the attempt's record). The engine layers a runner's and an environment's own defaults over it.
    */
-  function tierTableFor(initiativeId: string): { table: ModelTierTable; sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined {
+  function tierTableFor(initiativeId: string): { table: ModelTierTable; locked: boolean; sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined {
     if (!S().initiatives[initiativeId]) return undefined;
     const all = layers({ initiativeId }).layers;
     const resolved = resolveKey("modelTiers", all);
@@ -254,6 +261,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const usable = all.slice(from);
     return {
       table: resolved.value as ModelTierTable,
+      locked: !!resolved.lock,
       sourceOf(harness, level) {
         const layer = usable.find(l => l.defaults.modelTiers?.[harness]?.[level]);
         return layer && (layer.scope === "repository" || layer.scope === "project" || layer.scope === "workspace") ? { source: layer.scope, id: layer.id } : undefined;

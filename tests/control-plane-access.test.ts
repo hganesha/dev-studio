@@ -132,3 +132,25 @@ test("Studio workspace checks: a viewer cannot operate, and another workspace ca
     await app.close();
   }
 });
+
+test("a task created without a project lands in a project its creator can see", async () => {
+  const p = await createPlatform({ dataDir: join(DATA, "scoped-create"), reconcile: false });
+  const [repo] = await p.bootstrapFixtures(["node-service"]);
+  // the repository sits in the default project (as after migration) and in team A's project
+  p.scope.createWorkspace({ id: "team-a", name: "Team A" }, "admin");
+  p.scope.createProject({ id: "pa", name: "Team A project", studioWorkspaceId: "team-a", repositoryIds: [repo.id] }, "admin");
+  const app = Fastify();
+  installAccess(app, parseCredentials([...identities, { id: "team-a-operator", role: "operator", workspaces: ["team-a"], token: token("team-a-operator") }], "https://studio.test"));
+  await registerRoutes(app, p);
+  try {
+    const created = await app.inject({ method: "POST", url: "/api/initiatives", headers: bearer("team-a-operator"), payload: { title: "Mine", objective: "Mine", repositoryIds: [repo.id], workflow: "feature" } });
+    assert.equal(created.statusCode, 200, created.body);
+    assert.equal(created.json().projectId, "pa", "not the default project, which this operator cannot see");
+    assert.equal((await app.inject({ url: `/api/initiatives/${created.json().id}/summary`, headers: bearer("team-a-operator") })).statusCode, 200, "the creator can read their own task");
+    // someone who sees everything still gets the first project holding the repository, default first
+    const open = await app.inject({ method: "POST", url: "/api/initiatives", headers: bearer("operator"), payload: { title: "Any", objective: "Any", repositoryIds: [repo.id], workflow: "feature" } });
+    assert.equal(open.json().projectId, "default");
+  } finally {
+    await app.close();
+  }
+});

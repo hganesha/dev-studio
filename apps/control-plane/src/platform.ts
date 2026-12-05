@@ -46,6 +46,7 @@ import { tokenVariable } from "../../../packages/integration-engine/registry.ts"
 import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
 import { createScopeService } from "./scope.ts";
+import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
@@ -229,7 +230,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
 
   // ───────── planning ─────────
   async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
-      rkpOptions?: RkpOptions | null, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean, requestedProject?: unknown) {
+      rkpOptions?: RkpOptions | null, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean, requestedProject?: unknown, creator?: Identity) {
     if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
     if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
     if (decompose !== undefined && typeof decompose !== "boolean") throw new Error("decompose must be true or false");
@@ -244,7 +245,7 @@ export async function createPlatform(opts: { dataDir?: string; reconcile?: boole
     if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
       throw new Error("verification inputs must reference repositories in this initiative");
     }
-    const projectId = scope.projectForTask(repositoryIds, requestedProject);
+    const projectId = scope.projectForTask(repositoryIds, requestedProject, id => canSee(creator, scope.scopesOf.project(id)));
     const choices = { projectId, repositoryIds: [...new Set(repositoryIds)] };
     scope.assertTaskChoice(choices, "decompose", decompose);
     scope.assertTaskChoice(choices, "rkp", rkp);
