@@ -280,7 +280,9 @@ export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<Complexity
  */
 export type ModelTierSource = "package" | "runner" | "environment" | "table"
   /** wave1-B: the table came from the task's repository, project or Studio workspace defaults (scoped settings) */
-  | "repository" | "project" | "workspace";
+  | "repository" | "project" | "workspace"
+  /** wave2-B2: the tier table of the execution profile the plan was made with */
+  | "profile";
 
 /**
  * A named place where work runs: one runtime, optionally narrowed to one runner pool. A step lands in the environment that
@@ -346,6 +348,8 @@ export interface Initiative {
   planId?: string;
   /** The project this task belongs to. Records made before projects existed have none and resolve to `DEFAULT_PROJECT_ID`. */
   projectId?: string;
+  /** wave2-B2: an execution profile chosen for this task, over its project's and workspace's defaults */
+  executionProfile?: string;
 }
 
 // ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────
@@ -362,6 +366,7 @@ export const DEFAULT_PROJECT_ID = "default";
 export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose",
   "harnessIntegrations", // wave2-B3
   "skillProfile", // wave2-B4
+  "executionProfile", // wave2-B2
 ] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
@@ -379,6 +384,8 @@ export interface ScopedDefaults {
   // wave2-B4
   /** ordered domain skills a project's or repository's change steps lock after their workflow skill (set at project or repository scope) */
   skillProfile?: SkillProfileEntry[];
+  /** wave2-B2: the ID of an execution profile in the scope's Studio workspace */
+  executionProfile?: string;
 }
 // wave2-B3
 export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
@@ -487,6 +494,8 @@ export interface ExecutionPlan {
   planningArtifacts?: { prompt: string; reply?: string };
   /** The named planning-prompt variant chosen on Analyse & plan, when not the active revision (docs/prompt-plan.md §4.5). */
   promptVariant?: string;
+  /** wave2-B2: the execution profile the plan was made with, pinned. The approved digest covers it only when present. */
+  executionProfile?: PlanExecutionProfile;
 }
 
 /** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */
@@ -1083,7 +1092,7 @@ export interface ExecutionAttempt {
   steering: string[];
   queuedSteering?: string[];
   // wave2-B3: the scope that chose this attempt's integration setting, and each steering choice with who made it
-  integrationSetting?: { source: SettingScope; sourceId?: string };
+  integrationSetting?: { source: SettingScope | "profile"; sourceId?: string };
   steeringChoices?: SteeringChoice[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel;
     /** the task-brief variant chosen in the Dispatch options (docs/prompt-plan.md §4.5), and the revision it named then */
@@ -1411,3 +1420,60 @@ export const EVENT_CATALOG = [
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
   "project.created", "project.updated", "project.deleted", "settings.scope.updated",
 ] as const;
+
+// ───────── Model connections and execution profiles (wave2-B2; docs/runtime-expansion-plan.md Phase 2) ─────────
+export const MODEL_PROVIDERS = ["anthropic", "openai"] as const;
+export type ModelProvider = typeof MODEL_PROVIDERS[number];
+/**
+ * A model provider account that runs in a Studio workspace can be bound to. It holds no secret: the key lives in the secret
+ * store under this connection's ID (`model-provider-key`), and only whether it is set is ever shown.
+ */
+export interface ModelConnection {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  provider: ModelProvider;
+  /** an https address to use instead of the provider's public API, such as a company gateway */
+  baseUrl?: string;
+  /** the hosts a run bound to this connection may reach through the Docker model proxy */
+  hosts: string[];
+  state: "active" | "revoked";
+  /** the last probe: when, whether the provider accepted the key, and the models it listed */
+  probe?: { at: string; ok: boolean; models: string[]; detail: string };
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+/** A named way to run work: the harness, which of its integrations, the model connection and the tier table. */
+export interface ExecutionProfile {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  harness: HarnessId;
+  integration: "auto" | HarnessIntegrationId;
+  /** absent: the harness uses the credential configured on its runner, as before profiles */
+  connectionId?: string;
+  /** a tier table layer for this profile's harness, over the task's scoped table */
+  modelTiers?: ModelTierTable;
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+/** What a plan pins of its execution profile: the route its steps run on, whatever later edits change. */
+export interface PlanExecutionProfile {
+  id: string;
+  revision: number;
+  name: string;
+  harness: HarnessId;
+  integration: "auto" | HarnessIntegrationId;
+  connectionId?: string;
+  modelTiers?: ModelTierTable;
+  /** where the profile choice came from: the task, a repository, the project, the workspace or the installation */
+  source: SettingScope;
+}

@@ -208,6 +208,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await at("settings/model-tiers", /#\/settings\/agents$/);
     await see(page.getByText(/Each step is rated low, medium or high/));
     await see(page.getByText("What each agent can do"));
+    await see(page.getByRole("heading", { name: "Execution profiles", exact: true })); // wave2-B2
     await at(`settings/repositories?id=${ini.repositoryIds[0]}`, new RegExp(`#/settings/projects\\?id=${ini.repositoryIds[0]}$`));
     await at("repositories", /#\/settings\/projects/);
     const tab = (name: string) => page.locator(".settings-head").getByRole("button", { name, exact: true });
@@ -215,6 +216,8 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     for (const label of ["Prompts", "Agents", "Environments", "Registry and scanners", "Connections", "Governance"]) await see(tab(label));
     await tab("Connections").click();
     await see(page.getByText("Register a GitHub App", { exact: true }));
+    await see(page.getByRole("heading", { name: "Model providers", exact: true })); // wave2-B2
+    await see(page.getByText("Add a model connection", { exact: true }));
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });

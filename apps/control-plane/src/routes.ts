@@ -54,6 +54,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
   await registerEnvironmentRoutes(app, p);
   await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
+  await (await import("./model-routes.ts")).registerModelRoutes(app, p); // wave2-B2: model connections and execution profiles
 
   app.get("/api/settings/personal-github", async () => p.githubSettings());
   app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));

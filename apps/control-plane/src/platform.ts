@@ -29,7 +29,7 @@ import { IntegrationEngine } from "../../../packages/integration-engine/integrat
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
 import { HarnessPlanProposer, type PlanProposer } from "../../../packages/planning-engine/plan-proposer.ts";
-import { DEFAULT_MODEL_TIERS, TIER_SUPPORT, effectiveTierTable, isComplexity, resolveTier, validateTierTable } from "../../../packages/planning-engine/model-tiers.ts";
+import { DEFAULT_MODEL_TIERS, TIER_SUPPORT, effectiveTierTable, isComplexity, resolveTier, validateTierTable, withProfileTiers } from "../../../packages/planning-engine/model-tiers.ts";
 import { scanRepository } from "../../../packages/repository-intelligence/scanner.ts";
 import { createSnapshot } from "../../../packages/repository-intelligence/snapshot.ts";
 import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
@@ -50,6 +50,7 @@ import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
 import { createScopeService } from "./scope.ts";
 import { HARNESS_IDS } from "./harness-integrations.ts"; // wave2-B3
+import { createModelConnectionService } from "./model-connections.ts"; // wave2-B2
 import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
@@ -65,7 +66,9 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
   secretKinds?: Record<string, SecretKind>;
   /** wave1-B5: GitHub's REST API and git by default; tests pass fixture HTTP and Git transports (no live GitHub) */
-  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number } } = {}) {
+  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number };
+  /** wave2-B2: the model providers' APIs for connection probes; tests pass a fixture fetcher (no live provider calls) */
+  modelFetcher?: typeof fetch } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -80,6 +83,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   // Studio workspaces, projects and scoped settings (wave 1, B2)
   const scope = createScopeService({ store, ledger, prompts, skills: id => registry.skill(id) /* wave2-B4 */,
     harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
+  // wave2-B2: model connections (keys in the secret store) and execution profiles
+  const models = createModelConnectionService({ store, ledger, secrets, scope, fetcher: opts.modelFetcher });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -155,7 +160,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     scopedTiers: id => scope.tierTableFor(id),
-    harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness) }); // wave2-B3
+    harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3
+    modelRoute: { check: pinned => models.route(pinned), preflight: (pinned, runtime, integrationId) => models.preflight(pinned, runtime, integrationId) } }); // wave2-B2
   const personal = new PersonalGitHub();
   const githubSelection = () => {
     const account = store.state.settings?.personalGitHubAccount;
@@ -322,6 +328,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   async function planInitiative(initiativeId: string, by?: string, opts: { planningVariant?: string } = {}) {
     const stored = store.state.initiatives[initiativeId]; if (!stored) throw new Error("unknown initiative");
     const ini = scopedInitiative(stored);
+    models.planProfile(initiativeId); // wave2-B2: a profile that no longer resolves is refused before any planning work
     const explicit = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
     if (explicit && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
     if (explicit) scope.assertTaskChoice({ initiativeId }, "planningVariant", explicit);
@@ -417,6 +424,13 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   function publishPlan(ini: Initiative, proposed: Parameters<typeof finalizePlan>[0], by?: string) {
     const prev = Object.values(store.state.plans).filter(p => p.initiativeId === ini.id);
     const plan = finalizePlan(proposed, prev.length + 1);
+    // wave2-B2: a task with an effective execution profile pins it on the plan, and its steps run on the profile's harness.
+    // Without one, the plan carries no profile field and routes (and digests) exactly as before profiles.
+    const pinned = models.planProfile(ini.id);
+    if (pinned) {
+      plan.executionProfile = pinned;
+      for (const work of plan.packages) work.spec.execution.preferredHarness = pinned.harness;
+    }
     store.mutate((s) => {
       s.plans[plan.id] = plan; ini.planId = plan.id; ini.status = "planned";
       for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)] = { state: "Planned", planId: plan.id, history: [{ at: nowIso(), to: "Planned" }] };
@@ -564,7 +578,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   /** What each step's agent would run with on its planned harness, for the plan view. */
   function plannedTiers(planId: string) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
-    const table = effectiveTierTable(scope.tierTableFor(plan.initiativeId)?.table ?? store.state.settings?.modelTiers);
+    const scoped = scope.tierTableFor(plan.initiativeId);
+    const table = effectiveTierTable(withProfileTiers(scoped?.table ?? store.state.settings?.modelTiers, scoped?.locked ? undefined : plan.executionProfile?.modelTiers)); // wave2-B2
     return Object.fromEntries(plan.packages.map(w => [w.metadata.id, { harness: w.spec.execution.preferredHarness,
       ...resolveTier(table, w.spec.execution.preferredHarness, w.spec.complexity?.level ?? "medium", { model: w.spec.execution.model, effort: w.spec.execution.effort }) }]));
   }
@@ -719,7 +734,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => clearInterval(hb), githubSettings, selectGitHub,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),

@@ -86,6 +86,13 @@ const LABELS: Record<string, string> = {
   "project.updated": "Project changed",
   "project.deleted": "Project removed",
   "settings.scope.updated": "Defaults changed",
+  // wave2-B2
+  "model.connection.created": "Model connection added",
+  "model.connection.key_replaced": "Model provider key replaced",
+  "model.connection.probed": "Model connection tested",
+  "model.connection.revoked": "Model connection revoked",
+  "execution.profile.saved": "Execution profile saved",
+  "execution.profile.deleted": "Execution profile removed",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */

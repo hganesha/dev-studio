@@ -189,7 +189,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const ws = workspace(proj ? proj.studioWorkspaceId : (target as { studioWorkspaceId: string }).studioWorkspaceId);
     const out: Layer[] = [];
     if (ini) {
-      const task: ScopedDefaults = { ...(ini.decompose !== undefined && { decompose: ini.decompose }), ...(ini.rkp !== undefined && { rkp: ini.rkp }) };
+      const task: ScopedDefaults = { ...(ini.decompose !== undefined && { decompose: ini.decompose }), ...(ini.rkp !== undefined && { rkp: ini.rkp }),
+        ...(ini.executionProfile !== undefined && { executionProfile: ini.executionProfile }) }; // wave2-B2
       out.push({ scope: "task", id: ini.id, defaults: task, revision: `task:${ini.id}` });
     }
     for (const id of repositoryIds) {
@@ -304,7 +305,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const scope = settableScope(scopeName);
     return { scope, id: scope === "installation" ? "installation" : id, ...record(scope, id) };
   }
-  function checkValue(key: ScopedSettingKey, raw: unknown): unknown {
+  function checkValue(key: ScopedSettingKey, raw: unknown, workspaceOfScope?: () => string | undefined): unknown {
     switch (key) {
       case "planningVariant": case "briefVariant": {
         if (typeof raw !== "string" || !raw.trim()) throw new ScopeError(`${key} names a prompt variant`, 400);
@@ -318,7 +319,29 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       case "harnessIntegrations": try { return validateHarnessIntegrations(raw); } catch (e: any) { throw new ScopeError(e.message, 400); } // wave2-B3
       case "skillProfile": // wave2-B4
         try { return validateSkillProfile(raw, id => d.skills?.(id)); } catch (e: any) { throw new ScopeError(e.message, 400); }
+      case "executionProfile": return checkProfileChoice(raw, workspaceOfScope?.(), "executionProfile"); // wave2-B2
     }
+  }
+  // wave2-B2: an execution profile choice names a profile of the same Studio workspace (any workspace for the installation
+  // or a repository, which can sit in several; a task resolving to another workspace's profile is refused at planning)
+  function checkProfileChoice(raw: unknown, studioWorkspaceId: string | undefined, what: string): string {
+    if (typeof raw !== "string" || !raw.trim()) throw new ScopeError(`${what} names an execution profile`, 400);
+    const found = S().executionProfiles?.[raw.trim()];
+    if (!found) throw new ScopeError(`unknown execution profile ${raw.trim()}`, 400);
+    if (studioWorkspaceId && found.studioWorkspaceId !== studioWorkspaceId) throw new ScopeError(`execution profile ${found.name} belongs to another Studio workspace`, 400);
+    return found.id;
+  }
+  /** wave2-B2: a task's explicit profile choice (or null to inherit again), before its plan is approved; a lock answers 423. */
+  function chooseTaskProfile(initiativeId: string, raw: unknown, by: string) {
+    const ini = S().initiatives[initiativeId];
+    if (!ini) throw new ScopeError("unknown initiative", 404);
+    if (ini.status !== "draft" && ini.status !== "planned") throw new ScopeError("Choose the execution profile before the plan is approved. Make a new plan to change it.", 409);
+    const chosen = raw === null || raw === undefined || raw === "" ? undefined : checkProfileChoice(raw, workspaceOfTask(ini), "the task's choice");
+    if (chosen) assertTaskChoice({ initiativeId }, "executionProfile", chosen);
+    d.store.mutate(() => { if (chosen) ini.executionProfile = chosen; else delete ini.executionProfile; });
+    d.ledger.emitEvent({ eventType: "settings.scope.updated", initiativeId, actor: { type: "human", identity: by },
+      payload: { scope: "task", id: initiativeId, set: chosen ? ["executionProfile"] : [], clear: chosen ? [] : ["executionProfile"] } });
+    return value({ initiativeId }, "executionProfile");
   }
   /** The locks of every scope broader than `scope` for this record, by key. */
   function broaderLocks(scope: SettableScope, id: string): Partial<Record<ScopedSettingKey, SettingLock & { scope: SettingScope }>> {
@@ -362,7 +385,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       if (found) throw new ScopeError(`Policy locked: ${key} is set by the ${found.scope} (${found.reason})`, 423, { code: "policy-locked", lock: found });
     }
     const next: ScopedDefaults = { ...current.defaults };
-    for (const [key, raw] of Object.entries(set) as [ScopedSettingKey, unknown][]) (next as Record<string, unknown>)[key] = checkValue(key, raw);
+    const workspaceOfScope = () => scope === "workspace" ? id : scope === "project" ? project(id).studioWorkspaceId : undefined; // wave2-B2
+    for (const [key, raw] of Object.entries(set) as [ScopedSettingKey, unknown][]) (next as Record<string, unknown>)[key] = checkValue(key, raw, workspaceOfScope);
     for (const key of clear as ScopedSettingKey[]) delete next[key];
     const locks = { ...current.locks };
     for (const [key, reason] of Object.entries(lock) as [ScopedSettingKey, unknown][]) {
@@ -446,6 +470,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     projectIdOf, workspaceOfTask, listProjects, project, workspace, createWorkspace, createProject, updateProject, deleteProject, adoptRepository, projectForTask,
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
     harnessSettingsFor, // wave2-B3
+    chooseTaskProfile, // wave2-B2
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },
     eventVisible,

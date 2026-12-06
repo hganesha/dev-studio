@@ -7,6 +7,7 @@ import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } fr
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { PlanRevisions } from "./PromptVariants";
 import { StepSkills } from "./StepSkills";
+import { PlanProfile } from "./ExecutionProfiles"; // wave2-B2
 
 export interface Overrides { network?: string; runnerId?: string; harness?: string; briefVariant?: string }
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
@@ -255,6 +256,7 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
           </li>)}
         </ol>
       </Disclosure>}
+      <PlanProfile plan={plan} initiativeId={summary.initiativeId} /> {/* wave2-B2 */}
       <Disclosure summary="Technical details">
         <div className="row gap wrap" style={{ marginBottom: 12 }}>
           <span className="chip">Planner: {plan.planner}</span><span className="chip">Revision {plan.revision}</span>
