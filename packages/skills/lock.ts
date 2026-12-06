@@ -1,7 +1,7 @@
 import { digestOf } from "../common/canonical.ts";
 import type { HarnessId, WorkPackage, SkillBinding, SkillBindingCandidate, SkillBindingPolicy, SkillBundle, SkillEvidence, SkillLockEntry, SkillSpec, HarnessIntegrationId } from "../contracts/index.ts";
 import { BundleError, loadBundle, snapshotFor, type LoadedBundle, type SnapshotStore } from "./bundles.ts";
-import { discoveryPath } from "./discovery.ts";
+import { discoveryPath, discoveryVersionGap } from "./discovery.ts";
 
 export const BINDING_POLICIES: SkillBindingPolicy[] = ["native-required", "brief-fallback-allowed"];
 export const DEFAULT_BINDING_POLICY: SkillBindingPolicy = "brief-fallback-allowed";
@@ -38,6 +38,8 @@ export interface ResolveInput {
   integrationId: HarnessIntegrationId;
   /** known once the attempt is placed; before that the runner check is skipped */
   runner?: { runnerId: string; remote: boolean; runtime: string };
+  /** wave2-B4: the harness version discovery reported; integrations with a minimum version need it */
+  harnessVersion?: string;
 }
 
 /**
@@ -68,6 +70,8 @@ export function resolveSkill(i: ResolveInput): SkillEvidence["resolution"] {
     }
     const path = b.stagedPath ?? discoveryPath(b.integrationId, b.nativeName ?? i.bundle.id);
     if (!path) { add("unavailable", `${b.integrationId} has no certified skill discovery path`); continue; }
+    const gap = discoveryVersionGap(b.integrationId, i.harnessVersion); // wave2-B4
+    if (gap) { add("downgraded", gap); continue; }
     if (i.bundle.proposedBehaviour.length) {
       add("downgraded", `SKILL.md proposes ${i.bundle.proposedBehaviour.map(p => p.field).join(", ")}, which execution policy has not accepted`); continue;
     }

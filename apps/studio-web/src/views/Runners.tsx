@@ -2,7 +2,8 @@ import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
 import { ago, Badge, Bar, Card, Disclosure, Field, Glance, Loading, Page, plural, Stat, Table, Verdict } from "../ui";
-import { runnerCounts } from "../runnerReadiness";
+import { runnerCounts, runnerEligibility, smallestWorkload } from "../runnerReadiness";
+import { EligibilityBadge } from "../Eligibility";
 
 function Usage({ r }: { r: any }) {
   return <div className="usage">
@@ -11,15 +12,16 @@ function Usage({ r }: { r: any }) {
   </div>;
 }
 
-function RunnerTable({ rows }: { rows: any[] }) {
+function RunnerTable({ rows, smallest }: { rows: any[]; smallest?: { cpu: number; memoryGB: number } }) {
   return <div className="tbl-fit"><Table rows={rows} empty="None." cols={[
     { k: "runnerId", h: "Runner", r: (r) => <><b className="nowrap">{r.runnerId}</b><div className="sub">{r.declaredOnly ? "Declared, not connected" : `Connected · seen ${ago(r.lastHeartbeat)}`}{r.costPerHour != null ? ` · ${"$"}${r.costPerHour.toFixed(2)}/h` : ""}</div></> },
-    { k: "status", h: "Status", r: (r) => <Badge>{r.status}</Badge> },
+    // wave2-B5: one eligibility word from what the scheduler checks, with the reason under it
+    { k: "status", h: "Can it run?", r: (r) => { const v = runnerEligibility(r, smallest); return <><EligibilityBadge verdict={v} /><div className="sub">{v.reason}</div></>; } },
     { k: "rt", h: "Runs on", r: (r) => <>{r.runtimes.join(", ")}<div className="sub" title={r.securityProfiles.join(", ")}>{r.platform.os}-{r.platform.architecture}{r.hardwareCapabilities?.length ? " · " + r.hardwareCapabilities.join(", ") : ""}</div></> },
     { k: "use", h: "In use", r: (r) => <Usage r={r} /> }]} /></div>;
 }
 
-export function Runners() {
+export function Runners({ q = {} }: { q?: Record<string, string> }) {
   const [d] = useApi<any>("/runners", { poll: 5000 });
   const [inp, setInp] = useState({ concurrentAgents: 20, cpuPerAgent: 4, memoryPerAgentGB: 8, vmCpu: 16, vmMemoryGB: 64, reservedPct: 20 });
   const [est, setEst] = useState<any>(null);
@@ -35,6 +37,10 @@ export function Runners() {
   const set = (k: keyof typeof inp) => (e: React.ChangeEvent<HTMLInputElement>) => { if (k === "cpuPerAgent" || k === "memoryPerAgentGB") setProf(null); setInp({ ...inp, [k]: Number(e.target.value) }); };
   const profiles = Object.entries(d?.profiles ?? {}).map(([id, p]: any) => ({ id, ...p }));
   const fits = est && est.agentsPerVM > 0 && est.vmsRequired != null;
+  const smallest = smallestWorkload(d?.profiles);
+  // wave2-B5: an attention link names one runner; it is pinned at the top with what it can do now and what to do about it
+  const linked = q.runner ? runners.find((r) => r.runnerId === q.runner) : undefined;
+  const linkedVerdict = linked && runnerEligibility(linked, smallest);
 
   return (
     <Page title="Runner Center" subtitle="Where agents can run, how much of it is in use, and a what-if for sizing.">
@@ -45,10 +51,18 @@ export function Runners() {
         { value: `${counts.reservedCpu} / ${counts.liveCpu}`, label: "vCPU reserved", title: "On connected runners only." },
         { value: activeLeases.length, label: activeLeases.length === 1 ? "run holds a lease" : "runs hold a lease" },
       ]} />
+      {q.runner && <Card title={`Runner ${q.runner}`} className="pinned">
+        {linkedVerdict ? <div className="stack" style={{ gap: 8 }}>
+          <div className="row gap wrap"><EligibilityBadge verdict={linkedVerdict} /><span>{linkedVerdict.reason}</span></div>
+          {linkedVerdict.state === "runner-offline" && <p className="dim" style={{ margin: 0 }}>Work placed on this runner waits until it is back. Restart its daemon with the command under Connect a runner, or cancel the waiting work and run it elsewhere.</p>}
+          {linkedVerdict.state === "needs-setup" && <p className="dim" style={{ margin: 0 }}>Fix the runner, then its next heartbeat makes it eligible again.</p>}
+          {linkedVerdict.state === "waiting-capacity" && <p className="dim" style={{ margin: 0 }}>Queued work starts as soon as an active lease below ends.</p>}
+        </div> : <p style={{ margin: 0 }}>This runner is no longer registered. Work placed on it cannot continue there: cancel it and run it elsewhere.</p>}
+      </Card>}
       <div className="grid g-side">
         <div className="stack">
           <Card title="Where agents can run" pad={false}>
-            <RunnerTable rows={live} />
+            <RunnerTable rows={live} smallest={smallest} />
           </Card>
           <Card title="Leases" extra={<span className="dim">{activeLeases.length} active</span>}>
             <Disclosure open={activeLeases.length > 0} summary={`${plural(leases.length, "lease")}. Each reserves runner capacity for one run.`}>
@@ -86,7 +100,7 @@ export function Runners() {
             </div>
             {declared.length > 0 && <Disclosure summary={`Planned capacity: ${plural(declared.length, "declared pool member")}`}>
               <p className="dim" style={{ marginTop: 0 }}>{declared.reduce((a, r) => a + r.capacity.cpu, 0)} vCPU configured in pools. Nothing is connected there yet, so none of it counts as ready.</p>
-              <RunnerTable rows={declared} />
+              <RunnerTable rows={declared} smallest={smallest} />
             </Disclosure>}
           </Card>
         </div>

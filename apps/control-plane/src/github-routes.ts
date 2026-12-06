@@ -17,7 +17,8 @@ export async function registerGitHubRoutes(app: FastifyInstance, p: Platform) {
     return typeof payload === "string" && held.length ? scrubSecrets(payload, held) : payload;
   });
 
-  app.get("/api/github/connections", wrap(async () => p.github.view()));
+  // wave2-B1: event health (webhooks received and refused, polling) beside each connection
+  app.get("/api/github/connections", wrap(async () => ({ ...p.github.view(), webhooks: p.githubCi.health() })));
   app.post("/api/github/connections", wrap(async (req) => p.github.register(req.body ?? {}, req.studioIdentity)));
   app.put("/api/github/connections/:id/secrets/:name", wrap(async (req) => p.github.setSecret(req.params.id, req.params.name, req.body?.value, req.studioIdentity)));
   app.post("/api/github/connections/:id/installations", wrap(async (req) => p.github.addInstallation(req.params.id, req.body?.installationId, req.studioIdentity)));
@@ -32,4 +33,17 @@ export async function registerGitHubRoutes(app: FastifyInstance, p: Platform) {
     return Object.values(p.store.state.githubOperations).filter(op => !initiative || op.branch === `devstudio/delivery/${initiative}`)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }));
+
+  // wave2-B1: CI and review visibility. The webhook itself is not a route here: it has its own ingress (github-webhook-ingress.ts).
+  const initiative = (id: string) => { if (!p.store.state.initiatives[id]) throw Object.assign(new Error("unknown task"), { status: 404 }); return id; };
+  app.get("/api/initiatives/:id/github-ci", wrap(async (req) => p.githubCi.timeline(initiative(req.params.id))));
+  app.post("/api/initiatives/:id/github-ci/refresh", wrap(async (req) => {
+    const results = await p.githubCi.pollInitiative(initiative(req.params.id));
+    return { results, timeline: p.githubCi.timeline(req.params.id) };
+  }));
+  app.get("/api/github/bindings/:id/detail", wrap(async (req) => p.githubCi.bindingDetail(req.params.id)));
+  // the inbox, newest first: what arrived and what Studio did with it (normalized facts only; never a payload)
+  app.get("/api/github/webhook-deliveries", wrap(async () => Object.values(p.store.state.githubWebhookInbox)
+    .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt)).slice(0, 200)
+    .map(({ facts, ...entry }) => ({ ...entry, headSha: facts.headSha, pullRequest: facts.pullRequest?.number ?? facts.review?.pullRequest }))));
 }

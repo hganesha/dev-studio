@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { ago, Badge, Btn, Card, Disclosure, Empty, Field, KV, Page, plural, Table } from "../ui";
 import type { GitHubAppConnection, GitHubInstallationRecord, RepositoryBinding } from "../../../../packages/contracts/index.ts";
+import { ModelProviders } from "./ModelProviders"; // wave2-B2
 
 /** What GET /api/github/connections returns. Never a key, a webhook secret or a token: only whether each secret is set. */
 export interface ConnectionsView {
@@ -12,7 +13,11 @@ export interface ConnectionsView {
   requiredPermissions: Record<string, string>;
   legacyTokenConfigured: boolean;
   credentials: { cached: number; minted: number };
+  // wave2-B1: event health per connection
+  webhooks?: Record<string, WebhookHealth>;
 }
+interface WebhookHealth { secretSet: boolean; received: number; processed: number; ignored: number; failed: number; waiting: number; lastDeliveryAt: string | null;
+  rejected: number; lastRejectedAt: string | null; lastPingAt: string | null; polling: { intervalMs: number; lastPollAt: string | null } }
 
 const PERMISSION_WORDS: Record<string, string> = { metadata: "Metadata", contents: "Contents", pull_requests: "Pull requests", actions: "Actions", checks: "Checks", statuses: "Commit statuses", workflows: "Workflows" };
 const permissionWords = (name: string) => PERMISSION_WORDS[name] ?? name.replace(/_/g, " ");
@@ -43,6 +48,7 @@ export function Connections() {
           {view.connections.filter(c => c.state === "revoked").map(c => <p key={c.id} className="dim">{c.slug} (App {c.appId}) on {c.host}, disconnected {ago(c.revokedAt)}{c.revokedBy ? ` by ${c.revokedBy}` : ""}</p>)}
         </Disclosure>}
       </div>}
+      <ModelProviders /> {/* wave2-B2 */}
     </Page>
   );
 }
@@ -55,7 +61,8 @@ function RegisterApp({ reload }: { reload: () => void }) {
     () => { setDraft(d => ({ ...d, privateKey: "", webhookSecret: "" })); reload(); });
   return (
     <Card title="Register a GitHub App">
-      <p className="muted" style={{ marginTop: 0 }}>Create a private App owned by your organization with Metadata read, Contents read and write, and Pull requests read and write.
+      <p className="muted" style={{ marginTop: 0 }}>Create a private App owned by your organization with Metadata read, Contents read and write, Pull requests read and write,
+        and Actions, Checks and Commit statuses read (so Studio can show CI on its drafts).
         Install it on the repositories Studio may work on, then register it here. Studio checks the key with GitHub before it stores it.</p>
       <div className="grid g2" style={{ gap: "0 12px" }}>
         <Field label="GitHub host"><input value={draft.host} onChange={set("host")} /></Field>
@@ -66,7 +73,7 @@ function RegisterApp({ reload }: { reload: () => void }) {
       <Field label="Private key" hint="The .pem file GitHub downloaded. Stored encrypted; it is never shown again.">
         <textarea aria-label="Private key" className="mono" rows={4} value={draft.privateKey} onChange={set("privateKey")} placeholder="-----BEGIN RSA PRIVATE KEY-----" autoComplete="off" spellCheck={false} />
       </Field>
-      <Field label="Webhook secret (optional)" hint="Kept for when Studio receives GitHub events"><input type="password" value={draft.webhookSecret} onChange={set("webhookSecret")} autoComplete="off" /></Field>
+      <Field label="Webhook secret (optional)" hint={<>Studio checks every GitHub event against it. Point the App's webhook at <span className="mono">{location.origin}/api/github/webhooks</span>; without a public address, Studio polls instead.</>}><input type="password" value={draft.webhookSecret} onChange={set("webhookSecret")} autoComplete="off" /></Field>
       <Btn kind="primary" disabled={!draft.appId.trim() || !draft.slug.trim() || !draft.privateKey.trim()} busy={busy === "Connect the GitHub App"} onClick={save}>Connect</Btn>
     </Card>
   );
@@ -84,6 +91,7 @@ function ConnectionCard({ connection: c, view, reload }: { connection: Connectio
         ["Organization", c.expectedOwner ?? <span className="dim">Any account</span>],
         ["Secrets", <span className="row gap wrap">{c.secrets.map(s => <span key={s.name}>{s.label} {s.set ? <Badge tone="done">Set</Badge> : <Badge tone="neutral">Not set</Badge>}</span>)}</span>],
         ["Credentials", `${plural(view.credentials.cached, "short-lived token")} cached · key generation ${c.keyGeneration}`],
+        ["GitHub events", <EventHealth health={view.webhooks?.[c.id]} />], // wave2-B1
       ]} />
       <SecretReplace connectionId={c.id} reload={reload} />
       <h4>Installations</h4>
@@ -96,6 +104,18 @@ function ConnectionCard({ connection: c, view, reload }: { connection: Connectio
       </div>
     </Card>
   );
+}
+
+/** wave2-B1: whether GitHub's events arrive, what was refused, and polling, in one line each. */
+function EventHealth({ health: h }: { health?: WebhookHealth }) {
+  if (!h) return <span className="dim">—</span>;
+  const polling = h.polling.intervalMs ? `Polling open drafts every ${Math.round(h.polling.intervalMs / 1000)} s${h.polling.lastPollAt ? `, last ${ago(h.polling.lastPollAt)}` : ""}` : "Polling only when asked";
+  return <div className="stack" style={{ gap: 2 }}>
+    <span>{!h.secretSet ? "No webhook secret, so events are refused." : h.received ? `${plural(h.received, "event")} received, last ${ago(h.lastDeliveryAt ?? undefined)}` : h.lastPingAt ? `Connected (GitHub's test event arrived ${ago(h.lastPingAt)}); no events yet` : "No events received yet"}
+      {h.failed ? <> · <Badge tone="attention">{h.failed} could not be applied</Badge></> : null}</span>
+    {h.rejected > 0 && <span className="dim">{plural(h.rejected, "request")} refused for a bad signature, last {ago(h.lastRejectedAt ?? undefined)}</span>}
+    <span className="dim">{polling}</span>
+  </div>;
 }
 
 function SecretReplace({ connectionId, reload }: { connectionId: string; reload: () => void }) {

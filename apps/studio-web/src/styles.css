@@ -307,3 +307,6 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 .card-lite { background: var(--panel2); border-radius: var(--r-sm); padding: 12px 14px; }
 .card-lite .disclosure { margin-top: 8px; }
 @media (max-width: 1180px) { .prompt-layout { grid-template-columns: minmax(0, 1fr); } }
+
+/* wave2-B5: an eligibility word may wrap in a narrow table column instead of widening it */
+.eligibility .badge { white-space: normal; }

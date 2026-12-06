@@ -114,6 +114,17 @@ export function resolveTier(table: Record<HarnessId, Record<ComplexityLevel, Mod
   return { ...(model && { model }), ...(effort && { effort }), ...(ignored && { ignored }) };
 }
 
+/**
+ * wave2-B2: an execution profile's tier layer over a stored table. A tier the profile names replaces that tier for its
+ * harness; everything else is the stored table. Callers pass no profile layer when a policy locks the model tiers.
+ */
+export function withProfileTiers(stored: ModelTierTable | undefined, profile: ModelTierTable | undefined): ModelTierTable | undefined {
+  if (!profile || !Object.keys(profile).length) return stored;
+  const out: ModelTierTable = structuredClone(stored ?? {});
+  for (const [harness, row] of Object.entries(profile) as [HarnessId, Partial<Record<ComplexityLevel, ModelTierChoice>>][]) out[harness] = { ...out[harness], ...structuredClone(row) };
+  return out;
+}
+
 /** Model-tier defaults carried by the runner or the environment a step landed on (remediation item 7.7). */
 export interface TierLayer { source: "runner" | "environment"; id: string; table?: ModelTierTable }
 

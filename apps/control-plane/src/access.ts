@@ -83,9 +83,13 @@ const operatorPosts = new Set([
   "/api/demo/preview",
   "/api/repositories/:id/rkp",
   "/api/prompts/:id/trial",
+  "/api/initiatives/:id/execution-profile", // wave2-B2: a task's own profile, like its other options
+  "/api/initiatives/:id/github-ci/refresh", // wave2-B1: read a delivered draft's CI from GitHub now
 ]);
 const approverPosts = new Set([
-  "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/packages/:pkg/skills/:skill/binding-policy", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
+  "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/packages/:pkg/skills/:skill/binding-policy",
+  "/api/plans/:id/packages/:pkg/skill-profile", // wave2-B4
+  "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",
   "/api/integration/enqueue", "/api/delivery/:id/publish",
   "/api/executions/:id/interactions/:requestId/approval",
   "/api/prompts/:id/revisions", "/api/prompts/:id/activate", "/api/prompts/:id/export",

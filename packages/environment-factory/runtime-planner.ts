@@ -6,6 +6,7 @@ import type { Policy } from "../policy-engine/policy.ts";
 import type { ComponentRegistry } from "./component-registry.ts";
 import { cacheKeys, materializeArtifacts, ImageIndex } from "./image-materializer.ts";
 
+/** The endpoints a harness reaches when its run is bound to no model connection (legacy routing, unchanged). */
 const MODEL_ENDPOINTS: Record<string, string[]> = {
   "harness.codex": ["api.openai.com"],
   "harness.claude": ["api.anthropic.com"],
@@ -20,6 +21,8 @@ const NATIVE_EXEMPT = new Set(["os", "service", "security", "external"]);
 export function bindRuntime(a: {
   logicalPlan: EnvironmentPlan; lock: EnvironmentLock; graph: DependencyGraph; policy: Policy; registry: ComponentRegistry;
   runnerInventory: RunnerRegistration[]; requireLive?: boolean; imageIndex?: ImageIndex; preferRuntime?: RuntimeKind; requiredRuntime?: RuntimeKind;
+  /** wave2-B2: the bound model connection's hosts, which replace the harness's fixed endpoints */
+  modelHosts?: string[];
 }): PhysicalRuntimePlan {
   const { logicalPlan: plan, lock, graph, registry } = a;
   const { imageKey, dependencyCacheKey } = cacheKeys(lock);
@@ -35,7 +38,10 @@ export function bindRuntime(a: {
   const requiredServices = services.filter(service => !service.node.optional);
   const serviceSpecs = requiredServices.flatMap(({ node, recipe }) => recipe?.healthcheck ? [{ componentId: node.componentId, ...recipe }] : []);
   const modelHosts = plan.security.network === "approved-model-endpoints"
-    ? MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? []
+    // wave2-B2: a connection's hosts, plus the harness's own endpoints. No integration can be pointed at the connection's base
+    // URL yet, so the harness still calls its provider with the runner's key; without its endpoints every turn would be refused.
+    // TODO(wave2-merge): once the proxy broker signs requests for an integration, use only the connection's hosts for it.
+    ? [...new Set([...(a.modelHosts ?? []), ...(MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? [])])]
     : [];
   const candidates: PhysicalRuntimePlan["candidates"] = [];
   for (const r of a.runnerInventory) {

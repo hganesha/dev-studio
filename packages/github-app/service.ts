@@ -8,7 +8,7 @@ import type { EventLedger } from "../evidence-ledger/ledger.ts";
 import { checkSecretValue, type SecretStore } from "../persistence/secrets.ts";
 import { appJwt } from "./jwt.ts";
 import { CredentialBroker, GitHubAccessError, type Fetcher } from "./broker.ts";
-import { missingPermissions, OPERATION_PERMISSIONS, REQUIRED_PERMISSIONS } from "./permissions.ts";
+import { DELIVERY_PERMISSIONS, missingPermissions, OBSERVATION_PERMISSIONS, OPERATION_PERMISSIONS, PERMISSION_WORDS, REQUIRED_PERMISSIONS } from "./permissions.ts";
 import { gitTransport, remoteUrl, type GitRunner } from "./transport.ts";
 
 export { DEFAULT_STUDIO_WORKSPACE_ID };
@@ -31,6 +31,18 @@ const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 const positive = (value: unknown) => typeof value === "number" ? value : typeof value === "string" && /^\d{1,15}$/.test(value.trim()) ? Number(value) : NaN;
 const apiBaseFor = (host: string) => host === "github.com" ? "https://api.github.com" : `https://${host}/api/v3`;
+
+/**
+ * wave2-B1: one plain sentence about what an installation's grant lacks. Delivery permissions first; an installation from before
+ * CI visibility keeps delivering, and only CI says what it cannot see.
+ */
+export function permissionDetail(permissions: GitHubPermissions): string | undefined {
+  const delivery = missingPermissions(permissions, DELIVERY_PERMISSIONS), observation = missingPermissions(permissions, OBSERVATION_PERMISSIONS);
+  const words = (list: string[]) => list.map(p => `${PERMISSION_WORDS[p.split(":")[0]] ?? p.split(":")[0]} ${p.split(":")[1]}`).join(", ");
+  if (delivery.length) return `The installation does not grant ${delivery.join(", ")}, which delivery needs.${observation.length ? ` CI is not visible without ${words(observation)}.` : ""}`;
+  if (observation.length) return `Delivery works. To see CI here, grant ${words(observation)} on GitHub, then refresh.`;
+  return undefined;
+}
 
 export interface GitHubServiceDeps {
   store: OperationalStore; ledger: EventLedger; secrets: SecretStore; dataDir: string;
@@ -73,6 +85,11 @@ export function createGitHubService(d: GitHubServiceDeps) {
         return key;
       } };
   }, fetcher, now);
+
+  // wave2-B1: an installation verified before CI visibility existed is compared with what Studio asks for now, so it shows the
+  // read permissions it lacks (it keeps delivering)
+  const outdated = Object.values(s().githubInstallations).filter(i => i.state === "active" && missingPermissions(i.permissions).join() !== i.missingPermissions.join());
+  if (outdated.length) d.store.mutate(() => { for (const i of outdated) Object.assign(i, { missingPermissions: missingPermissions(i.permissions), detail: permissionDetail(i.permissions) }); });
 
   /** Ask GitHub who this App is with a candidate key, before anything is stored. */
   async function checkApp(apiBase: string, appId: number, slug: string, privateKey: string) {
@@ -221,7 +238,8 @@ export function createGitHubService(d: GitHubServiceDeps) {
       broker.purge({ connectionId, installationId });
     } else {
       next.repositories = await listRepositories(connectionId, installationId);
-      if (next.missingPermissions.length) next.detail = `The installation does not grant ${next.missingPermissions.join(", ")}.`;
+      const detail = permissionDetail(permissions);
+      if (detail) next.detail = detail;
     }
     d.store.mutate(st => { st.githubInstallations[key] = next; });
     if (next.state === "suspended") {

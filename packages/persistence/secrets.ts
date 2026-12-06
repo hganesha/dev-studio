@@ -48,6 +48,13 @@ export const SECRET_NAMES: Record<string, SecretKind> = {
     use: "Verifies that webhook deliveries come from GitHub. Used on this server only.",
     scopes: ["connection"],
   },
+  // wave2-B2: a model connection's provider key. Controller-only: it is read to probe the provider and, where the runtime
+  // allows it, handed to the model proxy beside the agent's container; never to a harness, a brief, an event or a log.
+  "model-provider-key": {
+    label: "Model provider key",
+    use: "Lets Studio check which models a provider account can use, and lets the model proxy sign requests where the runtime supports it.",
+    scopes: ["connection"],
+  },
 };
 /** A key of the kinds a store knows (SECRET_NAMES unless the platform was given others). */
 export type SecretName = string;

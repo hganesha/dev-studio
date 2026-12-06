@@ -28,6 +28,8 @@ import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
 import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
+import type { HarnessIntegrationId, HarnessSettings, PlanExecutionProfile, ReadinessResult, SettingScope, SteeringMode } from "../contracts/index.ts"; // wave2-B2, wave2-B3
+import { withProfileTiers } from "../planning-engine/model-tiers.ts"; // wave2-B2
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -52,6 +54,14 @@ export interface EngineDeps {
   // wave1-B: the tier table a task inherits from its repository, project and Studio workspace (apps/control-plane/src/scope.ts)
   scopedTiers?: (initiativeId: string) => { table: ModelTierTable; locked?: boolean;
     sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
+  // wave2-B3: a task's effective `harnessIntegrations` entry for one harness, over the YAML seed, and the scope that chose it
+  harnessIntegrations?: (initiativeId: string, harness: HarnessId) => { settings: HarnessSettings; source: SettingScope; sourceId?: string;
+    /** set when a policy lock pins harnessIntegrations; a pinned profile may then only name an integration the lock allows */
+    lock?: { scope: SettingScope; reason: string } } | undefined;
+  // wave2-B2: whether a plan's pinned execution profile can run now (its model connection), the hosts its Docker egress may
+  // reach, and the preflight line that says whose key signs its model requests (apps/control-plane/src/model-connections.ts)
+  modelRoute?: { check(pinned: PlanExecutionProfile): { hosts?: string[]; blocked?: string };
+    preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId): ReadinessResult };
 }
 
 /**
@@ -117,6 +127,10 @@ export class WorkflowEngine {
     const idem = `${planId}:${wpId}:attempt-${attempt}`;
     const harness = opts.harness ?? wp.spec.execution.preferredHarness;
     if (!this.d.harnesses[harness]) throw new Error("unknown harness");
+    // wave2-B2: a plan made with an execution profile runs on that profile's harness; another agent needs a new plan
+    if (plan.executionProfile && harness !== plan.executionProfile.harness) {
+      throw new Error(`This plan runs on execution profile ${plan.executionProfile.name} (${plan.executionProfile.harness}). Make a new plan to use another agent.`);
+    }
     const cur = this.d.store.state.packageStates[packageKey(planId, wpId)]?.state ?? "Planned";
     if (cur !== "Planned" && !wpTransitionAllowed(cur, "Provisioning")) throw new Error(`cannot dispatch from ${cur}`);
     const executionId = this.d.store.state.idempotency[idem] ?? newId("EXEC");
@@ -296,8 +310,12 @@ export class WorkflowEngine {
     const scoped = this.d.scopedTiers?.(ex.initiativeId);
     const layers: TierLayer[] = placement && !scoped?.locked ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
       ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
-    const choice = resolveTierAt(scoped?.table ?? settings.modelTiers, layers, ex.harness, tier, pinned);
-    const from = choice.source === "table" ? scoped?.sourceOf(ex.harness, tier) : undefined; // wave1-B
+    // wave2-B2: the plan's execution profile names a tier table over the scoped one, unless a policy locks the tiers
+    const profile = this.d.store.state.plans[ex.planId]?.executionProfile;
+    const profileTiers = scoped?.locked ? undefined : profile?.modelTiers;
+    const choice = resolveTierAt(withProfileTiers(scoped?.table ?? settings.modelTiers, profileTiers), layers, ex.harness, tier, pinned);
+    const from = choice.source !== "table" ? undefined : profileTiers?.[ex.harness]?.[tier] ? { source: "profile" as const, id: profile!.id } // wave2-B2
+      : scoped?.sourceOf(ex.harness, tier); // wave1-B
     this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),
       ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: from?.source ?? choice.source,
       ...((from?.id ?? choice.sourceId) && { sourceId: from?.id ?? choice.sourceId }) }; });
@@ -318,11 +336,22 @@ export class WorkflowEngine {
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
     // the runner's integration is negotiated at readiness (wave1-A); resolve against the predicted one and retarget below
-    const skills = hasBundledSkills(wp)
-      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, (await live.harness.discover()).integration.active), this.d.artifacts) : undefined;
+    const discovered = hasBundledSkills(wp) ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
+    const skills = discovered
+      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered.integration.active), this.d.artifacts) : undefined;
+    if (skills) skills.harnessVersion = discovered!.version; // wave2-B4
     if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve())) return;
     const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
     wp = this.withModelTier(ex, wp, opts, pinned);
+    // wave2-B2: a revoked or missing model connection stops the attempt here, before anything is provisioned
+    const route = plan.executionProfile && this.d.modelRoute?.check(plan.executionProfile);
+    if (route && route.blocked) {
+      this.exTo(ex, "Failed", { error: `model connection blocked: ${route.blocked}`, blocked: { reasons: [route.blocked] } });
+      this.wpForce(plan.id, wp.metadata.id, "Blocked", route.blocked);
+      this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons: [route.blocked] });
+      this.live.delete(ex.executionId);
+      return;
+    }
     let { snapshot, dependencyInputs, checkpoint, members } = await this.executionSource(wp, plan, opts.checkpointId);
     // several repositories, or upstream code to build against: one shared workspace, treated as a single tree from here on
     const sharedMembers = members;
@@ -351,6 +380,7 @@ export class WorkflowEngine {
       : snapshot.profile ?? s.profiles[repo.id];
     live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), ...(plan.executionTarget && { platform: plan.executionTarget.platform, requiredRuntime: plan.executionTarget.runtime }), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
+    if (route && route.hosts) live.envRequest.modelHosts = route.hosts; // wave2-B2: Docker egress follows the bound connection
     // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
     if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
       this.emit("policy.network.consent", ex, { network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId ?? null });
@@ -458,9 +488,32 @@ export class WorkflowEngine {
     // wave1-A: freeze the actual version and rendered context before the worker accepts the job.
     const probes = remote ? await remote.probeIntegrations(runtime, ex.harness) :
       await probeHarnessIntegrations(this.d.harnesses, ex.harness, runtime);
-    const settings = this.d.factory.registry.get("harness." + ex.harness)?.spec.harnessSettings;
-    const { descriptor, integration, available } = selectIntegration(ex.harness, settings, probes, digestOf(bundle));
-    this.d.store.mutate(() => { ex.integration = integration; });
+    // wave2-B3: the task's effective harnessIntegrations entry (its scopes over the YAML seed) stands in for the YAML settings,
+    // and the attempt records which scope chose it. A choice that cannot resolve fails here, before any model turn.
+    const scopedIntegration = this.d.harnessIntegrations?.(ex.initiativeId, ex.harness);
+    let settings = scopedIntegration?.settings ?? this.d.factory.registry.get("harness." + ex.harness)?.spec.harnessSettings;
+    let setting: ExecutionAttempt["integrationSetting"] = scopedIntegration && { source: scopedIntegration.source, ...(scopedIntegration.sourceId && { sourceId: scopedIntegration.sourceId }) };
+    // wave2-B2: the plan's pinned execution profile, when it names an integration, requires it over any scoped choice
+    // (it blocks with a reason when the runner lacks it)
+    const named = plan.executionProfile?.integration;
+    if (named && named !== "auto") {
+      const lock = scopedIntegration?.lock, locked = scopedIntegration?.settings;
+      const protocolOf = (id: string) => id.endsWith(".acp") ? "acp" : "cli";
+      if (lock && locked && locked.integration !== named && !((locked.integration ?? "auto") === "auto" && [protocolOf(named), "auto"].includes(locked.protocol ?? "cli"))) {
+        throw new Error(`integration preflight failed for ${ex.harness}: execution profile ${plan.executionProfile!.name} names ${named}, but the ${lock.scope} locks ` +
+          `${ex.harness} to ${locked.integration ?? "auto"} over ${locked.protocol ?? "cli"} (${lock.reason})`);
+      }
+      settings = { protocol: settings?.protocol ?? "cli", integration: named } satisfies HarnessSettings;
+      setting = { source: "profile", sourceId: plan.executionProfile!.id };
+    }
+    if (setting) this.d.store.mutate(() => { ex.integrationSetting = setting; });
+    let selected: ReturnType<typeof selectIntegration>;
+    try { selected = selectIntegration(ex.harness, settings, probes, digestOf(bundle)); }
+    catch (error) { throw new Error(`integration preflight failed for ${ex.harness}: ${error instanceof Error ? error.message : String(error)}`); }
+    const { descriptor, integration, available } = selected;
+    // an operator's DEVSTUDIO_HARNESS_INTEGRATION override wins over every setting: then no scope or profile chose it
+    const overridden = setting && integration.requested !== (settings?.integration ?? "auto");
+    this.d.store.mutate(() => { ex.integration = integration; if (overridden) delete ex.integrationSetting; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
     // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
     if (skills && this.skillsBlocked(ex, plan, skills, skills.retarget(descriptor.integrationId), env)) return;
@@ -471,6 +524,12 @@ export class WorkflowEngine {
     const lease0 = { leaseId: "-", executionId: ex.executionId } as EnvironmentLease;
     const pre = runnerPreflight?.preflight ?? await harness.preflight(lease0, runtime);
     const allChecks = [...readiness, ...pre.checks];
+    // wave2-B2: check the connection again just before the first turn, and say whose key signs this run's model requests
+    if (plan.executionProfile?.connectionId && this.d.modelRoute) {
+      const again = this.d.modelRoute.check(plan.executionProfile);
+      if (again.blocked) throw new Error(`model connection blocked: ${again.blocked}`);
+      allChecks.push(this.d.modelRoute.preflight(plan.executionProfile, pp.runtime, descriptor.integrationId));
+    }
     const readinessRef = this.d.artifacts.putJson(allChecks);
     this.d.store.mutate(() => { env.readiness = allChecks; });
     const failed = allChecks.filter((c) => !c.ok && c.blocking !== false);
@@ -679,7 +738,9 @@ export class WorkflowEngine {
     if (cls.retry && ex.attempt < wp.spec.execution.maxAttempts) {
       // a failed verification first retries once on this harness one tier up; a harness switch needs fresh network consent
       const escalatedBefore = Object.values(this.d.store.state.executions).some(e => e.planId === plan.id && e.workPackageId === wp.metadata.id && e.modelTier?.escalated);
-      const next = retryDecision({ harness: ex.harness, chain: [wp.spec.execution.preferredHarness, ...wp.spec.execution.fallbackHarnesses], switchHarness: cls.switchHarness,
+      const next = retryDecision({ harness: ex.harness, switchHarness: cls.switchHarness,
+        // wave2-B2: a profile pins the harness, so its retries stay on it
+        chain: plan.executionProfile ? [plan.executionProfile.harness] : [wp.spec.execution.preferredHarness, ...wp.spec.execution.fallbackHarnesses],
         verificationFailed: cls.kind === "implementation" && !acc.result.passed, tier: ex.modelTier?.tier ?? wp.spec.complexity?.level ?? "medium", escalatedBefore,
         network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId, approvals: opts.approvals });
       this.wpForce(plan.id, wp.metadata.id, "RepairRequired", `${next.note} from ${ckpt.checkpointId}`);
@@ -762,7 +823,7 @@ export class WorkflowEngine {
 
   // ───────── steering / cancel / resume / expansion ─────────
   // wave1-A: an ACP interruption waits for the open turn before sending the steering prompt.
-  async steer(executionId: string, instruction: string, by = "studio-user", interrupt = false) {
+  async steer(executionId: string, instruction: string, by = "studio-user", interrupt = false, mode?: SteeringMode /* wave2-B3 */) {
     const ex = this.d.store.state.executions[executionId];
     const live = this.live.get(executionId);
     if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
@@ -773,12 +834,15 @@ export class WorkflowEngine {
       else await live.harness.steer(live.session!, instruction, interrupt);
     }
     const delivery = canSteer ? "live" : "next-attempt";
+    // wave2-B3: the steering choice is recorded on the attempt with who made it (the route passes the chosen mode)
+    const chosen: SteeringMode = mode ?? (interrupt ? "interrupt" : canSteer ? "now" : "next-attempt");
     this.d.store.mutate(() => {
       ex.steering.push(instruction);
       if (!canSteer) (ex.queuedSteering ??= []).push(instruction);
+      (ex.steeringChoices ??= []).push({ mode: chosen, instruction, by, at: nowIso(), delivery }); // wave2-B3
     });
-    this.emit("agent.steering.submitted", ex, { instruction, delivery }, { actor: { type: "human", identity: by } });
-    return { ok: true, delivery };
+    this.emit("agent.steering.submitted", ex, { instruction, delivery, mode: chosen }, { actor: { type: "human", identity: by } });
+    return { ok: true, delivery, mode: chosen };
   }
   pendingInteractions(executionId: string): AgentInteraction[] {
     const live = this.live.get(executionId);

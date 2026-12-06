@@ -3,6 +3,7 @@ import type { Platform } from "./platform.ts";
 import type { SkillBindingPolicy, SkillSpec } from "../../../packages/contracts/index.ts";
 import { digestOf } from "../../../packages/common/canonical.ts";
 import { BINDING_POLICIES, loadBundles, SKILL_DISCOVERY, type LoadedBundle } from "../../../packages/skills/index.ts";
+import { reorderProfileSkills, suggestSkillProfile } from "../../../packages/skills/profile.ts"; // wave2-B4
 
 /**
  * Skill catalog and binding-policy API (docs/workchunk-b-scope-and-skills.md B3.6). Reading needs any Studio identity when
@@ -65,5 +66,35 @@ export function registerSkillRoutes(app: FastifyInstance, p: Platform) {
     p.ledger.emitEvent({ eventType: "plan.package.skill_policy", initiativeId: plan.initiativeId, workPackageId: wp.metadata.id,
       actor: { type: "human", identity: by }, payload: { planId: plan.id, skill: lock.id, from: before, to: policy } });
     return { skill: lock.id, bindingPolicy: policy };
+  }));
+
+  // ───────── wave2-B4: project skill profiles ─────────
+
+  /** A profile suggested from the scanner's facts for a project's repositories, or one repository of it (`?repositoryId=`). */
+  app.get("/api/projects/:id/skill-profile/suggestion", wrap(async (req) => {
+    const project = p.scope.project(req.params.id);
+    const only = typeof req.query?.repositoryId === "string" ? req.query.repositoryId : undefined;
+    if (only && !project.repositoryIds.includes(only)) throw new Error(`unknown repository ${only} in project ${project.name}`);
+    const ids = only ? [only] : project.repositoryIds;
+    const repositories = ids.flatMap(id => p.store.state.repositories[id] ? [{ id, name: p.store.state.repositories[id].name, profile: p.store.state.profiles[id] }] : []);
+    return { ...suggestSkillProfile(repositories, id => p.registry.skill(id)), notScanned: repositories.filter(r => !r.profile).map(r => ({ id: r.id, name: r.name })) };
+  }));
+
+  /** Drop or reorder a step's profile skills before approval: `{ skills }` lists the profile skills to keep, in order. */
+  app.post("/api/plans/:id/packages/:pkg/skill-profile", wrap(async (req) => {
+    const plan = p.store.state.plans[req.params.id];
+    if (!plan) throw new Error("unknown plan");
+    const wp = plan.packages.find(w => w.metadata.id === req.params.pkg);
+    if (!wp) throw new Error("unknown step");
+    if (!wp.spec.profileSkills) throw new Error(`${wp.metadata.id} has no skills from a skill profile`);
+    if (plan.approved || plan.approvedDigest) throw new Error("Profile skills are chosen before the plan is approved. Make a new plan to change them.");
+    const before = wp.spec.profileSkills.map(o => o.skill);
+    const copy = structuredClone(wp);
+    const result = reorderProfileSkills(copy, req.body?.skills);
+    p.store.mutate(() => { wp.spec.skills = copy.spec.skills; wp.spec.skillLock = copy.spec.skillLock; wp.spec.profileSkills = copy.spec.profileSkills; });
+    const by = req.studioIdentity?.id ?? "studio-user";
+    p.ledger.emitEvent({ eventType: "plan.package.skill_profile", initiativeId: plan.initiativeId, workPackageId: wp.metadata.id,
+      actor: { type: "human", identity: by }, payload: { planId: plan.id, from: before, to: result.kept, dropped: result.dropped } });
+    return { skills: wp.spec.skills, profileSkills: wp.spec.profileSkills, dropped: result.dropped };
   }));
 }

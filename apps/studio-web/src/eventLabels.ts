@@ -10,6 +10,7 @@ const LABELS: Record<string, string> = {
   "plan.package.publishing": "Package publishing set up",
   "plan.package.complexity": "Step model tier changed",
   "plan.package.skill_policy": "Skill binding policy changed",
+  "plan.package.skill_profile": "Profile skills changed", // wave2-B4
   "settings.model_tiers.updated": "Model tiers changed",
   "settings.environment.saved": "Environment saved",
   "settings.environment.deleted": "Environment removed",
@@ -27,6 +28,7 @@ const LABELS: Record<string, string> = {
   "github.repository.unbound": "GitHub repository unbound",
   "github.source.fetched": "Source fetched from GitHub",
   "github.operation.blocked": "GitHub delivery stopped",
+  "github.webhook.rejected": "GitHub event refused (bad signature)", // wave2-B1
   "contract.approved": "Contract approved",
   "environment.requirements.extracted": "Workspace needs worked out",
   "environment.compiled": "Workspace recipe prepared",
@@ -85,6 +87,13 @@ const LABELS: Record<string, string> = {
   "project.updated": "Project changed",
   "project.deleted": "Project removed",
   "settings.scope.updated": "Defaults changed",
+  // wave2-B2
+  "model.connection.created": "Model connection added",
+  "model.connection.key_replaced": "Model provider key replaced",
+  "model.connection.probed": "Model connection tested",
+  "model.connection.revoked": "Model connection revoked",
+  "execution.profile.saved": "Execution profile saved",
+  "execution.profile.deleted": "Execution profile removed",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */

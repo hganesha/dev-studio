@@ -7,7 +7,7 @@ import type { GitHubPermissionLevel, GitHubPermissions } from "../contracts/inde
 export const OPERATION_PERMISSIONS = {
   /** list the repositories an installation can reach (no repository IDs: the one installation-wide scope) */
   inventory: { metadata: "read" },
-  /** read one repository's identity, default branch and name after a rename */
+  /** read one repository's identity, default branch and name after a rename, and the rules that apply to a branch */
   read: { metadata: "read" },
   /** import, fetch and pin source */
   fetch: { metadata: "read", contents: "read" },
@@ -15,11 +15,29 @@ export const OPERATION_PERMISSIONS = {
   push: { metadata: "read", contents: "write" },
   /** find, open, or close a Studio draft pull request */
   "pull-request": { metadata: "read", pull_requests: "write" },
+  // wave2-B1: observation only (Phase 3). Each is minted on its own, so a missing grant hides one kind of result, not all of them.
+  /** read a pull request's state, head and reviews */
+  reviews: { metadata: "read", pull_requests: "read" },
+  /** read check runs for a commit */
+  checks: { metadata: "read", checks: "read" },
+  /** read commit statuses for a commit */
+  statuses: { metadata: "read", statuses: "read" },
+  /** read workflow runs for a commit, and a failed job's log (for a bounded, redacted excerpt) */
+  actions: { metadata: "read", actions: "read" },
 } as const satisfies Record<string, GitHubPermissions>;
 export type GitHubOperationKind = keyof typeof OPERATION_PERMISSIONS;
 
-/** What an installation must grant for Phases 1–2 (import, pin, draft delivery). Nothing else is needed or asked for. */
-export const REQUIRED_PERMISSIONS: GitHubPermissions = { metadata: "read", contents: "write", pull_requests: "write" };
+/** What delivery needs (Phases 1–2: import, pin, draft delivery). */
+export const DELIVERY_PERMISSIONS: GitHubPermissions = { metadata: "read", contents: "write", pull_requests: "write" };
+
+/**
+ * wave2-B1: what CI visibility needs (Phase 3). An installation connected before Phase 3 lacks these: it keeps delivering,
+ * and CI says which grant would make it visible.
+ */
+export const OBSERVATION_PERMISSIONS: GitHubPermissions = { actions: "read", checks: "read", statuses: "read" };
+
+/** Everything Studio asks an installation for. Nothing else is needed or asked for. */
+export const REQUIRED_PERMISSIONS: GitHubPermissions = { ...DELIVERY_PERMISSIONS, ...OBSERVATION_PERMISSIONS };
 
 const rank: Record<GitHubPermissionLevel, number> = { read: 1, write: 2, admin: 3 };
 
@@ -28,6 +46,10 @@ export function missingPermissions(granted: Record<string, string> | undefined, 
   return Object.entries(required).flatMap(([name, level]) =>
     (rank[granted?.[name] as GitHubPermissionLevel] ?? 0) >= rank[level] ? [] : [`${name}:${level}`]);
 }
+
+/** Whether a grant covers one operation (write covers read). */
+export const grants = (granted: Record<string, string> | undefined, operation: GitHubOperationKind) =>
+  missingPermissions(granted, OPERATION_PERMISSIONS[operation]).length === 0;
 
 /** The words the UI shows for a permission name. */
 export const PERMISSION_WORDS: Record<string, string> = {

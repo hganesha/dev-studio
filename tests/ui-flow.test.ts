@@ -12,7 +12,7 @@ import { build } from "vite";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { packageKey } from "../packages/persistence/store.ts";
-import { dispatchable, previewReadiness, runnerCounts } from "../apps/studio-web/src/runnerReadiness.ts";
+import { dispatchable, ELIGIBILITY_LABEL, previewReadiness, runnerCounts, runnerEligibility, smallestWorkload } from "../apps/studio-web/src/runnerReadiness.ts";
 import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
 import { groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
@@ -208,6 +208,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await at("settings/model-tiers", /#\/settings\/agents$/);
     await see(page.getByText(/Each step is rated low, medium or high/));
     await see(page.getByText("What each agent can do"));
+    await see(page.getByRole("heading", { name: "Execution profiles", exact: true })); // wave2-B2
     await at(`settings/repositories?id=${ini.repositoryIds[0]}`, new RegExp(`#/settings/projects\\?id=${ini.repositoryIds[0]}$`));
     await at("repositories", /#\/settings\/projects/);
     const tab = (name: string) => page.locator(".settings-head").getByRole("button", { name, exact: true });
@@ -215,6 +216,8 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     for (const label of ["Prompts", "Agents", "Environments", "Registry and scanners", "Connections", "Governance"]) await see(tab(label));
     await tab("Connections").click();
     await see(page.getByText("Register a GitHub App", { exact: true }));
+    await see(page.getByRole("heading", { name: "Model providers", exact: true })); // wave2-B2
+    await see(page.getByText("Add a model connection", { exact: true }));
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
@@ -279,14 +282,16 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await shot("12-runners");
   });
 
-  await t.test("a preview on a declared cloud target says Preview only, not Ready", async () => {
+  // wave2-B5: a declared target compiles but is not a connected runner
+  await t.test("a preview on a declared cloud target says Configured, runner offline, not Can run now", async () => {
     await page.goto(`${base}/#/environments`);
     await see(page.locator(".verdict").first());
     await page.getByText("More options").click();
     await page.getByRole("button", { name: "Dedicated", exact: true }).click();
-    const verdict = page.locator(".verdict", { hasText: "Preview only." });
+    const verdict = page.locator(".verdict", { hasText: "Configured, runner offline." });
     await see(verdict);
-    assert.doesNotMatch(await verdict.innerText(), /^Ready\./);
+    assert.doesNotMatch(await verdict.innerText(), /^Can run now\./);
+    assert.match(await verdict.innerText(), /no runner daemon has connected there yet/);
     await see(verdict.getByRole("link", { name: "Connect a runner" }));
     await shot("13-environment-preview-only");
   });
@@ -437,13 +442,272 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await call("PUT", "/scopes/workspace/default/settings", { revision: locked.revision, clear: ["rkp"], unlock: ["rkp"] });
   });
 
+  // wave 2, B3: a project chooses ACP for the fixture on Settings → Agents, and its run offers only ACP's steering choices
+  await t.test("agents: a project's integration choice is checked before it runs, and the run view steers an ACP run", async () => {
+    await call("POST", "/projects", { id: "acp-run", name: "ACP project", repositoryIds: [ini.repositoryIds[0]] });
+    await page.goto(`${base}/#/settings/agents`);
+    const section = page.getByRole("region", { name: "How each agent connects" });
+    await see(section.getByRole("heading", { name: "How each agent connects" }));
+    await see(section.getByText("ACP verified", { exact: true }));
+    // each runner's probes, with when they ran
+    const probes = section.locator(".card", { hasText: "What each runner found" });
+    await see(probes.getByText("fixture.acp", { exact: true }));
+    await section.getByLabel("Set integrations for").selectOption("project:acp-run");
+    // an unverified protocol says why before anyone runs a task
+    await section.getByLabel("Claude Code integration").selectOption("auto");
+    await section.getByLabel("Claude Code protocol").selectOption("acp");
+    await see(section.getByRole("status", { name: "Preflight for Claude Code" }).getByText(/ACP is not verified for claude/).first());
+    await section.getByLabel("Claude Code integration").selectOption("__inherit");
+    await section.getByLabel("Test fixture integration").selectOption("auto");
+    await section.getByLabel("Test fixture protocol").selectOption("acp");
+    await see(section.getByRole("status", { name: "Preflight for Test fixture" }).getByText(/Uses fixture\.acp/).first());
+    await section.evaluate((el: HTMLElement) => el.scrollIntoView({ block: "start" }));
+    await shot("b3-agent-integrations");
+    await section.getByRole("button", { name: "Save" }).click();
+    await page.waitForFunction(async () => (await (await fetch("/api/scopes/project/acp-run/settings")).json()).revision === 1, undefined, { timeout: 15_000 });
+    const saved = await (await fetch(`${base}/api/scopes/project/acp-run/settings`)).json() as any;
+    assert.deepEqual(saved.defaults.harnessIntegrations, { fixture: { integration: "auto", protocol: "acp" } });
+
+    // a task in that project runs over ACP; the run view offers the next turn or an interruption, nothing else
+    const task = await studio.createInitiative("Steer an ACP run", "Write notes.txt", [ini.repositoryIds[0]], "feature", { test: "true" }, undefined, undefined, undefined, undefined, "acp-run");
+    const plan = await studio.planInitiative(task.id);
+    const wp = plan.packages[0];
+    wp.spec.scope = { writable: ["notes.txt"], protected: [] };
+    wp.spec.execution = { ...wp.spec.execution, preferredHarness: "fixture", fallbackHarnesses: [], maxAttempts: 1, fixture: { stepDelayMs: 5, hangSeconds: 20 } };
+    studio.approvePlan(plan.id);
+    const ex = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture" });
+    await page.goto(`${base}/#/work/${task.id}/run?ex=${ex.executionId}`);
+    const steering = page.getByRole("group", { name: "How to send it" });
+    await see(steering.getByRole("button", { name: "Interrupt and steer" }), 30_000);
+    assert.equal(ex.integration?.id, "fixture.acp");
+    await see(steering.getByRole("button", { name: "Queue for the next turn" }));
+    assert.equal(await steering.getByRole("button", { name: "Send now" }).count(), 0, "ACP cannot add to an open turn");
+    assert.equal(await steering.getByRole("button", { name: "Queue for the next attempt" }).count(), 0);
+    await page.getByLabel("Tell the agent something").fill("Stop waiting and wrap up");
+    await shot("b3-acp-steering");
+    await steering.getByRole("button", { name: "Interrupt and steer" }).click();
+    await see(page.getByRole("list", { name: "Instructions given" }).getByText(/Interrupt and steer · by studio-user/));
+    const deadline = Date.now() + 20_000;
+    while (!studio.ledger.query({ executionId: ex.executionId }).some(e => JSON.stringify(e.payload).includes("received steering: Stop waiting and wrap up"))) {
+      assert.ok(Date.now() < deadline, "the ACP agent received the instruction after its turn was interrupted");
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.deepEqual(studio.store.state.executions[ex.executionId].steeringChoices?.map(c => [c.mode, c.by, c.delivery]), [["interrupt", "studio-user", "live"]]);
+
+    // a headless CLI attempt only queues for the next attempt
+    studio.store.mutate(s => {
+      s.executions["EX-CLI"] = { executionId: "EX-CLI", attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "claude", state: "Running",
+        integration: { id: "claude.cli", requested: "auto", reason: "Default CLI integration" }, idempotencyKey: "EX-CLI", startedAt: new Date().toISOString(), steering: [] };
+    });
+    await page.goto(`${base}/#/work/${task.id}/run?ex=EX-CLI`);
+    await see(steering.getByRole("button", { name: "Queue for the next attempt" }));
+    assert.equal(await steering.getByRole("button").count(), 1, "a CLI offers one choice");
+    await see(page.getByText(/claude\.cli cannot take instructions while it runs/));
+    studio.store.mutate(s => { s.executions["EX-CLI"].state = "Cancelled"; s.executions["EX-CLI"].endedAt = new Date().toISOString(); s.initiatives[task.id].status = "cancelled"; });
+  });
+
+  // wave2-B4: a project skill profile, suggested from the scan, and its skills in the Plan drawer before approval
+  await t.test("skill profile: Projects suggests one from the scan, and the Plan drawer lets an approver drop a profile skill", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shop-db-"));
+    mkdirSync(join(dir, "migrations"));
+    writeFileSync(join(dir, "migrations", "001_orders.sql"), "CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, total NUMERIC NOT NULL);\n");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "shop-db", scripts: { test: "true" } }) + "\n");
+    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]]) execFileSync("git", args, { cwd: dir });
+    const repo = await studio.registerRepository(dir, "shop-db", { projectId: "side" });
+    await studio.inspectRepository(repo.id);
+
+    await page.goto(`${base}/#/settings/projects?project=side`);
+    const card = page.locator(".card", { hasText: "Skill profile" });
+    await see(card.getByText("Suggested from the repository scan"));
+    await see(card.getByText(/shop-db: SQL migrations present/).first());
+    await card.getByRole("button", { name: "Use the suggestion" }).click();
+    await see(card.getByRole("list", { name: "Profile skills" }).getByRole("listitem").filter({ hasText: "database.migration" }));
+    await card.getByRole("button", { name: "Save", exact: true }).click();
+    await see(card.getByText("Set here", { exact: true }));
+    await shot("b4-skill-profile");
+
+    // a plan in the project locks the profile's skills; the approver drops the migration before approving
+    const task = await call("POST", "/initiatives", { title: "Orders total", objective: "Add an order total", repositoryIds: [repo.id], workflow: "feature", checks: { test: "true" }, projectId: "side" });
+    await call("POST", `/initiatives/${task.id}/plan`, {});
+    await page.goto(`${base}/#/work/${task.id}/plan`);
+    await page.getByRole("button", { name: /^Open details for .*shop-db/ }).click();
+    const dialog = page.getByRole("dialog");
+    await see(dialog.getByText(/From the project skill profile, step 2 of 2/));
+    await shot("b4-plan-drawer-profile");
+    await dialog.getByRole("button", { name: "Drop from this step" }).nth(1).click();
+    await see(dialog.getByText(/From the project skill profile, step 1 of 1/));
+    assert.equal(await dialog.getByText("database.migration@1.1.0").count(), 0, "the dropped skill leaves the step");
+    await page.keyboard.press("Escape");
+  });
+
+  // ── wave2-B5: the four eligibility words and three attention links. A seeded runner daemon on the dedicated-VM runtime (which no
+  // runner on this machine offers) makes each word the same on any host. It runs after every real dispatch above, so nothing is
+  // ever placed on it, and it is left offline for the layout checks below.
+  const B5 = "b5-dedicated";
+  const b5Runner = (extra: object = {}) => studio.store.mutate(s => {
+    s.runners[B5] = { runnerId: B5, poolId: "b5", platform: { os: "linux", architecture: "amd64" }, runtimes: ["dedicated-vm"], installedComponents: [], cachedImages: [],
+      capacity: { cpu: 8, memoryGB: 32, diskGB: 128 }, hardwareCapabilities: [], securityProfiles: ["standard", "dedicated", "restricted"],
+      networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"], status: "ready", jobTransport: "pull-v1",
+      lastHeartbeat: new Date().toISOString(), ...extra } as any;
+  });
+  const b5Live = (extra: object = {}) => { b5Runner(extra); studio.remoteJobs.claim(B5); }; // its job channel answered just now
+  const previewDedicated = async () => {
+    await page.goto(`${base}/#/environments`);
+    await page.reload();
+    await see(page.locator(".verdict").first());
+    await page.getByText("More options").click();
+    await page.getByRole("button", { name: "Dedicated", exact: true }).click();
+  };
+  const runnerRow = (id: string) => page.locator("tr", { has: page.locator("b", { hasText: new RegExp(`^${id}$`) }) });
+
+  await t.test("Environment Center says Can run now, Waiting for capacity or Needs setup from the scheduler's own checks", async () => {
+    b5Live();
+    await previewDedicated();
+    const can = page.locator(".verdict", { hasText: "Can run now." });
+    await see(can);
+    assert.match(await can.innerText(), /a dedicated VM/);
+    await shot("b5-environment-can-run");
+    const [, cpu, memoryGB] = /(\d+(?:\.\d+)?) vCPU, (\d+(?:\.\d+)?) GB memory/.exec(await can.innerText())!.map(Number);
+
+    // leases on the runner hold all but less than the smallest workload: it fits once one ends
+    const held = Object.values(studio.store.state.executions).find(e => e.environmentId && studio.store.state.environments[e.environmentId]?.compiled?.physicalPlan)!;
+    const r = studio.store.state.environments[held.environmentId!].compiled!.physicalPlan!.resources;
+    const leases = Math.max(Math.ceil(cpu / r.cpu), Math.ceil(memoryGB / r.memoryGB));
+    const at = new Date().toISOString(), until = new Date(Date.now() + 3600_000).toISOString();
+    studio.store.mutate(s => {
+      for (let i = 0; i < leases; i++) s.leases[`LEASE-B5-${i}`] = { leaseId: `LEASE-B5-${i}`, executionId: held.executionId, runnerId: B5, status: "active", fencingToken: i + 1,
+        environmentDigest: "", environmentRevision: 1, runtimeId: "", workspaceId: "", resourceBindings: [], credentialBindings: [], issuedAt: at, expiresAt: until, readinessEvidenceRef: "" } as any;
+    });
+    b5Live({ capacity: { cpu: leases * r.cpu + 1, memoryGB: leases * r.memoryGB + 1, diskGB: 128 } });
+    await previewDedicated();
+    const waiting = page.locator(".verdict", { hasText: "Waiting for capacity." });
+    await see(waiting);
+    assert.match(await waiting.innerText(), /b5-dedicated fits it once a run ends: active leases hold/);
+    await shot("b5-environment-waiting");
+    await waiting.getByRole("link", { name: `Open ${B5} in Runner Center` }).click();
+    const pinned = page.locator(".card.pinned", { hasText: `Runner ${B5}` });
+    await see(pinned.getByText("Waiting for capacity", { exact: true }));
+    await see(pinned.getByText(/Queued work starts as soon as an active lease below ends/));
+
+    // a repository no runner can build for
+    await page.goto(`${base}/#/environments`);
+    await see(page.locator(".verdict").first());
+    await page.locator("label.field", { has: page.locator(".field-l", { hasText: /^Repository$/ }) }).locator("select").selectOption({ label: "swift-app" });
+    await see(page.locator(".verdict", { hasText: "Needs setup." }));
+    await shot("b5-environment-needs-setup");
+  });
+
+  await t.test("Runner Center and Settings → Environments give each runner and environment one of the four words", async () => {
+    b5Live({ capacity: studio.store.state.runners[B5].capacity });
+    // a daemon that registered without the job transport needs a newer daemon
+    studio.store.mutate(s => { s.runners["b5-old"] = { ...s.runners[B5], runnerId: "b5-old", runtimes: ["docker"], jobTransport: undefined, lastHeartbeat: new Date().toISOString() }; });
+    await page.goto(`${base}/#/runners`);
+    await see(runnerRow(B5));
+    const inventory = await (await fetch(`${base}/api/runners`)).json() as any;
+    const smallest = smallestWorkload(inventory.profiles);
+    const words = new Set<string>();
+    for (const r of inventory.runners.filter((x: any) => !x.declaredOnly)) {
+      const word = ELIGIBILITY_LABEL[runnerEligibility(r, smallest).state];
+      words.add(word);
+      await see(runnerRow(r.runnerId).getByText(word, { exact: true }));
+    }
+    assert.ok(words.has("Waiting for capacity") && words.has("Needs setup"), "the seeded runners show the words they were set up for");
+    await see(runnerRow("b5-old").getByText(/does not take jobs from Studio/));
+    await page.getByText(/^Planned capacity: /).click();
+    await see(runnerRow("azure-dedicated-vm-01").getByText("Configured, runner offline", { exact: true }));
+    await shot("b5-runners");
+
+    await call("PUT", "/settings/environments/b5-pool", { name: "B5 pool", runtime: "remote", pool: "b5" });
+    await call("PUT", "/settings/environments/b5-gpu", { name: "GPU pool", runtime: "remote", pool: "gpu-none" });
+    await page.goto(`${base}/#/settings/environments`);
+    const block = (name: string) => page.locator(".owner-block", { hasText: name });
+    await see(block("B5 pool").getByText("Waiting for capacity", { exact: true }));
+    await see(block("GPU pool").getByText("Needs setup", { exact: true }));
+    await see(block("GPU pool").getByText(/No runner daemon in the pool gpu-none is registered or declared/));
+    await see(page.locator(".owner-block", { has: page.locator("b", { hasText: /^b5-old$/ }) }).getByText("Needs setup", { exact: true }));
+    await shot("b5-settings-environments");
+    studio.store.mutate(s => { for (const id of Object.keys(s.leases)) if (id.startsWith("LEASE-B5-")) s.leases[id].status = "released"; delete s.runners["b5-old"]; });
+    assert.ok((await fetch(`${base}/api/settings/environments/b5-gpu`, { method: "DELETE" })).ok);
+  });
+
+  await t.test("attention links: a lost runner, an unanswered approval and a partial rollback each open the place to act", async () => {
+    b5Runner({ status: "offline" });
+    const task = await studio.createInitiative("Seeded runner loss", "Seeded attention for wave 2 B5", ini.repositoryIds, "demo");
+    const plan = await studio.planInitiative(task.id);
+    studio.approvePlan(plan.id);
+    const [first, second] = plan.packages;
+    studio.store.mutate(s => { s.plans[plan.id].executionTarget = { runnerId: B5, runtime: "dedicated-vm", platform: { os: "linux", architecture: "amd64" } }; });
+
+    // steps waiting on the plan's runner: the place to act is that runner
+    await page.goto(`${base}/#/work`);
+    const waiting = page.locator("a.list-row", { hasText: `waiting to run on runner ${B5}, which is offline` });
+    await see(waiting);
+    assert.equal(await waiting.getAttribute("href"), `#/runners?runner=${B5}`);
+    await waiting.click();
+    const pinned = page.locator(".card.pinned", { hasText: `Runner ${B5}` });
+    await see(pinned.getByText("Configured, runner offline", { exact: true }));
+    await see(pinned.getByText(/Restart its daemon/));
+    await shot("b5-attention-runner");
+
+    // an attempt running on it, and an earlier attempt whose permission request nobody answered
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    studio.store.mutate(s => {
+      const add = (executionId: string, wp: typeof first, state: any, extra: object = {}) => {
+        s.executions[executionId] = { executionId, attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture", state,
+          idempotencyKey: executionId, startedAt: iso(60), ...(state !== "Running" && { endedAt: iso(30) }), steering: [], ...extra } as any;
+      };
+      add("EX-B5-RUN", first, "Running", { placement: { runnerId: B5, runtime: "remote" } });
+      add("EX-B5-ASK", second, "Interrupted", { error: "controller restart" });
+      s.packageStates[packageKey(plan.id, first.metadata.id)].state = "Running";
+      s.packageStates[packageKey(plan.id, second.metadata.id)].state = "Interrupted";
+    });
+    studio.ledger.emitEvent({ eventType: "agent.approval.requested", initiativeId: task.id, executionId: "EX-B5-ASK", workPackageId: second.metadata.id,
+      payload: { id: "INT-B5", kind: "approval", tool: "command", reason: "npm install" } });
+    await page.goto(`${base}/#/work`);
+    const lost = page.locator("a.list-row", { hasText: `was running on runner ${B5}, which is offline` });
+    await see(lost);
+    assert.equal(await lost.getAttribute("href"), `#/work/${task.id}/run?pkg=${first.metadata.id}&ex=EX-B5-RUN`);
+    const lapsed = page.locator("a.list-row", { hasText: "a permission request (npm install) closed before anyone answered" });
+    await see(lapsed);
+    assert.equal(await lapsed.getAttribute("href"), `#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-B5-ASK&interaction=INT-B5`);
+    await shot("b5-attention-inbox");
+    await lost.click();
+    await see(page.getByRole("group", { name: new RegExp(`^${first.metadata.id} `) }).locator('button[aria-current="true"]'));
+    await page.goto(`${base}/#/work`);
+    await lapsed.click();
+    await see(page.getByRole("group", { name: new RegExp(`^${second.metadata.id} `) }).locator('button[aria-current="true"]'));
+    await see(page.getByText("The request this link pointed to is no longer open", { exact: false }));
+
+    // a rollback that could not undo everything: the group, with what is left in place
+    const at = new Date().toISOString();
+    studio.store.mutate(s => {
+      s.executions["EX-B5-RUN"].state = "Cancelled"; s.executions["EX-B5-ASK"].state = "Cancelled";
+      for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)].state = "Delivered";
+      s.batches["BATCH-B5"] = { id: "BATCH-B5", initiativeId: task.id, changeSetIds: [], state: "published", repositoryId: ini.repositoryIds[0], groupId: "GROUP-B5", createdAt: at,
+        steps: [{ step: "publish", ok: true, detail: "committed locally", at }] } as any;
+      s.deliveryGroups["GROUP-B5"] = { id: "GROUP-B5", initiativeId: task.id, batchIds: ["BATCH-B5"], state: "partial", createdAt: at, updatedAt: at,
+        detail: "web could not be delivered: HTTP 503. Some of it could not be undone and needs cleaning up by hand: node-service: the branch still has the delivered commit." };
+    });
+    await page.goto(`${base}/#/work`);
+    const partial = page.locator("a.list-row", { hasText: "Part of the delivery is still in place." });
+    await see(partial);
+    assert.equal(await partial.getAttribute("href"), `#/work/${task.id}/deliver?group=GROUP-B5`);
+    await partial.click();
+    await see(page.getByRole("alert").filter({ hasText: "Part of this delivery is still in place." }));
+    await see(page.locator(".now-line", { hasText: "The last delivery only partly went through." }));
+    await shot("b5-attention-partial");
+    studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
   await fetch(`${base}/api/initiatives/${second.id}/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
   await t.test("pages fit at common widths in both themes with the primary action fully visible", async () => {
-    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], ["settings/projects?project=side", ""], ["settings/agents", ""], [`work/${ini.id}/deliver`, ""], ["runners", ""], ["environments", ""]] as const;
+    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], ["settings/projects?project=side", ""], ["settings/agents", ""], [`work/${ini.id}/deliver`, ""], ["runners", ""], ["environments", ""],
+      // wave2-B5: the pinned runner and the eligibility words in Settings
+      [`runners?runner=${B5}`, ""], ["settings/environments", ""]] as const;
     for (const theme of THEMES) for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       for (const [hash, primary] of pages) {
@@ -469,5 +733,86 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     }
   });
 
+  assert.deepEqual(problems, [], "the browser reported no script errors");
+});
+
+// wave2-B1 (GitHub Phase 3, Calm Slice 4): CI and reviews on a delivered draft, from fixture webhooks, in the browser
+test("a delivered draft's GitHub timeline, its failing CI in attention, and the binding's permissions and required checks", { timeout: 240_000 }, async t => {
+  const { checkCounts } = await import("../apps/studio-web/src/views/CiTimeline.tsx");
+  const counts = { passed: 2, failed: 1, failing: ["test"], pending: 0, waiting: 1, waitingOn: ["Deploy preview"], other: 0, requested: [] } as any;
+  assert.equal(checkCounts(counts), "2 passed, 1 failed (test), 1 waiting (Deploy preview)");
+  assert.equal(checkCounts({ ...counts, passed: 0, failed: 0, waiting: 0 }), "No checks reported for this commit yet");
+
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); }
+  catch (e: any) { return t.skip(`Chromium could not start here: ${String(e.message).split("\n")[0]}`); }
+  const out = mkdtempSync(join(tmpdir(), "devstudio-web-ci-"));
+  t.after(async () => { await browser.close(); rmSync(out, { recursive: true, force: true }); });
+  await build({ configFile: join(root, "apps/studio-web/vite.config.ts"), logLevel: "silent", build: { outDir: out, emptyOutDir: true } });
+
+  const { connectedStudio, deliveredDraft } = await import("./github-fixture.ts");
+  const { fx, p, connection } = await connectedStudio(join(DATA, "ui-ci"));
+  const { initiative, binding, head, branch, number } = await deliveredDraft(p, connection.id, "Show CI on the draft");
+  fx.ci.rules.set("101:main", [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "test" }] } }]);
+  for (const [event, payload] of [
+    ["pull_request", await fx.pullPayload(number, "opened")],
+    ["check_run", fx.checkRun(101, { head_sha: head, name: "test", conclusion: "failure", branch, output: { title: "1 failing", summary: "expected 2, got 3" } })],
+    ["check_run", fx.checkRun(101, { head_sha: head, name: "lint", conclusion: "success", branch })],
+    ["pull_request_review", await fx.pullPayload(number, "submitted", fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: head }))],
+  ] as const) p.githubCi.receive(fx.webhook(event, payload));
+  await p.githubCi.drain();
+
+  const app = Fastify({ forceCloseConnections: true });
+  await registerRoutes(app, p);
+  await app.register(fastifyStatic, { root: out, prefix: "/" });
+  app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(() => app.close());
+  const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" })).newPage();
+  const problems: string[] = [];
+  page.on("pageerror", (e: Error) => problems.push(e.message));
+  const see = (locator: any, timeout = 15_000) => locator.waitFor({ state: "visible", timeout });
+
+  // attention: a finished task still needs a person while its draft's CI fails, and the item opens the Deliver tab
+  await page.goto(base);
+  const item = page.getByRole("link", { name: /CI is failing on the draft pull request for acme\/widgets: test/ });
+  await see(item);
+  await item.click();
+  await page.waitForURL(new RegExp(`#/work/${initiative.id}/deliver`));
+
+  // Deliver: the timeline per repository
+  const timeline = page.getByLabel("GitHub timeline for acme/widgets");
+  await see(timeline);
+  for (const words of [/^Pushed/, /^Draft opened as #1 against/, "Checks: 1 passed, 1 failed (test)", "Reviews: approved by reviewer-b"]) await see(timeline.getByText(words).first());
+  await see(timeline.getByText("Checks failing", { exact: true }));
+  await timeline.getByText("Check details (2)").click();
+  await see(timeline.getByText("1 failing: expected 2, got 3"));
+  await page.getByRole("button", { name: "Check GitHub now" }).click();
+  await see(timeline.getByText("Required by main's rules: test"));
+  await see(timeline.getByText(/checked/).first());
+
+  // the head moves on GitHub: the old failure becomes history and the attention item goes away
+  const moved = await fx.commitOnGitHub(101, branch, "fix.txt", "fixed");
+  fx.touchPull(number);
+  p.githubCi.receive(fx.webhook("pull_request", await fx.pullPayload(number, "synchronize")));
+  p.githubCi.receive(fx.webhook("check_run", fx.checkRun(101, { head_sha: moved, name: "test", conclusion: "success", branch })));
+  await p.githubCi.drain();
+  await see(timeline.getByText(/^The branch moved to/), 20_000);
+  await see(timeline.getByText("Checks passed", { exact: true }));
+  await see(timeline.getByText("Earlier commits on this draft (1)"));
+
+  // repository detail: what the binding grants and the branch's required checks
+  await page.goto(`${base}/#/settings/projects?id=${binding.repositoryId}`);
+  await page.getByText("GitHub permissions and required checks").click();
+  await see(page.getByText("Seeing CI").first());
+  await see(page.getByText(/^Required checks on/));
+  assert.match(await page.getByText(/^Required checks on/).innerText(), /main: test/);
+
+  // Connections: event health beside the connection
+  await page.goto(`${base}/#/settings/connections`);
+  await see(page.getByText(/events? received, last/));
+  await see(page.getByText("Polling only when asked"));
   assert.deepEqual(problems, [], "the browser reported no script errors");
 });

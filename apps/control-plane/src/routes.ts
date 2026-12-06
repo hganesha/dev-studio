@@ -13,6 +13,8 @@ import { registerEnvironmentRoutes } from "./environment-routes.ts";
 import { registerScopeRoutes } from "./scope-routes.ts";
 import { ScopeError } from "./scope.ts";
 import { registerSkillRoutes } from "./skill-routes.ts";
+import { registerHarnessIntegrationRoutes, steerExecution } from "./harness-integration-routes.ts"; // wave2-B3
+import { steeringModes } from "./harness-integrations.ts"; // wave2-B3
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -52,6 +54,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
   await registerEnvironmentRoutes(app, p);
   await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
+  await (await import("./model-routes.ts")).registerModelRoutes(app, p); // wave2-B2: model connections and execution profiles
 
   app.get("/api/settings/personal-github", async () => p.githubSettings());
   app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
@@ -125,7 +128,9 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id, { planningVariant: req.body?.planningVariant })
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
-  const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
+  const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id),
+    runners: () => p.runnerInventory(), events: (id: string) => p.ledger.query({ executionId: id }), // wave2-B5
+    legacyCiPolling: p.githubCi.legacyPolling }); // wave2-B1
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
   // the Deliver tab's one read model: summary, group, batches and deliveries from the same snapshot
   app.get("/api/initiatives/:id/delivery", wrap(async (req) => deliveryView(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(),
@@ -186,7 +191,8 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     const ex = S().executions[req.params.id]; if (!ex) throw new Error("unknown execution");
     const role = req.studioIdentity?.role;
     const approve = !role || role === "approver" || role === "admin";
-    return { execution: ex, environment: ex.environmentId ? S().environments[ex.environmentId] : null, lease: ex.leaseId ? S().leases[ex.leaseId] : null, changeSet: ex.changeSetId ? S().changeSets[ex.changeSetId] : null, evidence: ex.evidenceRef ? p.artifacts.getJson(ex.evidenceRef) : null, report: ex.reportRef ? p.artifacts.getJson(ex.reportRef) : null, checkpoint: ex.checkpointRef ? { ...S().checkpoints[ex.checkpointRef], currentDiff: undefined, diffBytes: S().checkpoints[ex.checkpointRef]?.currentDiff.length } : null, events: p.ledger.query({ executionId: ex.executionId }), interactions: p.engine.pendingInteractions(ex.executionId), interactionPermissions: { approve, reply: approve || role === "operator" } };
+    return { execution: ex, environment: ex.environmentId ? S().environments[ex.environmentId] : null, lease: ex.leaseId ? S().leases[ex.leaseId] : null, changeSet: ex.changeSetId ? S().changeSets[ex.changeSetId] : null, evidence: ex.evidenceRef ? p.artifacts.getJson(ex.evidenceRef) : null, report: ex.reportRef ? p.artifacts.getJson(ex.reportRef) : null, checkpoint: ex.checkpointRef ? { ...S().checkpoints[ex.checkpointRef], currentDiff: undefined, diffBytes: S().checkpoints[ex.checkpointRef]?.currentDiff.length } : null, events: p.ledger.query({ executionId: ex.executionId }), interactions: p.engine.pendingInteractions(ex.executionId), interactionPermissions: { approve, reply: approve || role === "operator" },
+      steeringModes: steeringModes(ex) /* wave2-B3 */ };
   }));
   app.get("/api/executions/:id/preview", wrap(async (req, reply) => {
     const execution = S().executions[req.params.id];
@@ -196,7 +202,8 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     if (!artifact) return err(reply, "preview unavailable", 404);
     return reply.header("Cache-Control", "private, no-store").send({ document: artifact.toString("utf8") });
   }));
-  app.post("/api/executions/:id/steer", wrap(async (req) => { return p.engine.steer(req.params.id, req.body.instruction, req.studioIdentity?.id, req.body.interrupt === true); }));
+  // wave2-B3: steering names one of the choices the attempt's integration supports
+  app.post("/api/executions/:id/steer", wrap(async (req) => steerExecution(p, req.params.id, req.body ?? {}, req.studioIdentity?.id)));
   app.post("/api/executions/:id/interactions/:requestId/reply", wrap(async (req) =>
     p.engine.respondToInteraction(req.params.id, req.params.requestId, { kind: "question", answers: req.body?.answers }, req.studioIdentity?.id)));
   app.post("/api/executions/:id/interactions/:requestId/approval", wrap(async (req) =>
@@ -315,4 +322,5 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.post("/api/gc", wrap(async () => ({ removed: await p.gc() })));
   registerPromptRoutes(app, p);
   registerSkillRoutes(app, p); // wave1-B3
+  registerHarnessIntegrationRoutes(app, p); // wave2-B3
 }

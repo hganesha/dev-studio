@@ -209,6 +209,8 @@ export interface WorkPackage {
     scope: { writable: string[]; protected: string[] };
     workflow?: Workflow;
     skillLock?: SkillLockEntry[];
+    // wave2-B4: the skills this step took from a project or repository skill profile, in order (also in skills and skillLock)
+    profileSkills?: ProfileSkillOrigin[];
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
@@ -278,7 +280,9 @@ export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<Complexity
  */
 export type ModelTierSource = "package" | "runner" | "environment" | "table"
   /** wave1-B: the table came from the task's repository, project or Studio workspace defaults (scoped settings) */
-  | "repository" | "project" | "workspace";
+  | "repository" | "project" | "workspace"
+  /** wave2-B2: the tier table of the execution profile the plan was made with */
+  | "profile";
 
 /**
  * A named place where work runs: one runtime, optionally narrowed to one runner pool. A step lands in the environment that
@@ -344,6 +348,8 @@ export interface Initiative {
   planId?: string;
   /** The project this task belongs to. Records made before projects existed have none and resolve to `DEFAULT_PROJECT_ID`. */
   projectId?: string;
+  /** wave2-B2: an execution profile chosen for this task, over its project's and workspace's defaults */
+  executionProfile?: string;
 }
 
 // ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────
@@ -357,7 +363,11 @@ export const DEFAULT_STUDIO_WORKSPACE_ID = "default";
 export const DEFAULT_PROJECT_ID = "default";
 
 /** The settings that resolve through scopes, most specific first: task → repository → project → workspace → installation → seed. */
-export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose"] as const;
+export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose",
+  "harnessIntegrations", // wave2-B3
+  "skillProfile", // wave2-B4
+  "executionProfile", // wave2-B2
+] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
 export interface ScopedDefaults {
@@ -368,7 +378,22 @@ export interface ScopedDefaults {
   modelTiers?: ModelTierTable;
   rkp?: RkpOptions | null;
   decompose?: boolean;
+  // wave2-B3: each harness's integration and protocol (docs/wave2-workchunks.md §3). The YAML `harnessSettings` is the seed;
+  // a scope that names a harness replaces the broader scope's choice for that harness.
+  harnessIntegrations?: HarnessIntegrationSettings;
+  // wave2-B4
+  /** ordered domain skills a project's or repository's change steps lock after their workflow skill (set at project or repository scope) */
+  skillProfile?: SkillProfileEntry[];
+  /** wave2-B2: the ID of an execution profile in the scope's Studio workspace */
+  executionProfile?: string;
 }
+// wave2-B3
+export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
+// wave2-B4: project skill profiles (docs/harness-skills-catalog.md §3)
+/** One skill of a profile: a registered skill ID and, for a bundled skill, the binding policy its lock starts with. */
+export interface SkillProfileEntry { skill: string; bindingPolicy?: SkillBindingPolicy }
+/** Where a step's profile skill came from. */
+export interface ProfileSkillOrigin { skill: string; source: "repository" | "project"; sourceId: string; revision: string }
 export type SettingScope = "task" | "repository" | "project" | "workspace" | "installation" | "seed";
 /** A broader scope's policy: the key takes that scope's value and narrower scopes (and tasks) cannot change it. */
 export interface SettingLock { reason: string; by: string; at: string }
@@ -469,6 +494,8 @@ export interface ExecutionPlan {
   planningArtifacts?: { prompt: string; reply?: string };
   /** The named planning-prompt variant chosen on Analyse & plan, when not the active revision (docs/prompt-plan.md §4.5). */
   promptVariant?: string;
+  /** wave2-B2: the execution profile the plan was made with, pinned. The approved digest covers it only when present. */
+  executionProfile?: PlanExecutionProfile;
 }
 
 /** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */
@@ -514,6 +541,11 @@ export interface HarnessSettings {
   integration: "auto" | HarnessIntegrationId;
   protocol: "cli" | "acp" | "auto";
 }
+// wave2-B3: how an instruction reaches a running agent. `now` joins the open turn (Codex App Server `turn/steer`),
+// `next-turn` is the next prompt of the same session (ACP), `interrupt` stops the open turn and prompts with it (ACP), and
+// `next-attempt` waits for a new attempt's brief (headless CLIs, or an attempt that is not running).
+export type SteeringMode = "now" | "next-turn" | "interrupt" | "next-attempt";
+export interface SteeringChoice { mode: SteeringMode; instruction: string; by: string; at: string; delivery: "live" | "next-attempt" }
 
 export interface LaunchDescriptor {
   readonly v: 1;
@@ -1059,6 +1091,9 @@ export interface ExecutionAttempt {
     upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
+  // wave2-B3: the scope that chose this attempt's integration setting, and each steering choice with who made it
+  integrationSetting?: { source: SettingScope | "profile"; sourceId?: string };
+  steeringChoices?: SteeringChoice[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel;
     /** the task-brief variant chosen in the Dispatch options (docs/prompt-plan.md §4.5), and the revision it named then */
     briefVariant?: string; briefRevision?: number };
@@ -1348,6 +1383,121 @@ export interface GitHubOperation {
   updatedAt: string;
 }
 
+// wave2-B1 ───────── GitHub CI and review visibility (docs/github-integration-plan.md §4 "Observe CI", Phase 3) ─────────
+
+/** The GitHub webhook events Studio accepts; anything else is answered and dropped without being stored. */
+export const GITHUB_WEBHOOK_EVENTS = ["check_run", "check_suite", "status", "workflow_run", "pull_request", "pull_request_review",
+  "installation", "installation_repositories", "installation_target"] as const;
+export type GitHubWebhookEvent = typeof GITHUB_WEBHOOK_EVENTS[number];
+
+/**
+ * One check result for one exact head, normalized from a webhook or a poll (both produce the same shape, so both reach the same
+ * state). `key` names one producer's run or context: a check run by its ID, a commit status by its context, a workflow run by
+ * workflow and run. Free text (`excerpt`) is bounded and redacted before it is stored.
+ */
+export interface GitHubCheckEntry {
+  key: string;
+  kind: "check-run" | "check-suite" | "status" | "workflow-run";
+  name: string;
+  /** Who reported it: the check's App slug (`github-actions`, …), or `status` for commit statuses. */
+  producer?: string;
+  /** missing, cancelled, skipped, failed and awaiting approval are distinct (plan §4) */
+  state: "queued" | "running" | "waiting" | "passed" | "failed" | "cancelled" | "skipped" | "neutral" | "timed-out" | "action-required" | "stale";
+  /** GitHub's own numbers: the check run or workflow run ID, the run number and attempt. */
+  id?: number;
+  runNumber?: number;
+  attempt?: number;
+  /** A check run's check suite: GitHub Actions names a job's check run after the job alone, so two workflows' `build` jobs
+   *  differ only by suite (each workflow run is one suite; a re-run keeps it). */
+  suiteId?: number;
+  /** When the described thing last changed, from GitHub's payload (orders observations, whatever order they arrive in). */
+  describedAt: string;
+  url?: string;
+  /** A short, redacted excerpt: the check's own summary, or the failing lines of a job log. */
+  excerpt?: string;
+  /** Set once Studio has read this failed job's log for an excerpt (so it is read once). */
+  logChecked?: boolean;
+}
+
+export interface GitHubReviewEntry { id: number; reviewer: string; state: "approved" | "changes-requested" | "commented" | "dismissed" | "pending"; submittedAt: string; url?: string }
+
+/** CI and review state for one repository at one exact head commit. A run for another head never changes this record. */
+export interface GitHubCiRecord {
+  /** `${host}:${githubRepositoryId}:${headSha}` */
+  id: string;
+  host: string;
+  githubRepositoryId: number;
+  headSha: string;
+  checks: Record<string, GitHubCheckEntry>;
+  /** Reviews submitted while this commit was the pull request's head. */
+  reviews: Record<string, GitHubReviewEntry>;
+  /** How Studio learned it: the last webhook and the last poll that described this head. */
+  seen: { webhookAt?: string; pollAt?: string };
+  /** The last finished CI result Studio recorded as an event for this head (so each result is recorded once). */
+  reported?: "passing" | "failing";
+  updatedAt: string;
+}
+
+/** A pull request Studio tracks, as GitHub last described it (by `updated_at`, not by arrival). */
+export interface GitHubPullRequestRecord {
+  /** `${host}:${githubRepositoryId}:${number}` */
+  id: string;
+  host: string;
+  githubRepositoryId: number;
+  number: number;
+  headSha: string;
+  headRef?: string;
+  baseRef?: string;
+  state: "open" | "closed" | "merged";
+  draft?: boolean;
+  /** GitHub's `updated_at` of the description this record holds. */
+  describedAt: string;
+  /** Every head this pull request has had, oldest first, with when Studio saw it. */
+  heads: { sha: string; at: string }[];
+  /** What the base branch's rules require, when GitHub reports it (Metadata read on the rules endpoint). */
+  requiredChecks?: string[];
+}
+
+/**
+ * The signed webhook inbox. A delivery is stored under GitHub's delivery ID before it is processed, so a replay is a no-op.
+ * Only normalized, redacted facts are kept: never the raw payload.
+ */
+export interface GitHubWebhookDelivery {
+  deliveryId: string;
+  connectionId: string;
+  event: GitHubWebhookEvent;
+  action?: string;
+  installationId?: number;
+  githubRepositoryId?: number;
+  /** sha256 of the raw body: a replay with a different body is noted, never applied */
+  bodyDigest: string;
+  receivedAt: string;
+  /** When what it describes happened, from the payload; the worker applies entries in this order. */
+  describedAt: string;
+  state: "received" | "processed" | "ignored" | "failed";
+  detail?: string;
+  processedAt?: string;
+  /** Times GitHub sent this delivery ID again after it was stored. */
+  replays?: number;
+  /** The normalized facts the worker applies (checks, a pull request, reviews, an installation change). */
+  facts: GitHubWebhookFacts;
+}
+
+export interface GitHubWebhookFacts {
+  host?: string;
+  headSha?: string;
+  checks?: GitHubCheckEntry[];
+  pullRequest?: Omit<GitHubPullRequestRecord, "id" | "heads" | "requiredChecks">;
+  review?: GitHubReviewEntry & { headSha: string; pullRequest: number };
+  /** the branches the event names for its head (a check suite's or run's head branch, a status's branches) */
+  branches?: string[];
+  /** the numbers of the pull requests a check or workflow run names (GitHub lists them on the run) */
+  pullRequests?: number[];
+  /** an installation change: what happened, for the installation the delivery names */
+  installation?: { change: string; repositoriesAdded?: number; repositoriesRemoved?: number };
+}
+// wave2-B1 end
+
 // ───────────────────────── Events (§37) ─────────────────────────
 export interface EngineeringEvent {
   eventId: string;
@@ -1385,3 +1535,60 @@ export const EVENT_CATALOG = [
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
   "project.created", "project.updated", "project.deleted", "settings.scope.updated",
 ] as const;
+
+// ───────── Model connections and execution profiles (wave2-B2; docs/runtime-expansion-plan.md Phase 2) ─────────
+export const MODEL_PROVIDERS = ["anthropic", "openai"] as const;
+export type ModelProvider = typeof MODEL_PROVIDERS[number];
+/**
+ * A model provider account that runs in a Studio workspace can be bound to. It holds no secret: the key lives in the secret
+ * store under this connection's ID (`model-provider-key`), and only whether it is set is ever shown.
+ */
+export interface ModelConnection {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  provider: ModelProvider;
+  /** an https address to use instead of the provider's public API, such as a company gateway */
+  baseUrl?: string;
+  /** the hosts a run bound to this connection may reach through the Docker model proxy */
+  hosts: string[];
+  state: "active" | "revoked";
+  /** the last probe: when, whether the provider accepted the key, and the models it listed */
+  probe?: { at: string; ok: boolean; models: string[]; detail: string };
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+/** A named way to run work: the harness, which of its integrations, the model connection and the tier table. */
+export interface ExecutionProfile {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  harness: HarnessId;
+  integration: "auto" | HarnessIntegrationId;
+  /** absent: the harness uses the credential configured on its runner, as before profiles */
+  connectionId?: string;
+  /** a tier table layer for this profile's harness, over the task's scoped table */
+  modelTiers?: ModelTierTable;
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+/** What a plan pins of its execution profile: the route its steps run on, whatever later edits change. */
+export interface PlanExecutionProfile {
+  id: string;
+  revision: number;
+  name: string;
+  harness: HarnessId;
+  integration: "auto" | HarnessIntegrationId;
+  connectionId?: string;
+  modelTiers?: ModelTierTable;
+  /** where the profile choice came from: the task, a repository, the project, the workspace or the installation */
+  source: SettingScope;
+}
