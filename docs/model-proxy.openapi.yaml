@@ -1,0 +1,102 @@
+openapi: 3.1.0
+info:
+  title: Dev Studio Docker model proxy
+  version: 1.0.0
+  description: |
+    Each provisioned proxy listens on port 8080 on the execution's private Docker network.
+    Its broker routes forward bytes and the query string to the configured model provider.
+    The proxy supplies the bound connection's credential. The caller supplies the provider's payload.
+
+    The sidecar also supports the HTTP CONNECT transport to configured hosts on port 443.
+    A successful CONNECT switches the connection to a TLS tunnel. CONNECT uses an authority
+    as its request target and is documented here separately from the path operations below.
+servers:
+  - url: http://{proxy}:8080
+    variables:
+      proxy:
+        default: runtime-model-proxy
+        description: Docker hostname allocated to the execution's model proxy.
+security: []
+paths:
+  /healthz:
+    get:
+      operationId: getModelProxyHealth
+      summary: Check that the private proxy is listening
+      responses:
+        '200':
+          description: The body is the two bytes ok. The sidecar omits the Content-Type header.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+  /broker/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RouteId'
+    get:
+      operationId: getProviderRoot
+      summary: Forward GET to the configured provider base path
+      responses:
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        default: { $ref: '#/components/responses/ProviderResponse' }
+    post:
+      operationId: postProviderRoot
+      summary: Forward POST to the configured provider base path
+      requestBody: { $ref: '#/components/requestBodies/ProviderBody' }
+      responses:
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        default: { $ref: '#/components/responses/ProviderResponse' }
+  /broker/{id}/{providerPath}:
+    parameters:
+      - $ref: '#/components/parameters/RouteId'
+      - name: providerPath
+        in: path
+        required: true
+        description: |
+          Provider-relative path. The sidecar matches the entire remaining path, including
+          literal slashes between segments. For example, use /broker/example/v1/models.
+          Clients constructing URLs should preserve those segment separators.
+        x-captures-remaining-path: true
+        schema: { type: string }
+        example: v1/models
+    get:
+      operationId: getProviderResource
+      summary: Forward a provider GET request
+      responses:
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        default: { $ref: '#/components/responses/ProviderResponse' }
+    post:
+      operationId: postProviderResource
+      summary: Forward a provider POST request
+      requestBody: { $ref: '#/components/requestBodies/ProviderBody' }
+      responses:
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        default: { $ref: '#/components/responses/ProviderResponse' }
+components:
+  parameters:
+    RouteId:
+      name: id
+      in: path
+      required: true
+      description: Broker route configured for this execution.
+      schema: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+  requestBodies:
+    ProviderBody:
+      description: The provider defines the media type and payload.
+      content:
+        '*/*': {}
+  responses:
+    ProviderResponse:
+      description: The upstream provider determines the status, media type and streamed response body.
+      content:
+        '*/*': {}
+    Forbidden:
+      description: The proxy refused the route or destination with an empty body, or the provider returned HTTP 403.
+      content:
+        '*/*': {}
+    BadGateway:
+      description: The upstream request failed, or the provider returned HTTP 502.
+      content:
+        '*/*': {}
