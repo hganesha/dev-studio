@@ -5,6 +5,7 @@ import type {
   EnvironmentLease, RunnerRegistration, ChangeSet, IntegrationBatch, DeliveryRecord, DeliveryGroup, WorkPackageState, PortableCheckpoint, ModelTierTable, RunEnvironment,
   StudioWorkspace, Project, ScopedSettingsRecord,
   GitHubAppConnection, GitHubInstallationRecord, RepositoryBinding, GitHubOperation,
+  ModelConnection, ExecutionProfile, // wave2-B2
 } from "../contracts/index.ts";
 import { DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID } from "../contracts/index.ts";
 
@@ -56,6 +57,9 @@ export interface OperationalState {
   projects: Record<string, Project>;
   /** Repository-scope defaults, kept apart from the repository record so registration never touches them. */
   repositorySettings: Record<string, ScopedSettingsRecord>;
+  // wave2-B2: model connections (no secrets here; keys live in secrets.json) and execution profiles, per Studio workspace
+  modelConnections: Record<string, ModelConnection>;
+  executionProfiles: Record<string, ExecutionProfile>;
   meta: { createdAt: string; restarts: number; lastStart?: string };
 }
 
@@ -64,6 +68,7 @@ const empty = (): OperationalState => ({
   leases: {}, fencing: {}, runners: {}, changeSets: {}, checkpoints: {}, batches: {}, deliveries: {}, deliveryGroups: {}, idempotency: {}, settings: {},
   studioWorkspaces: {}, projects: {}, repositorySettings: {},
   githubApps: {}, githubInstallations: {}, repositoryBindings: {}, githubOperations: {},
+  modelConnections: {}, executionProfiles: {}, // wave2-B2
   meta: { createdAt: new Date().toISOString(), restarts: 0 },
 });
 

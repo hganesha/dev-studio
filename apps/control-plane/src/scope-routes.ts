@@ -149,6 +149,12 @@ function scopeChecks(p: Platform): ScopeChecks {
         }
         case "/api/github/operations": return keep<{ branch: string }>(payload, op => of.initiative(initiativeIdOf(op.branch.replace(/^devstudio\/delivery\//, ""))));
         case "/api/projects": return Array.isArray(payload) ? (payload as { id: string }[]).filter(item => visible(of.project(item.id))) : payload;
+        // wave2-B2: model connections and execution profiles belong to a Studio workspace
+        case "/api/execution-profiles": return keep<{ studioWorkspaceId: string }>(payload, x => of.workspace(x.studioWorkspaceId));
+        case "/api/model-connections": {
+          const view = payload as { connections?: { studioWorkspaceId: string }[] };
+          return Array.isArray(view.connections) ? { ...view, connections: view.connections.filter(c => visible(of.workspace(c.studioWorkspaceId))) } : payload;
+        }
         default: return payload;
       }
     },

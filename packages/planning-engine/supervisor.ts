@@ -166,5 +166,6 @@ export function finalizePlan(base: Awaited<ReturnType<PiSupervisor["plan"]>>, re
 }
 
 export function approvedPlanDigest(plan: ExecutionPlan) {
-  return digestOf({ id: plan.id, revision: plan.revision, initiativeId: plan.initiativeId, packages: plan.packages, design: plan.solutionDesign, conflicts: plan.conflicts, ...(plan.executionTarget && { executionTarget: plan.executionTarget }) });
+  return digestOf({ id: plan.id, revision: plan.revision, initiativeId: plan.initiativeId, packages: plan.packages, design: plan.solutionDesign, conflicts: plan.conflicts, ...(plan.executionTarget && { executionTarget: plan.executionTarget }),
+    ...(plan.executionProfile && { executionProfile: plan.executionProfile }) }); // wave2-B2: only plans that pin a profile carry it
 }

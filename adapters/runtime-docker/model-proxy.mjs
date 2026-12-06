@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { lookup } from "node:dns/promises";
 import { connect, isIPv4 } from "node:net";
 
@@ -79,14 +80,60 @@ function readClientHello(client, initial, allowed) {
   });
 }
 
-/** The public listener accepts HTTPS CONNECT to exact approved domains. TLS remains end to end. */
-export function createModelProxy(hostnames, { resolve = lookup, dial = connect } = {}) {
+// wave2-B2: headers a brokered request never passes on. The agent's own credentials and hop-by-hop headers are dropped.
+const DROPPED = new Set(["host", "authorization", "x-api-key", "proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "te", "trailer"]);
+
+/** wave2-B2: checks brokered routes: an https origin on an allowlisted host, the provider's key header and a key. */
+function checkBrokers(brokers, hosts) {
+  for (const [id, route] of Object.entries(brokers)) {
+    let origin;
+    try { origin = new URL(route.origin); } catch { throw new Error("invalid brokered model route"); }
+    if (!/^[a-z0-9-]{1,64}$/.test(id) || origin.protocol !== "https:" || origin.port || origin.search || origin.username || !hosts.has(origin.hostname) ||
+        !["authorization", "x-api-key"].includes(route.header) || typeof route.key !== "string" || route.key.length < 4 || /[\s\0]/.test(route.key)) {
+      throw new Error("invalid brokered model route");
+    }
+  }
+}
+
+/**
+ * The public listener accepts HTTPS CONNECT to exact approved domains. TLS remains end to end.
+ *
+ * wave2-B2: `brokers` adds brokered routes for runtimes that can point a harness at the proxy. A plain HTTP request to
+ * `/broker/<route>/<path>` goes on over HTTPS to the route's origin, on the same allowlist and address checks as CONNECT,
+ * with the provider key added here, so the key stays in this process and never enters the agent's container.
+ */
+export function createModelProxy(hostnames, { resolve = lookup, dial = connect, brokers = {}, upstream = httpsRequest } = {}) {
   const hosts = new Set(hostnames);
   if (!hosts.size || [...hosts].some(host => !validHost(host))) throw new Error("invalid model endpoint allowlist");
+  checkBrokers(brokers, hosts);
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000 }, (req, res) => {
+    const brokered = /^\/broker\/([a-z0-9-]{1,64})(\/[^?#]*)?(\?[^#]*)?$/.exec(req.url ?? "");
     if (req.method === "GET" && req.url === "/healthz") res.writeHead(200).end("ok");
-    else res.writeHead(403).end();
+    else if (brokered && Object.hasOwn(brokers, brokered[1]) && (req.method === "GET" || req.method === "POST")) {
+      void forward(req, res, brokers[brokered[1]], brokered[2] ?? "/", brokered[3] ?? "");
+    } else res.writeHead(403).end();
   });
+  async function forward(req, res, route, path, query) {
+    const origin = new URL(route.origin);
+    try {
+      const addresses = await resolve(origin.hostname, { family: 4, all: true });
+      if (!addresses.length || !addresses.every(entry => publicAddress(entry.address))) { res.writeHead(403).end(); return; }
+      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => !DROPPED.has(name)));
+      headers.host = origin.hostname;
+      headers[route.header] = route.header === "authorization" ? `Bearer ${route.key}` : route.key;
+      const out = upstream({ host: addresses[0].address, servername: origin.hostname, port: 443, method: req.method, headers,
+        path: origin.pathname.replace(/\/+$/, "") + path + query, timeout: 120_000 }, response => {
+        res.writeHead(response.statusCode ?? 502, Object.fromEntries(Object.entries(response.headers).filter(([name]) => !DROPPED.has(name))));
+        response.pipe(res);
+      });
+      out.on("timeout", () => out.destroy(new Error("upstream timeout")));
+      out.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+      req.pipe(out);
+    } catch {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    }
+  }
   server.maxConnections = 128;
   server.on("connect", async (request, client, head) => {
     const host = /^([a-zA-Z0-9.-]+):443$/.exec(request.url ?? "")?.[1].toLowerCase();

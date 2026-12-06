@@ -253,3 +253,39 @@ test("a policy-locked model tier holds against runner and environment defaults",
     await app.close();
   }
 });
+
+// wave2-B2: the execution profile is a scoped key like the others
+test("a locked execution profile holds against the project, the repository and a task's own choice", async () => {
+  const studio = await createPlatform({ dataDir: join(DATA, "profile-lock"), reconcile: false });
+  const [repo] = await studio.bootstrapFixtures(["node-service"]);
+  const { app, call } = await serve(studio);
+  try {
+    const approved = (await call("POST", "/api/execution-profiles", { name: "Approved", harness: "fixture" })).body;
+    const other = (await call("POST", "/api/execution-profiles", { name: "Other", harness: "fixture" })).body;
+    assert.equal((await call("POST", "/api/projects", { id: "beta", name: "Beta", repositoryIds: [repo.id] })).status, 201);
+    // unlocked, the project's choice wins over the workspace's and says what it overrides
+    assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: 0, set: { executionProfile: approved.id } })).status, 200);
+    assert.equal((await call("PUT", "/api/scopes/project/beta/settings", { revision: 0, set: { executionProfile: other.id } })).status, 200);
+    let effective = (await call("GET", "/api/effective-settings?projectId=beta")).body.settings.executionProfile;
+    assert.deepEqual([effective.value, effective.source, effective.inherited.value, effective.inherited.source], [other.id, "project", approved.id, "workspace"]);
+    // a profile of another Studio workspace is refused for this one's project
+    assert.equal((await call("POST", "/api/studio-workspaces", { id: "elsewhere", name: "Elsewhere" })).status, 201);
+    const foreign = (await call("POST", "/api/execution-profiles", { name: "Foreign", harness: "fixture", studioWorkspaceId: "elsewhere" })).body;
+    assert.match((await call("PUT", "/api/scopes/project/beta/settings", { revision: 1, set: { executionProfile: foreign.id } })).body.error, /another Studio workspace/);
+
+    // the workspace locks its profile: it applies to the project, and nothing narrower can change it
+    assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: 1, lock: { executionProfile: "Runs use the approved gateway" } })).status, 200);
+    effective = (await call("GET", "/api/effective-settings?projectId=beta")).body.settings.executionProfile;
+    assert.deepEqual([effective.value, effective.source, effective.lock.scope, effective.lock.reason], [approved.id, "workspace", "workspace", "Runs use the approved gateway"]);
+    const project = await call("PUT", "/api/scopes/project/beta/settings", { revision: 1, set: { executionProfile: other.id } });
+    assert.deepEqual([project.status, project.body.code], [423, "policy-locked"]);
+    assert.equal((await call("PUT", `/api/scopes/repository/${repo.id}/settings`, { revision: 0, set: { executionProfile: other.id } })).status, 423);
+    const task = (await call("POST", "/api/initiatives", { title: "Locked", objective: "Locked", repositoryIds: [repo.id], workflow: "feature", projectId: "beta" })).body;
+    const chosen = await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId: other.id });
+    assert.deepEqual([chosen.status, chosen.body.code], [423, "policy-locked"]);
+    assert.equal((await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId: approved.id })).status, 200, "choosing the locked value itself is fine");
+    assert.equal(studio.models.planProfile(task.id)?.id, approved.id);
+  } finally {
+    await app.close();
+  }
+});

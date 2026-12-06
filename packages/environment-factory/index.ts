@@ -27,6 +27,8 @@ export interface EnvironmentRequest {
   requiredRuntime?: RuntimeKind;
   revision?: number;
   environmentId?: string;
+  /** wave2-B2: the hosts of the run's bound model connection; they replace the harness's fixed endpoints for model egress */
+  modelHosts?: string[];
 }
 
 /**
@@ -63,7 +65,8 @@ export class EnvironmentFactory {
         repository: req.repositoryId, commit: req.commit, workPackage: req.workPackage, isolation, network,
       });
       const physicalPlan = bindRuntime({ logicalPlan, lock, graph, policy: this.policy, registry: this.registry, runnerInventory: inventory,
-        requireLive: req.requireLive, imageIndex: this.images, preferRuntime: req.preferRuntime, requiredRuntime: req.requiredRuntime });
+        requireLive: req.requireLive, imageIndex: this.images, preferRuntime: req.preferRuntime, requiredRuntime: req.requiredRuntime,
+        modelHosts: req.modelHosts }); // wave2-B2
       return { lock, logicalPlan, physicalPlan };
     };
     let { lock, logicalPlan, physicalPlan } = pin(runners);
