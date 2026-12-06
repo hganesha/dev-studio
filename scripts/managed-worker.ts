@@ -1,4 +1,5 @@
 /** Launch the unmodified pull-v1 daemon with a private rotating ticket. Provider credentials never enter a job. */
+import { awsInstanceProof } from "../adapters/cloud-aws/identity.ts";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -9,6 +10,7 @@ import { ROOT } from "../packages/common/fsutil.ts";
 
 async function instanceProof(provider: string, origin: string, nonce: string): Promise<string> {
   if (provider === "gcp") return googleInstanceProof(origin, nonce);
+  if (provider === "aws") return awsInstanceProof(process.env.AWS_REGION ?? "", nonce);
   if (provider === "azure") {
     const url = "http://169.254.169.254/metadata/attested/document?api-version=2021-02-01&nonce=" + nonce;
     const response = await fetch(url, { headers: { Metadata: "true" }, signal: AbortSignal.timeout(5000), redirect: "error" });

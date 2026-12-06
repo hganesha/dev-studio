@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CloudBuild, type CloudBuildConfig } from "../../adapters/cloud-gcp/build.ts";
 import { GcePool, type GceConfig } from "../../adapters/cloud-gcp/pool.ts";
+import { CodeBuildBuilder, type CodeBuildConfig } from "../../adapters/cloud-aws/build.ts";
+import { AutoScalingPool, type AsgConfig } from "../../adapters/cloud-aws/pool.ts";
 import { AcrBuilder, type AcrConfig } from "../../adapters/cloud-azure/build.ts";
 import { AzureScaleSet, type VmssConfig } from "../../adapters/cloud-azure/pool.ts";
 import type { ManagedImage, PhysicalRuntimePlan } from "../contracts/index.ts";
@@ -12,6 +14,7 @@ import { WorkerPool, type PoolState } from "./pool.ts";
 type ManagedConfig = { policy: PoolPolicy; pins: Record<string, string> } & (
   | { provider: "azure"; build: AcrConfig; pool: VmssConfig }
   | { provider: "gcp"; build: CloudBuildConfig; pool: GceConfig }
+  | { provider: "aws"; build: CodeBuildConfig; pool: AsgConfig }
 );
 
 /** Replace the symbolic base and sidecar images with the deployment's approved mirror digests.
@@ -69,7 +72,12 @@ export function createManagedRuntime(dataDir: string, state: PoolState) {
     return new ManagedRuntime(config.policy, new GcePool(config.pool, process.env.DEVSTUDIO_PUBLIC_ORIGIN), state, config.pins,
       new CloudBuild(config.build), join(dataDir, "managed-builds", "gcp", config.build.project, config.build.region, config.build.repository));
   }
-  if (config.provider !== "azure") throw new Error("invalid managed deployment configuration");
+  if (config.provider === "aws") {
+    if (config.build.account !== config.pool.account || config.build.region !== config.pool.region) throw new Error("AWS build and pool boundary mismatch");
+    return new ManagedRuntime(config.policy, new AutoScalingPool(config.pool), state, config.pins,
+      new CodeBuildBuilder(config.build), join(dataDir, "managed-builds", "aws", config.build.region, config.build.project));
+  }
+  if (config.provider !== "azure") throw new Error("unknown managed cloud provider");
   return new ManagedRuntime(config.policy, new AzureScaleSet(config.pool), state, config.pins,
     new AcrBuilder(config.build), join(dataDir, "managed-builds", config.build.registry));
 }
