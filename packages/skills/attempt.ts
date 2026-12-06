@@ -21,6 +21,9 @@ interface Item { entry: SkillLockEntry; snapshot?: BundleSnapshot; bundle?: Skil
 export class SkillAttempt {
   private constructor(private items: Item[], readonly harness: HarnessId, private integration: HarnessIntegrationId) {}
 
+  /** wave2-B4: the harness version discovery reported, for integrations whose skill discovery starts at a version */
+  harnessVersion?: string;
+
   /** Undefined when the package locks no bundled skill. */
   static for(wp: WorkPackage, harness: HarnessId, integrationId: HarnessIntegrationId, store?: SnapshotStore, root = BUNDLES_DIR): SkillAttempt | undefined {
     const bundled = (wp.spec.skillLock ?? []).filter(entry => entry.bundleDigest);
@@ -73,7 +76,8 @@ export class SkillAttempt {
   /** Resolves every skill; returns the reasons of any that are blocked. Call before provisioning, and again once placed. */
   resolve(runner?: { runnerId: string; remote: boolean; runtime: string }): string[] {
     for (const item of this.items) {
-      item.evidence.resolution = resolveSkill({ entry: item.entry, bundle: item.bundle, bundleProblem: item.problem, harness: this.harness, integrationId: this.integrationId, runner });
+      item.evidence.resolution = resolveSkill({ entry: item.entry, bundle: item.bundle, bundleProblem: item.problem, harness: this.harness, integrationId: this.integrationId, runner,
+        harnessVersion: this.harnessVersion /* wave2-B4 */ });
       this.requestFact(item);
     }
     return this.blocked();

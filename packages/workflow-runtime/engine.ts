@@ -318,8 +318,10 @@ export class WorkflowEngine {
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
     // the runner's integration is negotiated at readiness (wave1-A); resolve against the predicted one and retarget below
-    const skills = hasBundledSkills(wp)
-      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, (await live.harness.discover()).integration.active), this.d.artifacts) : undefined;
+    const discovered = hasBundledSkills(wp) ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
+    const skills = discovered
+      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered.integration.active), this.d.artifacts) : undefined;
+    if (skills) skills.harnessVersion = discovered!.version; // wave2-B4
     if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve())) return;
     const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
     wp = this.withModelTier(ex, wp, opts, pinned);
