@@ -88,7 +88,7 @@ function RunnerList({ view, reload, inventory }: { view: View; reload: () => voi
         detail={`${r.local ? "This machine" : `Pool ${r.poolId}`} · runs ${r.runtimes.join(", ")}${r.lastHeartbeat ? ` · seen ${ago(r.lastHeartbeat)}` : ""}`}
         secrets={r.secrets} tiers={r.modelTiers}
         saveTiers={table => api(`/settings/runners/${encodeURIComponent(r.runnerId)}/model-tiers`, { table }, "PUT")}
-        remove={r.local ? undefined : { label: "Remove runner", confirm: `Remove ${r.runnerId}? Its secrets and model-tier defaults are deleted; the daemon registers afresh if it reconnects.`,
+        remove={r.local ? undefined : { label: "Remove runner", confirm: `Remove ${r.runnerId}? Its secrets, credential selections and model-tier defaults are deleted; the daemon registers afresh if it reconnects.`,
           call: () => api(`/runners/${encodeURIComponent(r.runnerId)}`, undefined, "DELETE") }} />)}</div>
     </Card>
   );

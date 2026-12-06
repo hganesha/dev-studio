@@ -1685,6 +1685,107 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/runner-credentials:
+    get:
+      operationId: listRunnerCredentials
+      summary: List registered runners and their saved credential references
+      x-studio-roles: [admin]
+      responses:
+        '200':
+          description: Only references and runner metadata are returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runners]
+                properties:
+                  runners:
+                    type: array
+                    items:
+                      allOf:
+                        - {$ref: '#/components/schemas/RunnerCredentialSettings'}
+                        - type: object
+                          required: [id, local, docker, mac, online, canSignIn]
+                          properties:
+                            id: {type: string}
+                            local: {type: boolean}
+                            docker: {type: boolean}
+                            mac: {type: boolean}
+                            online: {type: boolean}
+                            canSignIn: {type: boolean}
+                            installed: {type: array, items: {enum: [codex, claude, pi, opencode]}}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    put:
+      operationId: saveRunnerCredential
+      summary: Select one agent credential for future attempts on a runner
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/RunnerCredentialSelection'}
+                - type: object
+                  required: [revision]
+                  properties:
+                    revision: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Updated credential references.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RunnerCredentialSettings'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/runner-credentials/test:
+    post:
+      operationId: testRunnerCredential
+      summary: Check a selection on its worker without saving it
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RunnerCredentialSelection'}
+      responses:
+        '200':
+          description: Credential readiness. A saved provider key also triggers a model list request.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, detail]
+                properties:
+                  ok: {type: boolean}
+                  detail: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/runner-credentials/sign-in:
+    post:
+      operationId: openAgentLogin
+      summary: Request an interactive terminal on the local loopback controller
+      x-studio-roles: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RunnerCredentialTarget'}
+      responses:
+        '200':
+          description: Whether terminal launch was requested successfully. Check the login separately.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [opened]
+                properties:
+                  opened: {type: boolean}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /api/model-connections:
     get:
       tags: [Model connections and execution profiles]
@@ -9467,8 +9568,43 @@ components:
             properties:
               id: {type: string}
               schemaDigest: {type: string}
+    RunnerCredentialTarget:
+      type: object
+      required: [runnerId, agent]
+      properties:
+        runnerId: {type: string}
+        agent: {enum: [codex, claude, pi, opencode]}
+    RunnerCredentialSelection:
+      allOf:
+        - {$ref: '#/components/schemas/RunnerCredentialTarget'}
+        - type: object
+          required: [source]
+          properties:
+            source:
+              type: string
+              description: auto, login, login:provider, env:VARIABLE, or connection:ID for a local native agent. Never a secret.
+    RunnerCredentialSettings:
+      type: object
+      required: [revision, sources]
+      properties:
+        revision: {type: integer, minimum: 0}
+        sources: {type: object, additionalProperties: {type: string}}
     RunnerJob:
       anyOf:
+        - type: object
+          properties:
+            v: {const: 4}
+            id: {type: string}
+            runtimeId: {type: string}
+            operation: {const: checkCredential}
+            input:
+              type: object
+              required: [agent, source]
+              properties:
+                agent: {enum: [codex, claude, pi, opencode]}
+                source: {type: string}
+            deadline: {type: number}
+          required: [v, id, runtimeId, operation, input, deadline]
         - type: object
           properties:
             v: {const: 3}
@@ -9546,6 +9682,7 @@ components:
             input:
               type: object
               properties:
+                credentialSource: {type: string, description: 'Runner-owned reference only. Requires job v4.'}
                 harness: {$ref: '#/components/schemas/HarnessId'}
                 launchDescriptor: {$ref: '#/components/schemas/LaunchDescriptor'}
               required: [harness]

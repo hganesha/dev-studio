@@ -1,4 +1,4 @@
-import { credentialVariables } from "../harness-common/credentials.ts";
+import { credentialSources } from "../harness-common/credentials.ts";
 import { CliHarnessAdapter, type CliHarnessConfig, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentContextBundle, AgentEvent } from "../../packages/contracts/index.ts";
@@ -11,7 +11,7 @@ export function piTierArgs(context?: AgentContextBundle): string[] {
 
 /** Native Pi adapter (HAR-05). Preferred: Pi SDK / RPC mode. Active fallback: `pi --mode json -p`. */
 export const piCliConfig: CliHarnessConfig = {
-  id: "pi", binary: "pi", versionArgs: ["--version"],
+  ...credentialSources("pi"), binary: "pi", versionArgs: ["--version"],
   declaredSurfaces: ["skills"],
   capabilities: {
     integration: { preferred: "pi.cli", fallback: null },
@@ -20,7 +20,6 @@ export const piCliConfig: CliHarnessConfig = {
     limitations: [HEADLESS_NOTE],
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: credentialVariables.pi, credentialFiles: [".pi/agent/auth.json"],
   buildArgs: (prompt, _cwd, _runtime, context) => ["--mode", "json", ...piTierArgs(context), "-p", prompt],
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();

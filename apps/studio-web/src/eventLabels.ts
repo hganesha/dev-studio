@@ -14,6 +14,7 @@ const LABELS: Record<string, string> = {
   "settings.model_tiers.updated": "Model tiers changed",
   "settings.environment.saved": "Environment saved",
   "settings.environment.deleted": "Environment removed",
+  "settings.runner_credential.updated": "Runner credential selection changed",
   "settings.runner_tiers.updated": "Runner model tiers changed",
   "settings.secret.set": "Secret set",
   "settings.secret.removed": "Secret removed",

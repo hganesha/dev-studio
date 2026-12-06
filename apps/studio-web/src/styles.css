@@ -317,3 +317,20 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 
 /* wave2-B5: an eligibility word may wrap in a narrow table column instead of widening it */
 .eligibility .badge { white-space: normal; }
+
+/* Runner credentials share the existing Settings surfaces and tone tokens. */
+.credential-picker { margin-top: 8px; }
+.credential-picker select { width: min(100%, 420px); }
+.credential-help { font-size: 13px; margin: 14px 0; }
+.credential-row { display: grid; grid-template-columns: minmax(105px, 1fr) minmax(180px, 2fr) minmax(230px, 1.6fr); align-items: center; gap: 0 16px; padding: 14px 0; border-top: 1px solid var(--line2); }
+.credential-agent, .credential-choice { display: grid; justify-items: start; gap: 6px; min-width: 0; }
+.credential-agent .muted { font-size: 12px; }
+.credential-choice > * { min-width: 0; }
+.credential-actions { justify-content: flex-end; gap: 6px; }
+.credential-details { grid-column: 2 / -1; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.credential-details > div { margin-top: 9px; }
+.credential-warning { color: var(--warn-fg); }
+@media (max-width: 1050px) {
+  .credential-row { grid-template-columns: 115px minmax(0, 1fr); }
+  .credential-actions { grid-column: 2; justify-content: flex-start; margin-top: 8px; }
+}

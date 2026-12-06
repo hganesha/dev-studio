@@ -1131,3 +1131,76 @@ test("the ready panel shows each requirement, blocks merging until GitHub's are 
   assert.equal(await panel.getByRole("button", { name: "Merge", exact: true }).count(), 0, "nothing more to send");
   assert.deepEqual(problems, [], "the browser reported no script errors");
 });
+
+test("Credentials selects and tests a login or saved key independently for each runner", { timeout: 90_000 }, async t => {
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); } catch { return t.skip("Chromium unavailable"); }
+  const rootDir = mkdtempSync(join(tmpdir(), "devstudio-credential-ui-"));
+  t.after(async () => { await browser.close(); rmSync(rootDir, { recursive: true, force: true }); });
+  const out = join(rootDir, "web");
+  await build({ configFile: join(root, "apps/studio-web/vite.config.ts"), logLevel: "silent", build: { outDir: out } });
+  const key = "synthetic-ui-key-for-provider-test";
+  const studio = await createPlatform({ dataDir: join(rootDir, "data"), secretsKeyFile: join(rootDir, "key"),
+    modelFetcher: async (_url, options) => {
+      assert.equal(new Headers(options?.headers).get("authorization"), "Bearer " + key);
+      return Response.json({ data: [{ id: "test-model" }] });
+    } });
+  studio.store.mutate(s => {
+    s.runners.builder = { ...studio.local, runnerId: "builder", poolId: "daemon", runtimes: ["docker"], status: "offline" };
+  });
+  const app = Fastify({ forceCloseConnections: true });
+  await registerRoutes(app, studio, true);
+  await app.register(fastifyStatic, { root: out });
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(async () => { studio.stopHeartbeat(); await app.close(); });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
+  page.setDefaultTimeout(8000);
+  const problems: string[] = [];
+  page.on("pageerror", (e: Error) => problems.push(e.message));
+  await page.route("**/api/runner-credentials/sign-in", (route: any) => route.fulfill({ json: { opened: true } }));
+  await page.goto(base + "/#/settings/credentials");
+  const codex = page.getByRole("region", { name: "Codex credentials" });
+  const target = page.getByLabel("Codex credential", { exact: true });
+  const runner = page.getByLabel("Runner", { exact: true });
+  await codex.getByRole("button", { name: "Sign in" }).click();
+  await codex.getByText(/Finish in the terminal/).waitFor();
+  assert.equal(await target.inputValue(), "login");
+  await codex.getByRole("button", { name: "Undo" }).click();
+  await page.getByLabel("Connection name").fill("Development");
+  await page.getByLabel("Provider", { exact: true }).selectOption("openai");
+  await page.getByLabel("Provider key").fill(key);
+  await page.getByRole("button", { name: "Save connection" }).click();
+  await page.getByRole("button", { name: "Test access" }).click();
+  await page.getByText("Works", { exact: true }).waitFor();
+  await target.selectOption({ label: "Development · OpenAI" });
+  const ref = await target.inputValue();
+  assert.match(ref, /^connection:mc-/);
+  await codex.getByRole("button", { name: "Save", exact: true }).click();
+  await codex.getByText("Saved for future attempts.").waitFor();
+  await page.reload();
+  await target.waitFor();
+  assert.equal(await target.inputValue(), ref);
+  assert.ok(!(await page.locator("body").innerText()).includes(key));
+  if (process.env.DEVSTUDIO_SHOTS) {
+    mkdirSync(process.env.DEVSTUDIO_SHOTS, { recursive: true });
+    await page.screenshot({ path: join(process.env.DEVSTUDIO_SHOTS, "credentials.png") });
+  }
+  await page.getByText("codex on " + studio.local.runnerId, { exact: true }).waitFor();
+  await runner.selectOption("builder");
+  assert.equal(await target.inputValue(), "auto");
+  assert.equal(await codex.getByRole("button", { name: "Sign in" }).count(), 0);
+  assert.equal(await target.locator("option[value^='connection:']").count(), 0);
+  assert.ok(await codex.getByRole("button", { name: "Test" }).isDisabled());
+  await target.selectOption("env:CODEX_API_KEY");
+  await codex.getByRole("button", { name: "Save", exact: true }).click();
+  await codex.getByText("Saved for future attempts.").waitFor();
+  await runner.selectOption(studio.local.runnerId);
+  assert.equal(await target.inputValue(), ref);
+  for (const width of [1024, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.equal(await page.locator(".main").evaluate((e: HTMLElement) => e.scrollWidth <= e.clientWidth + 1), true);
+  }
+  assert.deepEqual(problems, []);
+});

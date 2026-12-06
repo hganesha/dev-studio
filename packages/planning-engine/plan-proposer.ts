@@ -1,4 +1,6 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import type { Choice } from "../../adapters/harness-common/credentials.ts";
+import { scrubSecrets } from "../persistence/secrets.ts";
+import { writeFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { HarnessId, Initiative, PlanPlannerRoute, Repository, RepositoryProfile, RepositorySnapshot } from "../contracts/index.ts";
@@ -134,6 +136,7 @@ export const exportNames = directoryNames;
  * `DEVSTUDIO_PLANNER_HARNESS` pins one harness, or `off` disables model planning.
  */
 export class HarnessPlanProposer implements PlanProposer {
+  constructor(private readonly credential?: (agent: HarnessId, task: Initiative) => Choice | undefined) {}
   async propose(input: PlanProposerInput): Promise<PlanProposal> {
     const pinned = process.env.DEVSTUDIO_PLANNER_HARNESS?.trim();
     if (pinned === "off") throw new Error("model planning is turned off (DEVSTUDIO_PLANNER_HARNESS=off)");
@@ -145,7 +148,7 @@ export class HarnessPlanProposer implements PlanProposer {
     const root = mkdtempSync(join(tmpdir(), "devstudio-plan-"));
     try {
       const checkout = join(root, "checkout"), state = join(root, "state");
-      mkdirSync(checkout); mkdirSync(join(state, "home"), { recursive: true }); mkdirSync(join(state, "tmp"));
+      mkdirSync(checkout); mkdirSync(join(state, "tmp"), { recursive: true });
       // one repository: the checkout is that repository; several: one directory per repository, named as the prompt names them
       const directories = exportNames(input.repositories.map(r => r.repository.name));
       const exports = input.repositories.length > 1 ? input.repositories.map((from, i) => ({ from, to: join(checkout, directories[i]) })) : [{ to: checkout, from: input }];
@@ -163,22 +166,43 @@ export class HarnessPlanProposer implements PlanProposer {
       for (const harness of candidates) {
         const command = harnessCommand(harness, input.prompt, checkout, state$, !!sandbox);
         if (command.needsSandbox && !sandbox) { failures.push(`${harness}: no read-only sandbox on this machine`); continue; }
-        const env: Record<string, string> = { HOME: join(state$, "home"), TMPDIR: join(state$, "tmp"), CI: "1", GIT_TERMINAL_PROMPT: "0" };
-        for (const name of [...BASE_ENV, ...NETWORK_ENV, ...CREDENTIAL_ENV[harness] ?? []]) if (process.env[name]) env[name] = process.env[name]!;
-        for (const file of CREDENTIAL_FILES[harness] ?? []) {
-          const from = join(homedir(), file), to = join(env.HOME, file);
-          if (existsSync(from)) { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to); }
+        const chosen = this.credential?.(harness, input.initiative);
+        if (chosen && !chosen.ok) { failures.push(chosen.detail); continue; }
+        // Each candidate gets its own home. A fallback cannot read the previous agent's login.
+        const env: Record<string, string> = { HOME: mkdtempSync(join(state$, "home-")), TMPDIR: join(state$, "tmp"), CI: "1", GIT_TERMINAL_PROMPT: "0" };
+        for (const name of [...BASE_ENV, ...NETWORK_ENV]) {
+          if (chosen && name.endsWith("_BASE_URL")) continue;
+          if (process.env[name]) env[name] = process.env[name]!;
+        }
+        if (chosen) {
+          Object.assign(env, chosen.env);
+          if (chosen.file) {
+            const to = join(env.HOME, chosen.file.name);
+            mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+            writeFileSync(to, chosen.file.contents, { flag: "wx", mode: 0o600 });
+          }
+        } else {
+          for (const name of CREDENTIAL_ENV[harness] ?? []) if (process.env[name]) env[name] = process.env[name]!;
+          for (const file of CREDENTIAL_FILES[harness] ?? []) {
+            const from = join(homedir(), file), to = join(env.HOME, file);
+            if (existsSync(from)) { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to); }
+          }
         }
         if (harness === "codex") env.CODEX_HOME = join(env.HOME, ".codex");
         const launch = sandbox ? sandbox(harness, command.args) : { command: harness, args: command.args };
         const started = Date.now();
-        const result = await run(launch.command, launch.args, { cwd: checkout, env, timeoutMs: input.timeoutMs, input: "" });
+        const result = await run(launch.command, launch.args, { cwd: checkout, env, timeoutMs: input.timeoutMs, input: "" })
+          .finally(() => rmSync(env.HOME, { recursive: true, force: true }));
+        if (chosen) {
+          result.stdout = scrubSecrets(result.stdout, chosen.secrets);
+          result.stderr = scrubSecrets(result.stderr, chosen.secrets);
+        }
         if (result.code !== 0 && Date.now() - started >= input.timeoutMs - 1000) { failures.push(`${harness} timed out after ${Math.round(input.timeoutMs / 1000)} seconds`); continue; }
         if (result.code !== 0) { failures.push(`${harness} exited ${result.code}: ${(result.stderr || result.stdout).trim().slice(-200)}`); continue; }
         try {
           const reply = command.reply(result.stdout);
           if (!reply.trim()) throw new Error("empty reply");
-          return { raw: reply, via: harness };
+          return { raw: chosen ? scrubSecrets(reply, chosen.secrets) : reply, via: harness };
         } catch (error) {
           failures.push(`${harness}: ${(error as Error).message}`);
         }

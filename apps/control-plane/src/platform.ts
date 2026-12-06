@@ -1,3 +1,4 @@
+import { createRunnerCredentials } from "./runner-credentials.ts";
 import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
 import { validateChecks } from "../../../packages/verification-engine/workflows.ts";
 import { validateRehearsalInventory } from "../../../packages/verification-engine/rehearsal-inventory.ts";
@@ -165,15 +166,17 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
   // wave3-B3: each task's plannerRoute picks the installed harness (opts.planProposer in tests) or a model connection's API
-  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: opts.planProposer ?? new HarnessPlanProposer(), fetcher: opts.modelFetcher });
+  const credentials = createRunnerCredentials({ store, ledger, models, scope, secrets, localId: local.runnerId, inventory: runnerInventory, jobs: remoteJobs });
+  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: opts.planProposer ?? new HarnessPlanProposer(credentials.localChoice), fetcher: opts.modelFetcher });
   const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+    prepareCredential: credentials.prepare,
     scopedTiers: id => scope.tierTableFor(id),
     harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3
     approvalTimeoutMinutes: id => scope.approvalTimeoutFor(id), // wave3-B4
     modelRoute: { check: pinned => models.route(pinned), broker: pinned => models.broker(pinned), // model-broker
-      preflight: (pinned, runtime, integrationId, brokered) => models.preflight(pinned, runtime, integrationId, brokered) } }); // wave2-B2
+      preflight: models.preflight } }); // wave2-B2
   const personal = new PersonalGitHub();
   const githubSelection = () => {
     const account = store.state.settings?.personalGitHubAccount;
@@ -230,7 +233,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
         const { available, integration } = integrationChoice(id, scope.harnessSettingsFor("installation", id)?.settings ?? registry.get("harness." + id)?.spec.harnessSettings, probes);
         const active = available && caps.integration.active !== integration.id ? resolveHarnessAdapter(harnesses, id, integration.id) : base;
         const selected = active === base ? caps : await active.discover(force);
-        out[id] = available ? { ...selected, auth: active.authStatus() } : {
+        out[id] = available ? { ...selected, auth: credentials.status(id) ?? active.authStatus() } : {
           ...caps, available: false, integration: { ...caps.integration, active: null },
           unsupportedReason: integration.reason, auth: base.authStatus(),
         };
@@ -755,7 +758,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, credentials, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
     plannerRoutes, // wave3-B3
     githubMerge, mergesReconciled, // wave3-B1

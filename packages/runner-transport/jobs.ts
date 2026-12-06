@@ -10,7 +10,8 @@ export const MAX_BUNDLE_BYTES = 16 * 1024 * 1024;
 export const MAX_PATCH_BYTES = 8 * 1024 * 1024;
 export const RPC_BODY_LIMIT = 32 * 1024 * 1024;
 export const RUNNER_LOSS_MS = 45_000;
-export const RUNNER_JOB_VERSION = 3;
+const TOOL_JOB_VERSION = 3;
+export const RUNNER_JOB_VERSION = 4;
 
 export interface WorkspaceTransfer { bundle: string; head: string; patch: string }
 export interface RemoteRuntimeInfo {
@@ -32,7 +33,8 @@ export interface JobOperations {
   enforce: { input: { policy: ExecutionPolicy }; output: EnforcementReport };
   hydrate: { input: HydrationBundle; output: HydrationResult };
   probeIntegrations: { input: { harness: HarnessId }; output: NonNullable<RunnerRegistration["integrationProbes"]> };
-  preflight: { input: { harness: HarnessId; launchDescriptor?: LaunchDescriptor }; output: RemotePreflight };
+  checkCredential: { input: { agent: import("../contracts/runner-credentials.ts").CredentialAgent; source: string }; output: { ok: boolean } };
+  preflight: { input: { harness: HarnessId; launchDescriptor?: LaunchDescriptor; credentialSource?: string }; output: RemotePreflight };
   prepareTools: { input: JobToolManifest; output: { ok: true } };
   launch: { input: { harness: HarnessId; context: AgentContextBundle; launchDescriptor?: LaunchDescriptor; toolManifest?: JobToolManifest }; output: null };
   events: { input: { cursor: number }; output: { lines: OutputLine[]; exit?: number | null } };
@@ -89,7 +91,7 @@ export class RunnerJobs {
   }
 
   supportsStudioTools(runnerId: string) {
-    return this.available(runnerId) && this.active.get(runnerId)!.version >= RUNNER_JOB_VERSION;
+    return this.available(runnerId) && this.active.get(runnerId)!.version >= TOOL_JOB_VERSION;
   }
 
   available(runner: string) {
@@ -104,7 +106,8 @@ export class RunnerJobs {
     const needsDescriptorSupport = command.operation === "probeIntegrations" ||
       ((command.operation === "launch" || command.operation === "preflight") && command.input.launchDescriptor !== undefined);
     const needsRelay = command.operation === "prepareTools" || command.operation === "launch" && command.input.toolManifest;
-    command.v = needsRelay ? RUNNER_JOB_VERSION : needsDescriptorSupport ? 2 : 1;
+    const needsCredential = command.operation === "checkCredential" || command.operation === "preflight" && command.input.credentialSource !== undefined;
+    command.v = needsCredential ? RUNNER_JOB_VERSION : needsRelay ? TOOL_JOB_VERSION : needsDescriptorSupport ? 2 : 1;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -127,7 +130,8 @@ export class RunnerJobs {
     if ((pending.command.v ?? 1) > version) {
       clearTimeout(pending.timer);
       this.pending.delete(pending.command.id);
-      pending.reject(new Error(pending.command.v === RUNNER_JOB_VERSION ? "upgrade the runner to use Studio tools"
+      pending.reject(new Error(pending.command.v === RUNNER_JOB_VERSION ? "upgrade the runner to select or test credentials"
+        : pending.command.v === TOOL_JOB_VERSION ? "upgrade the runner to use Studio tools"
         : "runner does not support launch descriptors (runner job protocol v2 required)"));
       return { epoch: this.epoch, job: null };
     }
