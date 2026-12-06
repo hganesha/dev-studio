@@ -37,6 +37,7 @@ import { branchName, browseLocalFolders, sourceOptions, taskSelections } from ".
 import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
 import { createHarnessRegistry, integrationChoice, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
 import { keepLockedBundles } from "../../../packages/skills/lock.ts";
+import { applySkillProfiles } from "../../../packages/skills/profile.ts"; // wave2-B4
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
 import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
@@ -76,7 +77,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
   // Studio workspaces, projects and scoped settings (wave 1, B2)
-  const scope = createScopeService({ store, ledger, prompts });
+  const scope = createScopeService({ store, ledger, prompts, skills: id => registry.skill(id) /* wave2-B4 */ });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -356,6 +357,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
         }
       }
     }
+    // wave2-B4: each change step locks its repository's, else its project's, skill profile after the skills planning chose
+    applySkillProfiles(proposed.packages, repositoryId => scope.value({ projectId: scope.projectIdOf(ini), repositoryId }, "skillProfile"), id => registry.skill(id));
     return publishPlan(stored, proposed); // the stored task (the plan id and status land on it), not the copy with inherited settings
   }
 

@@ -209,6 +209,8 @@ export interface WorkPackage {
     scope: { writable: string[]; protected: string[] };
     workflow?: Workflow;
     skillLock?: SkillLockEntry[];
+    // wave2-B4: the skills this step took from a project or repository skill profile, in order (also in skills and skillLock)
+    profileSkills?: ProfileSkillOrigin[];
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
@@ -357,7 +359,9 @@ export const DEFAULT_STUDIO_WORKSPACE_ID = "default";
 export const DEFAULT_PROJECT_ID = "default";
 
 /** The settings that resolve through scopes, most specific first: task → repository → project → workspace → installation → seed. */
-export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose"] as const;
+export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose",
+  "skillProfile", // wave2-B4
+] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
 export interface ScopedDefaults {
@@ -368,7 +372,15 @@ export interface ScopedDefaults {
   modelTiers?: ModelTierTable;
   rkp?: RkpOptions | null;
   decompose?: boolean;
+  // wave2-B4
+  /** ordered domain skills a project's or repository's change steps lock after their workflow skill (set at project or repository scope) */
+  skillProfile?: SkillProfileEntry[];
 }
+// wave2-B4: project skill profiles (docs/harness-skills-catalog.md §3)
+/** One skill of a profile: a registered skill ID and, for a bundled skill, the binding policy its lock starts with. */
+export interface SkillProfileEntry { skill: string; bindingPolicy?: SkillBindingPolicy }
+/** Where a step's profile skill came from. */
+export interface ProfileSkillOrigin { skill: string; source: "repository" | "project"; sourceId: string; revision: string }
 export type SettingScope = "task" | "repository" | "project" | "workspace" | "installation" | "seed";
 /** A broader scope's policy: the key takes that scope's value and narrower scopes (and tasks) cannot change it. */
 export interface SettingLock { reason: string; by: string; at: string }
