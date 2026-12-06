@@ -4,6 +4,7 @@ import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, ErrorBox, Field, LinkBtn, Loading, Page, plural } from "../ui";
 import { usePromptVariants } from "./PromptVariants";
 import { Repositories } from "./Repositories";
+import { ProfileSelect, profileLabel, useExecutionProfiles } from "./ExecutionProfiles"; // wave2-B2
 import type { EffectiveSetting, ScopedDefaults, ScopedSettingKey, ScopedSettingsRecord, SettingScope } from "../../../../packages/contracts/index.ts";
 
 interface ProjectView { id: string; studioWorkspaceId: string; name: string; repositoryIds: string[]; revision: number; repositories: { id: string; name: string }[] }
@@ -19,6 +20,8 @@ const KEYS: { key: ScopedSettingKey; label: string; hint: string }[] = [
   { key: "briefVariant", label: "Brief wording", hint: "The variant of the task brief an agent receives when a step starts." },
   { key: "rkp", label: "Study the existing code first", hint: "Repository knowledge (RKP) analysis before planning." },
   { key: "modelTiers", label: "Model tiers", hint: "The model each agent runs with at each tier. Empty means inherited; efforts are set in Settings → Agents." },
+  // wave2-B2
+  { key: "executionProfile", label: "Execution profile", hint: "The agent, integration and model connection new plans use. Profiles are set up in Settings → Agents." },
 ];
 const LEVELS = ["low", "medium", "high"] as const;
 const TIER_HARNESSES: [string, string][] = [["claude", "Claude Code"], ["codex", "Codex"], ["pi", "Pi"]];
@@ -27,6 +30,7 @@ const describe = (key: ScopedSettingKey, value: any): string => {
   if (key === "decompose") return value ? "Break into steps" : "Plan as one step";
   if (key === "planningVariant" || key === "briefVariant") return value ? `Variant “${value}”` : "The one in use";
   if (key === "rkp") return value ? (value.decisionModel || value.llm ? "Study the code, with models" : "Study the code (rules only)") : "Do not study the code";
+  if (key === "executionProfile") return profileLabel(value); // wave2-B2
   return "Tier table";
 };
 
@@ -55,6 +59,7 @@ function ScopeDefaults({ scope, id, title, lockable }: { scope: "project" | "wor
   const [effective, , reloadEffective] = useApi<Effective>(`/effective-settings?${scope === "project" ? "projectId" : "studioWorkspaceId"}=${encodeURIComponent(id)}`);
   const planningVariants = usePromptVariants("planning.decompose");
   const briefVariants = usePromptVariants("dispatch.task-brief");
+  useExecutionProfiles(); // wave2-B2: profile names for the values shown
   const [draft, setDraft] = useState<Draft>({});
   const [locks, setLocks] = useState<Partial<Record<ScopedSettingKey, string>>>({});
   const [conflict, setConflict] = useState<ScopeRecord | null>(null);
@@ -111,6 +116,7 @@ function ScopeDefaults({ scope, id, title, lockable }: { scope: "project" | "wor
         {[...new Set([...names, ...(value !== INHERIT ? [value] : [])])].map(name => <option key={name} value={name}>Variant “{name}”</option>)}
       </select>;
     }
+    if (key === "executionProfile") return <ProfileSelect label={label} disabled={locked} value={value} inherit={INHERIT} onChange={set} />; // wave2-B2
     if (key === "rkp") return <select aria-label={label} disabled={locked} value={value === INHERIT ? INHERIT : value ? "rules" : "off"} onChange={e => set(e.target.value === INHERIT ? INHERIT : e.target.value === "rules" ? {} : null)}>
       <option value={INHERIT}>Use inherited default</option><option value="off">Do not study the code</option><option value="rules">Study the code (rules only)</option></select>;
     // model tiers: only the tiers this scope names; an empty field inherits

@@ -13,6 +13,7 @@ export function tierSourceWords(t: AttemptTier): string {
     case "repository": return `defaults of repository ${t.sourceId ?? ""}`.trim();
     case "project": return `defaults of project ${t.sourceId ?? ""}`.trim();
     case "workspace": return `defaults of Studio workspace ${t.sourceId ?? ""}`.trim();
+    case "profile": return "the plan's execution profile"; // wave2-B2
     case "table": return "the model tier table in Settings";
     default: return "the model tier table";
   }
