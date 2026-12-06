@@ -17,6 +17,12 @@ Harness components in `registries/components/03-harnesses.yaml` select an integr
 
 The desktop harness guide covers selecting developer credentials and independently qualifying Codex, Claude Code, Pi and OpenCode on macOS and WSL2. [Desktop harness execution](docs/desktop-harness-execution.md)
 
+## HTTP API contracts
+
+The [control-plane OpenAPI specification](docs/openapi.yaml) covers the HTTP API shared by the web UI, CLI, desktop launchers and runners, including the signed GitHub webhook. The [Docker model proxy specification](docs/model-proxy.openapi.yaml) covers the private sidecar’s health check and provider forwarding routes. Provider-specific request and response formats come from the selected model provider.
+
+Run `node --import tsx --test tests/openapi.test.ts tests/model-egress.test.ts tests/model-connections.test.ts` to check controller route coverage, sample live responses and proxy behavior.
+
 ## Try it in the Studio
 
 1. **Launchpad → Load conformance fixtures.** This registers 7 repositories from `fixtures/`, each copied into `.devstudio-data/repos` as a real git repo. `node-service` is deliberately left *dirty*: it has an uncommitted README note and an untracked `scratch.txt`.
