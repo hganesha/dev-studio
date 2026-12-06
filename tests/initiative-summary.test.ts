@@ -183,7 +183,7 @@ test("a rolled-back group says so plainly, and its undone delivery is not report
 test("a partly undone group says exactly what is left to clean up", () => {
   const detail = "web could not be delivered: HTTP 503. Some of it could not be undone and needs cleaning up by hand: api: the branch devstudio/delivery/i1 still has the delivered commit (locked).";
   const s = make({ repos: ["R1", "R2"], states: { "WP-01": "Delivered", "WP-02": "IntegrationQueued" }, batches: [batch("B1", "published"), batch("B2", "validated")], groups: [group("partial", detail)] }).summary();
-  const text = s.attention.find((a) => a.kind === "integration-failed")!.text;
+  const text = s.attention.find((a) => a.kind === "partial-rollback")!.text; // wave2-B5: its own kind
   assert.match(text, /^Part of the delivery is still in place\. /);
   assert.match(text, /api: the branch devstudio\/delivery\/i1 still has the delivered commit/);
   assert.doesNotMatch(text, /^Nothing was delivered/);

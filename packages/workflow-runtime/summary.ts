@@ -1,4 +1,4 @@
-import type { AgentInteraction, DeliveryGroup, DeliveryRecord, ExecutionAttempt, Initiative, IntegrationBatch, WorkPackageState } from "../contracts/index.ts";
+import type { AgentInteraction, DeliveryGroup, DeliveryRecord, EngineeringEvent, ExecutionAttempt, Initiative, IntegrationBatch, RunnerRegistration, WorkPackageState } from "../contracts/index.ts";
 import { packageKey, type OperationalState } from "../persistence/store.ts";
 import { EXEC_TERMINAL } from "./state-machines.ts";
 
@@ -9,7 +9,8 @@ import { EXEC_TERMINAL } from "./state-machines.ts";
 export type Stage = "plan" | "run" | "review" | "deliver" | "done";
 
 export interface NextAction { label: string; method: "POST"; endpoint: string; body: Record<string, unknown> }
-export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed";
+export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed"
+  | "runner-unavailable" | "approval-lapsed" | "partial-rollback"; // wave2-B5
 /**
  * One thing waiting on a person. `link` opens exactly what it is about: the plan revision, the step and attempt, the agent's
  * request, or the delivery. The ids in the link are repeated as fields so a view can act on them without parsing it.
@@ -17,6 +18,8 @@ export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "
 export interface AttentionItem {
   kind: AttentionKind; text: string; link: string; initiativeId: string; initiativeTitle: string; packageId?: string;
   planId?: string; planRevision?: number; executionId?: string; interactionId?: string; batchId?: string; groupId?: string;
+  /** wave2-B5: the runner an unavailable-runner item is about */
+  runnerId?: string;
 }
 /** `repository` is set only when the task spans more than one repository, so single-repository tasks stay uncluttered. */
 export interface PackageSummary { id: string; title: string; state: WorkPackageState; label: string; attempts: number; repository?: string }
@@ -42,6 +45,11 @@ export interface SummaryDeps {
   readiness: (planId: string) => { packageId: string; ready: boolean }[];
   /** Live questions/approvals for an execution; only sessions that are still running have any. */
   interactions: (executionId: string) => AgentInteraction[];
+  // wave2-B5: both optional; without them the summary says nothing about runners or unanswered requests, as before
+  /** The runner inventory as the scheduler sees it: status from heartbeats, the job channel, declared members. */
+  runners?: () => Pick<RunnerRegistration, "runnerId" | "status" | "declaredOnly" | "executionUnavailable">[];
+  /** The recorded events of one attempt, to find permission requests that closed with no answer from a person. */
+  events?: (executionId: string) => Pick<EngineeringEvent, "eventType" | "payload">[];
 }
 
 /** Plain-language names for package states (the UI's technical-detail views keep the raw names). */
@@ -113,7 +121,8 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
 
   // A group that has delivered every batch but is still opening pull requests or publishing packages is not finished: it can
   // still be undone. So the task is only "Delivered" once no delivery is in motion (see deliveryView for the Deliver tab).
-  if (!deliveryInMotion(batches, groups) && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
+  const leftBehind = groups[0]?.state === "partial"; // wave2-B5: what a rollback could not undo keeps the task open until it is cleaned up
+  if (!deliveryInMotion(batches, groups) && !leftBehind && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
     return out("done", "Delivered.", null, []);
   }
 
@@ -166,9 +175,53 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
       badBatch.state === "conflict" ? "Changes from different steps conflict with each other" : `Delivery did not finish: ${badBatch.steps.filter((s) => !s.ok).slice(-1)[0]?.detail ?? "see details"}`, "deliver", { batchId: badBatch.id }));
   }
   if (unfinished) {
-    attention.push(item("integration-failed", unfinished.state === "partial"
+    attention.push(item(unfinished.state === "partial" ? "partial-rollback" : "integration-failed", unfinished.state === "partial" // wave2-B5
       ? `Part of the delivery is still in place. ${unfinished.detail}`
       : `Nothing was delivered. ${unfinished.detail}`, "deliver", { groupId: unfinished.id }));
+  }
+
+  // ── wave2-B5: a runner that went away under queued or running work, and permission requests nobody answered ──
+  const runners = deps.runners?.();
+  if (runners) {
+    const down = (id: string) => {
+      const r = runners.find((x) => x.runnerId === id);
+      return !r ? "is no longer registered" : r.declaredOnly ? "has no connected runner daemon" : r.status === "offline" || r.status === "draining" ? `is ${r.status}`
+        : r.executionUnavailable ? "is not taking jobs: its job channel is offline" : undefined;
+    };
+    const flagged = new Set<string>();
+    for (const ex of executions.filter((e) => !EXEC_TERMINAL.includes(e.state))) {
+      const runnerId = ex.placement?.runnerId ?? ex.dispatchOptions?.runnerId ?? plan.executionTarget?.runnerId;
+      const why = runnerId && down(runnerId);
+      if (!runnerId || !why) continue;
+      flagged.add(runnerId);
+      const title = packages.find((p) => p.id === ex.workPackageId)?.title ?? ex.workPackageId;
+      attention.push({ ...item("runner-unavailable", `${title} ${ex.state === "Requested" ? "is queued for" : "was running on"} runner ${runnerId}, which ${why}`, "run",
+        { packageId: ex.workPackageId, executionId: ex.executionId }), runnerId });
+    }
+    // steps not started yet, pinned to the runner the plan was approved for: the place to act is that runner
+    const target = plan.executionTarget?.runnerId;
+    const waiting = packages.filter((p) => p.state === "Planned" || p.state === "Ready");
+    const why = target && !flagged.has(target) && waiting.length ? down(target) : undefined;
+    if (target && why) {
+      attention.push({ ...item("runner-unavailable", `${waiting.length === 1 ? `${waiting[0].title} is` : `${waiting.length} steps are`} waiting to run on runner ${target}, which ${why}`, undefined,
+        { packageId: waiting[0].id }), runnerId: target, link: `#/runners?runner=${encodeURIComponent(target)}` });
+    }
+  }
+  if (deps.events) {
+    for (const p of packages.filter((x) => !FINISHED.includes(x.state) && x.state !== "Cancelled")) {
+      const last = attemptsOf(p.id).sort((a, b) => b.attempt - a.attempt)[0];
+      // a person cancelling an attempt closes its requests on purpose, and a successful attempt went on without them
+      if (!last || last.state === "Succeeded" || last.state === "Cancelled") continue;
+      const ended = EXEC_TERMINAL.includes(last.state);
+      const events = deps.events(last.executionId);
+      const lapsed = lapsedApprovals(events, ended, ended ? [] : deps.interactions(last.executionId).map((i) => i.id));
+      if (!lapsed.length) continue;
+      const newest = lapsed[lapsed.length - 1];
+      const timedOut = events.some((e) => e.eventType === "agent.execution.interrupted" && (e.payload as { reason?: unknown } | undefined)?.reason === "timeout budget exceeded");
+      const what = `a permission request${newest.reason ? ` (${newest.reason})` : ""}${lapsed.length > 1 ? ` and ${lapsed.length - 1} more` : ""}`;
+      attention.push(item("approval-lapsed", timedOut ? `${p.title}: ${what} expired when the attempt reached its time limit before anyone answered`
+        : `${p.title}: ${what} closed before anyone answered`, "run", { packageId: p.id, executionId: last.executionId, interactionId: newest.id }));
+    }
   }
 
   if (inFlight || openBatch || delivering) {
@@ -192,6 +245,12 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     // a delivery that did not go through keeps the person on the Deliver stage, where the reason is shown
     return out(unfinished ? "deliver" : "review", headline,
       { label: unfinished ? "Try delivering again" : "Deliver changes", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
+  }
+
+  // wave2-B5: nothing else to do but clean up what a rollback left in place
+  if (unfinished?.state === "partial" && !inFlight && !ready.length && !retry) {
+    return out("deliver", "The last delivery only partly went through. See what is left to clean up.",
+      { label: "Try delivering again", method: "POST", endpoint: "/api/integration/enqueue", body: { initiativeId: ini.id } }, attention);
   }
 
   if (ready.length && !retry) {
@@ -246,7 +305,26 @@ export function summarizeAll(deps: SummaryDeps): InitiativeSummary[] {
 
 /** Cross-initiative inbox: everything that is waiting on a person, newest initiatives first. */
 export function attentionList(deps: SummaryDeps): AttentionItem[] {
-  const order: AttentionKind[] = ["question", "approval", "blocked", "failed", "conflict", "integration-failed", "plan-approval", "review", "start"];
+  const order: AttentionKind[] = ["question", "approval", "approval-lapsed", "blocked", "runner-unavailable", "failed", "conflict", "partial-rollback", "integration-failed", "plan-approval", "review", "start"]; // wave2-B5
   return summarizeAll(deps).filter((s) => s.stage !== "done").flatMap((s) => s.attention)
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+}
+
+/**
+ * wave2-B5: permission requests a person was asked that closed without a person's answer. The ledger records each request
+ * (`agent.approval.requested` with the request's id), each answer (`agent.interaction.responded`) and each close
+ * (`agent.interaction.resolved`). A request counts once its attempt has ended, or once the harness closed it as cancelled
+ * while the attempt went on; a request still open (`open`) never does.
+ */
+export function lapsedApprovals(events: Pick<EngineeringEvent, "eventType" | "payload">[], ended: boolean, open: string[] = []): { id: string; reason?: string }[] {
+  const asked = new Map<string, string | undefined>(), answered = new Set<string>(), cancelled = new Set<string>();
+  for (const e of events) {
+    const p = (e.payload ?? {}) as { id?: unknown; kind?: unknown; reason?: unknown; decision?: unknown };
+    if (typeof p.id !== "string") continue;
+    if (e.eventType === "agent.approval.requested" && p.kind === "approval") asked.set(p.id, typeof p.reason === "string" && p.reason ? p.reason : undefined);
+    else if (e.eventType === "agent.interaction.responded") answered.add(p.id);
+    else if (e.eventType === "agent.interaction.resolved" && p.decision === "cancelled") cancelled.add(p.id);
+  }
+  return [...asked].filter(([id]) => !answered.has(id) && !open.includes(id) && (ended || cancelled.has(id)))
+    .map(([id, reason]) => ({ id, ...(reason && { reason }) }));
 }
