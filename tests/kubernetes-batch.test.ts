@@ -31,7 +31,7 @@ async function fixture(t: TestContext) {
   const config: KubernetesBatchConfig = { context: "fixture", namespace: "studio-batch", image, architecture: "amd64", deadlineSeconds: 120,
     networkPolicyQualified: true, commit: await checkedGit(repo, "rev-parse", "HEAD") };
   const state = { job: undefined as any, deletes: 0, insecure: false, changedImage: false, replacement: false,
-    importFailed: false, deleteFailed: false, lostCreate: false, commands: 0 };
+    serviceMismatch: false, probeFailed: false, probes: 0, importFailed: false, deleteFailed: false, lostCreate: false, commands: 0 };
   const cli: Kubectl = async (full, input) => {
     assert.deepEqual(full.slice(0, 4), ["--context", "fixture", "--namespace", "studio-batch"]);
     const args = full.slice(4);
@@ -56,11 +56,19 @@ async function fixture(t: TestContext) {
         ownerReferences: [{ controller: true, kind: "Job", name: state.job.metadata.name, uid: "job-uid" }] },
       spec: state.job.spec.template.spec, status: { phase: "Running", containerStatuses: [
         { ready: true, restartCount: 0, name: "batch", imageID: state.changedImage ? "wrong" : image },
+        ...state.job.spec.template.spec.containers.slice(1).map((c: any) => ({
+          ready: true, restartCount: 0, name: c.name, imageID: state.serviceMismatch ? "wrong" : c.image,
+        })),
       ] },
     }] });
     assert.equal(args[0], "exec");
     assert.ok(args.includes("worker-pod"));
     const [command, ...argv] = args.slice(args.indexOf("--") + 1);
+    if (command === "bash") {
+      assert.ok(argv[1].includes("127.0.0.1"));
+      state.probes++;
+      return { code: Number(state.probeFailed), stdout: "", stderr: "" };
+    }
     assert.equal(command, "sh");
     // Run only the fixture's shell commands and real Git in a disposable local directory.
     if (argv[1].includes("source.bundle")) {
@@ -176,4 +184,97 @@ test("cancelling an in-flight command suppresses late output and reports an inte
   finish();
   assert.equal(await result, null);
   assert.deepEqual(lines, []);
+});
+
+const service = { componentId: "service.redis", image: "registry.test/services/redis@sha256:" + "b".repeat(64),
+  healthcheck: "redis-cli ping", port: 6379, command: ["redis-server", "--dir", "/tmp"] };
+const locked = { imageId: image, serviceImageIds: { [service.componentId]: service.image } };
+const servicePlan = { ...plan, serviceSpecs: [service] };
+
+test("service pods reserve separate resources, isolate storage and expose only per-attempt loopback bindings", async t => {
+  const { config, cli, cas, repo, state } = await fixture(t);
+  const adapter = new KubernetesBatchAdapter({ ...config, services: [service] }, cas, cli);
+  const handle = await adapter.provision(servicePlan, repo, locked);
+  await adapter.enforce(handle, policy);
+  assert.equal(state.probes, 1);
+  assert.deepEqual(handle.bindings, [{ kind: "service", name: "service.redis", endpoint: "127.0.0.1:6379", isolation: "per-attempt" }]);
+  assert.deepEqual(handle.serviceImageIds, locked.serviceImageIds);
+  const [batch, redis] = state.job.spec.template.spec.containers;
+  assert.ok(batch.env.some((e: any) => e.name === "DEVSTUDIO_REDIS_HOST" && e.value === "127.0.0.1"));
+  assert.equal(redis.resources.limits.cpu, "750m");
+  assert.equal(redis.securityContext.readOnlyRootFilesystem, true);
+  assert.deepEqual(redis.volumeMounts, [{ name: "svc-0", mountPath: "/tmp" }]);
+  assert.deepEqual(redis.readinessProbe.exec.command, ["sh", "-ceu", "redis-cli ping"]);
+  state.serviceMismatch = true;
+  await assert.rejects(handle.runCommand!("true"), /approved image/);
+  await adapter.terminate(handle);
+  assert.equal(state.deletes, 1);
+});
+
+test("service configuration, digest and probe failures block workloads and clean up only created resources", async t => {
+  const { config, cli, cas, repo, state } = await fixture(t);
+  const adapter = new KubernetesBatchAdapter({ ...config, services: [service] }, cas, cli);
+  await assert.rejects(adapter.provision(servicePlan, repo, { imageId: image }), /Unsupported/);
+  await assert.rejects(adapter.provision({ ...plan, serviceSpecs: [{ ...service, command: ["unapproved"] }] }, repo, locked), /Unsupported/);
+  const password = { ...service, passwordEnv: "REDIS_PASSWORD" };
+  await assert.rejects(new KubernetesBatchAdapter({ ...config, services: [password] }, cas, cli)
+    .provision({ ...plan, serviceSpecs: [password] }, repo, locked), /Unsupported/);
+  assert.equal(state.job, undefined);
+  state.serviceMismatch = true;
+  await assert.rejects(adapter.provision(servicePlan, repo, locked), /approved image/);
+  state.serviceMismatch = false;
+  state.probeFailed = true;
+  await assert.rejects(adapter.provision(servicePlan, repo, locked), /loopback/);
+  assert.equal(state.deletes, 2);
+  assert.equal(state.commands, 0);
+});
+
+test("interactive exec streams lines and forwards input and EOF", async t => {
+  const { config, cli, cas, repo, state } = await fixture(t);
+  const messages: (string | null)[] = [], lines: string[] = [];
+  let code: number | null | undefined;
+  let closed = false;
+  const adapter = new KubernetesBatchAdapter({ ...config, interactive: true }, cas, cli, (args, line, exit) => {
+    assert.deepEqual(args.slice(4), ["exec", "-i", "worker-pod", "-c", "batch", "--", "cat"]);
+    return {
+      pid: 22,
+      async send(text) {
+        messages.push(text);
+        if (text === null) exit(0);
+        else line("stdout", text.trim());
+      },
+      close() { closed = true; },
+    };
+  });
+  const handle = await adapter.provision(plan, repo, { imageId: image });
+  await adapter.enforce(handle, policy);
+  await adapter.launch(handle, { command: "cat", args: [], cwd: "/workspace", env: {}, keepStdinOpen: true, stdin: "first\n" },
+    (_stream, value) => lines.push(value), value => { code = value; });
+  assert.deepEqual(lines, ["first"]);
+  await adapter.writeInput(handle, "second\n");
+  await adapter.writeInput(handle, null);
+  assert.deepEqual(messages, ["first\n", "second\n", null]);
+  assert.deepEqual(lines, ["first", "second"]);
+  assert.equal(code, 0);
+  await assert.rejects(adapter.writeInput(handle, "late"), /closed/);
+  await adapter.release(handle);
+  assert.equal(closed, true);
+  assert.equal(state.deletes, 1);
+});
+
+test("a stale interactive session never sends input to a replacement pod", async t => {
+  const { config, cli, cas, repo, state } = await fixture(t);
+  let closed = false;
+  const adapter = new KubernetesBatchAdapter({ ...config, interactive: true }, cas, cli, (_args, _line, exit) => ({
+    pid: 100, async send() { assert.fail("stale input"); }, close() { closed = true; exit(null); },
+  }));
+  const handle = await adapter.provision(plan, repo, { imageId: image });
+  await adapter.enforce(handle, policy);
+  let code: number | null | undefined;
+  await adapter.launch(handle, { ...spec, keepStdinOpen: true }, () => {}, value => { code = value; });
+  state.replacement = true;
+  await assert.rejects(adapter.writeInput(handle, "private"), /replaced/);
+  await adapter.terminate(handle);
+  assert.equal(closed, true);
+  assert.equal(code, null);
 });
