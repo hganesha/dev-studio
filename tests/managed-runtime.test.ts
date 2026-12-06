@@ -205,3 +205,38 @@ test("VMSS admits the pinned image only in the configured region", async () => {
   assert.equal((await driver.observe()).instances[0].state, "starting");
   assert.equal(await driver.authenticate("invalid", "1234567890"), undefined);
 });
+
+test("mature workers can re-enroll after controller restart and recover from a short outage", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let online = false;
+  const removed: string[] = [];
+  const mature = { ...vm, createdAt: now - 2 * policy.startupMs };
+  const driver: PoolDriver = {
+    observe: async () => ({ desired: 1, instances: [mature] }),
+    scale: async () => assert.fail("should reuse warm worker"),
+    remove: async ids => { removed.push(...ids); },
+    authenticate: async () => ({ vmId: mature.vmId, expiresAt: now + 30_000 }),
+  };
+  const pool = new WorkerPool(policy, driver, { busy: () => false, online: () => online,
+    runners: () => [{ ...worker, lastHeartbeat: new Date(now).toISOString() }] });
+  await pool.reconcile();
+  now += 120_000;
+  await pool.reconcile();
+  assert.deepEqual(removed, []);
+  assert.ok(await pool.enroll("fresh", pool.challenge().nonce));
+  online = true;
+  await pool.reconcile();
+  assert.equal(await pool.ensureCapacity("default"), worker.runnerId);
+  online = false;
+  await pool.reconcile();
+  now += policy.idleMs + 1;
+  online = true;
+  await pool.reconcile();
+  assert.deepEqual(removed, []);
+  online = false;
+  await pool.reconcile();
+  now += policy.startupMs;
+  await pool.reconcile();
+  assert.deepEqual(removed, [mature.id]);
+});

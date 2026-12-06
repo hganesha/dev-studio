@@ -117,7 +117,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const managedPool = !hosted ? undefined : createManagedRuntime(dataDir, {
     runners: () => Object.values(store.state.runners),
     online: id => remoteJobs.available(id),
-    busy: id => Object.values(store.state.executions).some(ex => ex.placement?.runnerId === id &&
+    busy: id => Object.values(store.state.executions).some(ex => (ex.placement?.runnerId ?? ex.dispatchOptions?.runnerId) === id &&
       !["Succeeded", "Failed", "Interrupted", "Cancelled"].includes(ex.state)) ||
       Object.values(store.state.leases).some(lease => lease.runnerId === id && lease.status === "active"),
   });

@@ -16,6 +16,7 @@ export class WorkerPool {
   private issued = new Map<string, number>();
   private tickets = new Map<string, { id: string; expiresAt: number }>();
   private idle = new Map<string, number>();
+  private disconnectedSince = new Map<string, number>();
   private draining = new Set<string>();
   private observed = new Map<string, PoolInstance>();
   private observedAt = 0;
@@ -99,6 +100,7 @@ export class WorkerPool {
     for (const [key, t] of this.tickets) if (t.expiresAt <= now || !this.observed.has(t.id)) this.tickets.delete(key);
     for (const id of this.draining) if (!this.observed.has(id)) this.draining.delete(id);
     for (const id of this.idle.keys()) if (!this.observed.has(id)) this.idle.delete(id);
+    for (const id of this.disconnectedSince.keys()) if (!this.observed.has(id)) this.disconnectedSince.delete(id);
     const known = this.state.runners();
     const reap: string[] = [];
     for (const vm of instances) {
@@ -106,10 +108,14 @@ export class WorkerPool {
       const registration = known.find(r => r.runnerId === id);
       const disconnected = !registration || !!this.unavailable(registration);
       const busy = this.state.busy(id);
-      if (busy) this.idle.delete(id);
+      // A restarted controller has no tickets. Give even an old VM time to renew
+      // its ticket and reestablish the pull channel before recycling it.
+      if (!disconnected) this.disconnectedSince.delete(id);
+      else if (!this.disconnectedSince.has(id)) this.disconnectedSince.set(id, now);
+      if (busy || disconnected) this.idle.delete(id);
       else if (!this.idle.has(id)) this.idle.set(id, now);
       if (vm.state === "failed" || age >= this.policy.lifetimeMs || registration?.status === "draining" ||
-          (disconnected && age > this.policy.startupMs) ||
+          (disconnected && now - (this.disconnectedSince.get(id) ?? now) >= this.policy.startupMs) ||
           (!wanted && !disconnected && now - (this.idle.get(id) ?? now) >= this.policy.idleMs)) this.draining.add(id);
       if (this.draining.has(id) && !busy) reap.push(vm.id);
     }
