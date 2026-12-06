@@ -36,7 +36,13 @@ The sample checkout includes an uncommitted README edit and an untracked `scratc
 
 ## Run a task on your code
 
-Install and authenticate a coding agent on the machine that will run the task. Check **Runners** for available machines and **Settings → Agents** for supported integrations. The [harness setup guide](docs/desktop-harness-execution.md) covers login files, environment variables, and live checks for each agent.
+Install a coding agent on the machine that will run the task. Open **Settings → Credentials**, choose the runner, and find the agent in the list.
+
+- **CLI login** opens the agent’s sign-in flow in a terminal on a local desktop. On a remote native runner, run the command shown on that machine.
+- **API key** lets you add an encrypted OpenAI or Anthropic key under **Model providers**. Choose **Test access**, then select the saved key for a compatible local native agent.
+- **Runner environment** uses a variable already set on the executing machine. Use this option for remote or Docker runners that need an API key.
+
+Choose **Test** to check the selection before saving it. **Save** applies it to future attempts for that agent and runner. Choose **Automatic** to restore the runner’s defaults. The [harness setup guide](docs/desktop-harness-execution.md) covers login files, Docker proxy precedence, and what each test checks.
 
 | Stage | What to do |
 | --- | --- |
@@ -82,7 +88,7 @@ A project groups repositories and their defaults. **Settings → Projects and re
 
 ### Planning and repository context
 
-Enable **Break into steps** for a larger request. Choose the planning route in **Projects and repositories**. An installed agent can inspect a read-only snapshot. Alternatively, add a model provider in **Settings → Connections** and select the OpenAI Responses or Anthropic Messages API for planning.
+Enable **Break into steps** for a larger request. Choose the planning route in **Projects and repositories**. An installed agent can inspect a read-only snapshot. Alternatively, add a model provider in **Settings → Credentials** and select the OpenAI Responses or Anthropic Messages API for planning.
 
 The API planner receives the rendered planning prompt with the request and scoped file list. It has no tools or checkout access. Review **What is sent** before planning. The plan records the route, model, and any fallback to an installed agent. Executing the plan still requires a compatible coding agent.
 
