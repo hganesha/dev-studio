@@ -7,6 +7,9 @@ import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { checkedGit } from "../packages/common/fsutil.ts";
 import { packageKey } from "../packages/persistence/store.ts";
 import type { ExecutionAttempt, WorkPackage } from "../packages/contracts/index.ts";
+import Fastify from "fastify";
+import { registerRoutes } from "../apps/control-plane/src/routes.ts";
+import { steeringModes } from "../apps/control-plane/src/harness-integrations.ts";
 
 process.env.DEVSTUDIO_HARNESS_INTEGRATION = "fixture:acp";
 const terminal = (state: string) => ["Succeeded", "Failed", "Cancelled", "Interrupted"].includes(state);
@@ -60,4 +63,45 @@ test("an ACP agent that cancels its own turn fails the attempt and is verified a
     assert.equal(p.store.state.packageStates[packageKey(plan.id, wp.metadata.id)].state, "Cancelled");
     assert.equal(Object.values(p.store.state.executions).filter(e => e.planId === plan.id).length, 1, "a requested cancel is not retried");
   });
+});
+
+// wave2-B3: the run view offers only the steering choices the attempt's integration supports, and records each with who chose it
+test("steering choices follow the attempt's integration, and an ACP run takes an interrupt-and-steer through the run view's API", { timeout: 60_000 }, async () => {
+  const running = (id?: string) => ({ state: "Running" as const, harness: "fixture" as const, ...(id && { integration: { id, requested: "auto", reason: "" } as ExecutionAttempt["integration"] }) });
+  assert.deepEqual(steeringModes(running("fixture.acp")), ["next-turn", "interrupt"], "ACP: the next turn of the session, or interrupt and steer");
+  assert.deepEqual(steeringModes(running("codex.app-server")), ["now"], "App Server joins the open turn");
+  for (const cli of ["claude.cli", "codex.exec", "opencode.cli", "pi.cli"]) assert.deepEqual(steeringModes(running(cli)), ["next-attempt"], `${cli} waits for the next attempt`);
+  assert.deepEqual(steeringModes({ ...running("fixture.acp"), state: "Failed" }), ["next-attempt"]);
+  assert.deepEqual(steeringModes({ ...running("fixture.acp"), state: "Succeeded" }), []);
+
+  const { p, plan, wp } = await setup("interrupt-steer", { hangSeconds: 20 }, 1);
+  const app = Fastify();
+  await registerRoutes(app, p);
+  try {
+    const ex = await p.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture" });
+    await waitFor(() => ex.state === "Running", 20_000, 20);
+    assert.equal(ex.integration?.id, "fixture.acp");
+    const detail = (await app.inject({ method: "GET", url: `/api/executions/${ex.executionId}` })).json();
+    assert.deepEqual(detail.steeringModes, ["next-turn", "interrupt"]);
+    const steer = (body: object) => app.inject({ method: "POST", url: `/api/executions/${ex.executionId}/steer`, payload: body });
+    const refused = await steer({ instruction: "Hurry up", mode: "now" });
+    assert.equal(refused.statusCode, 400);
+    assert.match(refused.json().error, /supports next-turn, interrupt, not now/);
+    const sent = await steer({ instruction: "Stop waiting and write the notes", mode: "interrupt" });
+    assert.equal(sent.statusCode, 200, sent.body);
+    assert.deepEqual(sent.json(), { ok: true, delivery: "live", mode: "interrupt" });
+    await waitFor(() => terminal(ex.state), 20_000, 20);
+    assert.notEqual(ex.state, "Cancelled", "an interruption Studio asked for is not a cancel");
+    assert.doesNotMatch(ex.error ?? "", /cancelled its own turn/);
+    const events = p.ledger.query({ executionId: ex.executionId });
+    assert.ok(events.some(e => e.eventType === "agent.message" && JSON.stringify(e.payload).includes("received steering: Stop waiting and write the notes")),
+      "the agent was prompted with the instruction after its turn stopped");
+    assert.equal(ex.steeringChoices?.length, 1);
+    const [choice] = ex.steeringChoices!;
+    assert.deepEqual({ ...choice, at: undefined }, { mode: "interrupt", instruction: "Stop waiting and write the notes", by: "studio-user", delivery: "live", at: undefined });
+    const submitted = events.find(e => e.eventType === "agent.steering.submitted")!;
+    assert.deepEqual([(submitted.payload as { mode?: string }).mode, submitted.actor?.identity], ["interrupt", "studio-user"]);
+  } finally {
+    await app.close();
+  }
 });

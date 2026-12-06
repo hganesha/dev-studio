@@ -1,7 +1,8 @@
-import { DATA } from "./helpers.ts";
+import { DATA, waitFor } from "./helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { checkedGit } from "../packages/common/fsutil.ts";
 import { join } from "node:path";
 import Fastify from "fastify";
 import { createPlatform, type Platform } from "../apps/control-plane/src/platform.ts";
@@ -249,6 +250,102 @@ test("a policy-locked model tier holds against runner and environment defaults",
     const again = (await call("GET", "/api/scopes/workspace/default/settings")).body;
     assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: again.revision, lock: { modelTiers: "Approved models only" } })).status, 200);
     assert.deepEqual(run(task.id), { model: "policy-model", source: "workspace" });
+  } finally {
+    await app.close();
+  }
+});
+
+// ───────── wave 2, track B3: each harness's integration and protocol as a scoped setting ─────────
+test("a project's harness integration applies to its next attempt, another project keeps its own, and an unavailable choice fails preflight before a turn", { timeout: 120_000 }, async () => {
+  const dir = join(DATA, "integrations");
+  let studio = await createPlatform({ dataDir: dir });
+  const source = join(DATA, "integrations-repo");
+  mkdirSync(source);
+  await checkedGit(source, "init", "-q", "-b", "main");
+  writeFileSync(join(source, "base.txt"), "baseline\n");
+  await checkedGit(source, "add", "-A");
+  await checkedGit(source, "-c", "user.name=fixture", "-c", "user.email=fixture@local", "commit", "-qm", "baseline");
+  const repo = await studio.registerRepository(source);
+  let { app, call } = await serve(studio);
+  for (const id of ["alpha", "beta", "gamma"]) assert.equal((await call("POST", "/api/projects", { id, name: id, repositoryIds: [repo.id] })).status, 201);
+
+  // only known harnesses, each harness's own integration IDs, and cli, acp or auto
+  for (const [value, message] of [[{ fixture: { integration: "codex.exec" } }, /not an integration of fixture/], [{ fixture: { protocol: "ssh" } }, /cli, acp or auto/],
+      [{ robot: { protocol: "cli" } }, /unknown agent robot/], [{ fixture: {} }, /needs an integration or a protocol/],
+      [{ fixture: { protocol: "cli", model: "x" } }, /only integration and protocol/], [["fixture"], /maps an agent/]] as const) {
+    const refused = await call("PUT", "/api/scopes/project/alpha/settings", { revision: 0, set: { harnessIntegrations: value } });
+    assert.equal(refused.status, 400, JSON.stringify(value));
+    assert.match(refused.body.error, message);
+  }
+  assert.equal((await call("PUT", "/api/scopes/project/alpha/settings", { revision: 0, set: { harnessIntegrations: { fixture: { integration: "fixture.acp", protocol: "acp" } } } })).status, 200);
+  assert.equal((await call("PUT", "/api/scopes/workspace/default/settings", { revision: 0, set: { harnessIntegrations: { codex: { integration: "codex.exec", protocol: "cli" } } } })).status, 200);
+  assert.equal((await call("PUT", "/api/scopes/project/gamma/settings", { revision: 0, set: { harnessIntegrations: { fixture: { integration: "fixture.cli", protocol: "cli" } } } })).status, 200);
+  await app.close();
+
+  // restart: the choices are read back from the data directory
+  studio = await createPlatform({ dataDir: dir });
+  ({ app, call } = await serve(studio));
+  try {
+    const alpha = (await call("GET", "/api/effective-settings?projectId=alpha")).body.settings.harnessIntegrations;
+    assert.deepEqual(alpha.value.fixture, { integration: "fixture.acp", protocol: "acp" });
+    assert.deepEqual(alpha.value.codex, { integration: "codex.exec", protocol: "cli" }, "a harness the project does not name keeps the workspace's choice");
+    assert.deepEqual(alpha.value.claude, { integration: "auto", protocol: "cli" }, "and one nobody names keeps the YAML seed");
+    assert.deepEqual([alpha.source, alpha.sourceId, alpha.sources.fixture, alpha.sources.codex, alpha.sources.claude],
+      ["project", "alpha", { source: "project", sourceId: "alpha" }, { source: "workspace", sourceId: "default" }, { source: "seed" }]);
+    assert.deepEqual(alpha.inherited.value.fixture, { integration: "auto", protocol: "cli" });
+    const beta = (await call("GET", "/api/effective-settings?projectId=beta")).body.settings.harnessIntegrations;
+    assert.deepEqual([beta.value.fixture, beta.sources.fixture], [{ integration: "auto", protocol: "cli" }, { source: "seed" }]);
+
+    // Settings → Agents: runner probes with their time, the verified list, and a preflight for a choice before any task runs
+    const inventory = (await call("GET", "/api/harness-integrations")).body;
+    assert.deepEqual(inventory.acpVerified, ["fixture"]);
+    const local = inventory.runners.find((r: any) => r.runnerId === studio.local.runnerId);
+    assert.equal(local.probes["fixture.acp"].ok, true);
+    assert.ok(Date.parse(local.probes["fixture.acp"].at), "each probe carries its time");
+    const unverified = (await call("GET", "/api/harness-integrations/preflight?harness=claude&protocol=acp")).body;
+    assert.equal(unverified.ready, false);
+    assert.match(unverified.results[0].reason, /ACP is not verified for claude/);
+    const planned = (await call("GET", "/api/harness-integrations/preflight?harness=claude&integration=claude.acp")).body;
+    assert.equal(planned.ready, false);
+    assert.match(planned.results[0].reason, /planned and has no Studio adapter/);
+    const ready = (await call("GET", "/api/harness-integrations/preflight?harness=fixture&protocol=acp")).body;
+    assert.equal(ready.ready, true);
+    assert.equal(ready.results.find((r: any) => r.runnerId === studio.local.runnerId).integration, "fixture.acp");
+    assert.equal((await call("GET", "/api/harness-integrations/preflight?harness=fixture&integration=codex.exec")).status, 400);
+
+    const run = async (projectId: string, harness: "fixture") => {
+      const task = await studio.createInitiative(`Notes in ${projectId}`, "Write notes.txt", [repo.id], "feature", { test: "true" }, undefined, undefined, undefined, undefined, projectId);
+      const plan = await studio.planInitiative(task.id);
+      const wp = plan.packages[0];
+      wp.spec.scope = { writable: ["notes.txt"], protected: [] };
+      wp.spec.execution = { ...wp.spec.execution, preferredHarness: harness, fallbackHarnesses: [], maxAttempts: 1,
+        fixture: { stepDelayMs: 5, edits: [{ path: "notes.txt", content: "hello\n" }] } };
+      studio.approvePlan(plan.id);
+      const ex = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness });
+      const terminal = () => ["Succeeded", "Failed", "Cancelled", "Interrupted"].includes(studio.store.state.executions[ex.executionId].state);
+      await waitFor(terminal, 60_000, 30);
+      return studio.store.state.executions[ex.executionId];
+    };
+    const inAlpha = await run("alpha", "fixture");
+    assert.equal(inAlpha.integration?.id, "fixture.acp", inAlpha.error);
+    assert.deepEqual(inAlpha.integrationSetting, { source: "project", sourceId: "alpha" });
+    assert.equal(inAlpha.state, "Succeeded", inAlpha.error);
+    const inBeta = await run("beta", "fixture");
+    assert.equal(inBeta.integration?.id, "fixture.cli", "another project keeps its own (the seed)");
+    assert.deepEqual(inBeta.integrationSetting, { source: "seed" });
+
+    // gamma requires the fixture's CLI integration, and this runner's probe reports it unavailable
+    const fixture = studio.harnesses.fixture;
+    const discover = fixture.discover.bind(fixture);
+    fixture.discover = async (force?: boolean) => ({ ...await discover(force), available: false });
+    let inGamma;
+    try { inGamma = await run("gamma", "fixture"); } finally { fixture.discover = discover; }
+    assert.equal(inGamma.state, "Failed");
+    assert.deepEqual(inGamma.integrationSetting, { source: "project", sourceId: "gamma" });
+    assert.match(inGamma.error!, /integration preflight failed for fixture\.cli: executable unavailable/);
+    const events = studio.ledger.query({ executionId: inGamma.executionId }).map(e => e.eventType);
+    assert.ok(!events.includes("agent.execution.started"), "no model turn started");
+    assert.ok(!events.includes("environment.lease.acquired"), "it failed before the lease and launch");
   } finally {
     await app.close();
   }
