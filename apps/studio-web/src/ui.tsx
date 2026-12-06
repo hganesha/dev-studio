@@ -150,6 +150,7 @@ export function StageBadge({ summary: s }: { summary: { stage: string; headline:
   const needsYou = s.attention.length > 0;
   const [label, tone] =
     s.stage === "done" ? [/cancelled/i.test(s.headline) ? "Cancelled" : "Delivered", /cancelled/i.test(s.headline) ? "neutral" : "done"]
+    : s.attention.some(a => a.kind === "partial-rollback") ? ["Needs cleanup", "attention"] // wave2-B5
     : s.attention.some(a => a.kind === "integration-failed") ? ["Delivery failed", "attention"]
     : s.stage === "plan" ? [s.planId ? "Needs your OK" : "Planning", "attention"]
     : s.stage === "review" ? ["Ready to review", "attention"]

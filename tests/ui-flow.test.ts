@@ -12,7 +12,7 @@ import { build } from "vite";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { packageKey } from "../packages/persistence/store.ts";
-import { dispatchable, previewReadiness, runnerCounts } from "../apps/studio-web/src/runnerReadiness.ts";
+import { dispatchable, ELIGIBILITY_LABEL, previewReadiness, runnerCounts, runnerEligibility, smallestWorkload } from "../apps/studio-web/src/runnerReadiness.ts";
 import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
 import { groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
@@ -282,14 +282,16 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await shot("12-runners");
   });
 
-  await t.test("a preview on a declared cloud target says Preview only, not Ready", async () => {
+  // wave2-B5: a declared target compiles but is not a connected runner
+  await t.test("a preview on a declared cloud target says Configured, runner offline, not Can run now", async () => {
     await page.goto(`${base}/#/environments`);
     await see(page.locator(".verdict").first());
     await page.getByText("More options").click();
     await page.getByRole("button", { name: "Dedicated", exact: true }).click();
-    const verdict = page.locator(".verdict", { hasText: "Preview only." });
+    const verdict = page.locator(".verdict", { hasText: "Configured, runner offline." });
     await see(verdict);
-    assert.doesNotMatch(await verdict.innerText(), /^Ready\./);
+    assert.doesNotMatch(await verdict.innerText(), /^Can run now\./);
+    assert.match(await verdict.innerText(), /no runner daemon has connected there yet/);
     await see(verdict.getByRole("link", { name: "Connect a runner" }));
     await shot("13-environment-preview-only");
   });
@@ -538,13 +540,174 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.keyboard.press("Escape");
   });
 
+  // ── wave2-B5: the four eligibility words and three attention links. A seeded runner daemon on the dedicated-VM runtime (which no
+  // runner on this machine offers) makes each word the same on any host. It runs after every real dispatch above, so nothing is
+  // ever placed on it, and it is left offline for the layout checks below.
+  const B5 = "b5-dedicated";
+  const b5Runner = (extra: object = {}) => studio.store.mutate(s => {
+    s.runners[B5] = { runnerId: B5, poolId: "b5", platform: { os: "linux", architecture: "amd64" }, runtimes: ["dedicated-vm"], installedComponents: [], cachedImages: [],
+      capacity: { cpu: 8, memoryGB: 32, diskGB: 128 }, hardwareCapabilities: [], securityProfiles: ["standard", "dedicated", "restricted"],
+      networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"], status: "ready", jobTransport: "pull-v1",
+      lastHeartbeat: new Date().toISOString(), ...extra } as any;
+  });
+  const b5Live = (extra: object = {}) => { b5Runner(extra); studio.remoteJobs.claim(B5); }; // its job channel answered just now
+  const previewDedicated = async () => {
+    await page.goto(`${base}/#/environments`);
+    await page.reload();
+    await see(page.locator(".verdict").first());
+    await page.getByText("More options").click();
+    await page.getByRole("button", { name: "Dedicated", exact: true }).click();
+  };
+  const runnerRow = (id: string) => page.locator("tr", { has: page.locator("b", { hasText: new RegExp(`^${id}$`) }) });
+
+  await t.test("Environment Center says Can run now, Waiting for capacity or Needs setup from the scheduler's own checks", async () => {
+    b5Live();
+    await previewDedicated();
+    const can = page.locator(".verdict", { hasText: "Can run now." });
+    await see(can);
+    assert.match(await can.innerText(), /a dedicated VM/);
+    await shot("b5-environment-can-run");
+    const [, cpu, memoryGB] = /(\d+(?:\.\d+)?) vCPU, (\d+(?:\.\d+)?) GB memory/.exec(await can.innerText())!.map(Number);
+
+    // leases on the runner hold all but less than the smallest workload: it fits once one ends
+    const held = Object.values(studio.store.state.executions).find(e => e.environmentId && studio.store.state.environments[e.environmentId]?.compiled?.physicalPlan)!;
+    const r = studio.store.state.environments[held.environmentId!].compiled!.physicalPlan!.resources;
+    const leases = Math.max(Math.ceil(cpu / r.cpu), Math.ceil(memoryGB / r.memoryGB));
+    const at = new Date().toISOString(), until = new Date(Date.now() + 3600_000).toISOString();
+    studio.store.mutate(s => {
+      for (let i = 0; i < leases; i++) s.leases[`LEASE-B5-${i}`] = { leaseId: `LEASE-B5-${i}`, executionId: held.executionId, runnerId: B5, status: "active", fencingToken: i + 1,
+        environmentDigest: "", environmentRevision: 1, runtimeId: "", workspaceId: "", resourceBindings: [], credentialBindings: [], issuedAt: at, expiresAt: until, readinessEvidenceRef: "" } as any;
+    });
+    b5Live({ capacity: { cpu: leases * r.cpu + 1, memoryGB: leases * r.memoryGB + 1, diskGB: 128 } });
+    await previewDedicated();
+    const waiting = page.locator(".verdict", { hasText: "Waiting for capacity." });
+    await see(waiting);
+    assert.match(await waiting.innerText(), /b5-dedicated fits it once a run ends: active leases hold/);
+    await shot("b5-environment-waiting");
+    await waiting.getByRole("link", { name: `Open ${B5} in Runner Center` }).click();
+    const pinned = page.locator(".card.pinned", { hasText: `Runner ${B5}` });
+    await see(pinned.getByText("Waiting for capacity", { exact: true }));
+    await see(pinned.getByText(/Queued work starts as soon as an active lease below ends/));
+
+    // a repository no runner can build for
+    await page.goto(`${base}/#/environments`);
+    await see(page.locator(".verdict").first());
+    await page.locator("label.field", { has: page.locator(".field-l", { hasText: /^Repository$/ }) }).locator("select").selectOption({ label: "swift-app" });
+    await see(page.locator(".verdict", { hasText: "Needs setup." }));
+    await shot("b5-environment-needs-setup");
+  });
+
+  await t.test("Runner Center and Settings → Environments give each runner and environment one of the four words", async () => {
+    b5Live({ capacity: studio.store.state.runners[B5].capacity });
+    // a daemon that registered without the job transport needs a newer daemon
+    studio.store.mutate(s => { s.runners["b5-old"] = { ...s.runners[B5], runnerId: "b5-old", runtimes: ["docker"], jobTransport: undefined, lastHeartbeat: new Date().toISOString() }; });
+    await page.goto(`${base}/#/runners`);
+    await see(runnerRow(B5));
+    const inventory = await (await fetch(`${base}/api/runners`)).json() as any;
+    const smallest = smallestWorkload(inventory.profiles);
+    const words = new Set<string>();
+    for (const r of inventory.runners.filter((x: any) => !x.declaredOnly)) {
+      const word = ELIGIBILITY_LABEL[runnerEligibility(r, smallest).state];
+      words.add(word);
+      await see(runnerRow(r.runnerId).getByText(word, { exact: true }));
+    }
+    assert.ok(words.has("Waiting for capacity") && words.has("Needs setup"), "the seeded runners show the words they were set up for");
+    await see(runnerRow("b5-old").getByText(/does not take jobs from Studio/));
+    await page.getByText(/^Planned capacity: /).click();
+    await see(runnerRow("azure-dedicated-vm-01").getByText("Configured, runner offline", { exact: true }));
+    await shot("b5-runners");
+
+    await call("PUT", "/settings/environments/b5-pool", { name: "B5 pool", runtime: "remote", pool: "b5" });
+    await call("PUT", "/settings/environments/b5-gpu", { name: "GPU pool", runtime: "remote", pool: "gpu-none" });
+    await page.goto(`${base}/#/settings/environments`);
+    const block = (name: string) => page.locator(".owner-block", { hasText: name });
+    await see(block("B5 pool").getByText("Waiting for capacity", { exact: true }));
+    await see(block("GPU pool").getByText("Needs setup", { exact: true }));
+    await see(block("GPU pool").getByText(/No runner daemon in the pool gpu-none is registered or declared/));
+    await see(page.locator(".owner-block", { has: page.locator("b", { hasText: /^b5-old$/ }) }).getByText("Needs setup", { exact: true }));
+    await shot("b5-settings-environments");
+    studio.store.mutate(s => { for (const id of Object.keys(s.leases)) if (id.startsWith("LEASE-B5-")) s.leases[id].status = "released"; delete s.runners["b5-old"]; });
+    assert.ok((await fetch(`${base}/api/settings/environments/b5-gpu`, { method: "DELETE" })).ok);
+  });
+
+  await t.test("attention links: a lost runner, an unanswered approval and a partial rollback each open the place to act", async () => {
+    b5Runner({ status: "offline" });
+    const task = await studio.createInitiative("Seeded runner loss", "Seeded attention for wave 2 B5", ini.repositoryIds, "demo");
+    const plan = await studio.planInitiative(task.id);
+    studio.approvePlan(plan.id);
+    const [first, second] = plan.packages;
+    studio.store.mutate(s => { s.plans[plan.id].executionTarget = { runnerId: B5, runtime: "dedicated-vm", platform: { os: "linux", architecture: "amd64" } }; });
+
+    // steps waiting on the plan's runner: the place to act is that runner
+    await page.goto(`${base}/#/work`);
+    const waiting = page.locator("a.list-row", { hasText: `waiting to run on runner ${B5}, which is offline` });
+    await see(waiting);
+    assert.equal(await waiting.getAttribute("href"), `#/runners?runner=${B5}`);
+    await waiting.click();
+    const pinned = page.locator(".card.pinned", { hasText: `Runner ${B5}` });
+    await see(pinned.getByText("Configured, runner offline", { exact: true }));
+    await see(pinned.getByText(/Restart its daemon/));
+    await shot("b5-attention-runner");
+
+    // an attempt running on it, and an earlier attempt whose permission request nobody answered
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    studio.store.mutate(s => {
+      const add = (executionId: string, wp: typeof first, state: any, extra: object = {}) => {
+        s.executions[executionId] = { executionId, attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture", state,
+          idempotencyKey: executionId, startedAt: iso(60), ...(state !== "Running" && { endedAt: iso(30) }), steering: [], ...extra } as any;
+      };
+      add("EX-B5-RUN", first, "Running", { placement: { runnerId: B5, runtime: "remote" } });
+      add("EX-B5-ASK", second, "Interrupted", { error: "controller restart" });
+      s.packageStates[packageKey(plan.id, first.metadata.id)].state = "Running";
+      s.packageStates[packageKey(plan.id, second.metadata.id)].state = "Interrupted";
+    });
+    studio.ledger.emitEvent({ eventType: "agent.approval.requested", initiativeId: task.id, executionId: "EX-B5-ASK", workPackageId: second.metadata.id,
+      payload: { id: "INT-B5", kind: "approval", tool: "command", reason: "npm install" } });
+    await page.goto(`${base}/#/work`);
+    const lost = page.locator("a.list-row", { hasText: `was running on runner ${B5}, which is offline` });
+    await see(lost);
+    assert.equal(await lost.getAttribute("href"), `#/work/${task.id}/run?pkg=${first.metadata.id}&ex=EX-B5-RUN`);
+    const lapsed = page.locator("a.list-row", { hasText: "a permission request (npm install) closed before anyone answered" });
+    await see(lapsed);
+    assert.equal(await lapsed.getAttribute("href"), `#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-B5-ASK&interaction=INT-B5`);
+    await shot("b5-attention-inbox");
+    await lost.click();
+    await see(page.getByRole("group", { name: new RegExp(`^${first.metadata.id} `) }).locator('button[aria-current="true"]'));
+    await page.goto(`${base}/#/work`);
+    await lapsed.click();
+    await see(page.getByRole("group", { name: new RegExp(`^${second.metadata.id} `) }).locator('button[aria-current="true"]'));
+    await see(page.getByText("The request this link pointed to is no longer open", { exact: false }));
+
+    // a rollback that could not undo everything: the group, with what is left in place
+    const at = new Date().toISOString();
+    studio.store.mutate(s => {
+      s.executions["EX-B5-RUN"].state = "Cancelled"; s.executions["EX-B5-ASK"].state = "Cancelled";
+      for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)].state = "Delivered";
+      s.batches["BATCH-B5"] = { id: "BATCH-B5", initiativeId: task.id, changeSetIds: [], state: "published", repositoryId: ini.repositoryIds[0], groupId: "GROUP-B5", createdAt: at,
+        steps: [{ step: "publish", ok: true, detail: "committed locally", at }] } as any;
+      s.deliveryGroups["GROUP-B5"] = { id: "GROUP-B5", initiativeId: task.id, batchIds: ["BATCH-B5"], state: "partial", createdAt: at, updatedAt: at,
+        detail: "web could not be delivered: HTTP 503. Some of it could not be undone and needs cleaning up by hand: node-service: the branch still has the delivered commit." };
+    });
+    await page.goto(`${base}/#/work`);
+    const partial = page.locator("a.list-row", { hasText: "Part of the delivery is still in place." });
+    await see(partial);
+    assert.equal(await partial.getAttribute("href"), `#/work/${task.id}/deliver?group=GROUP-B5`);
+    await partial.click();
+    await see(page.getByRole("alert").filter({ hasText: "Part of this delivery is still in place." }));
+    await see(page.locator(".now-line", { hasText: "The last delivery only partly went through." }));
+    await shot("b5-attention-partial");
+    studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
   await fetch(`${base}/api/initiatives/${second.id}/plan`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 
   await t.test("pages fit at common widths in both themes with the primary action fully visible", async () => {
-    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], ["settings/projects?project=side", ""], ["settings/agents", ""], [`work/${ini.id}/deliver`, ""], ["runners", ""], ["environments", ""]] as const;
+    const pages = [["work", "Make a plan"], [`work/${second.id}`, "Approve and start"], [`work/${ini.id}/review`, ""], [`work/${ini.id}/run`, ""], [`work/${multi.id}/plan`, ""], ["settings", ""], ["settings/projects?project=side", ""], ["settings/agents", ""], [`work/${ini.id}/deliver`, ""], ["runners", ""], ["environments", ""],
+      // wave2-B5: the pinned runner and the eligibility words in Settings
+      [`runners?runner=${B5}`, ""], ["settings/environments", ""]] as const;
     for (const theme of THEMES) for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 });
       for (const [hash, primary] of pages) {

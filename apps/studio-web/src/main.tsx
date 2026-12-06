@@ -77,7 +77,7 @@ function App() {
   const view = !known ? <Redirect route={route} q={q} />
     : route === "work" ? (rest[0] ? <Initiative key={rest[0]} id={rest[0]} tab={rest[1]} q={q} go={go} /> : <Launchpad go={go} />)
     : route === "environments" ? <EnvironmentCenter q={q} go={go} />
-    : route === "runners" ? <Runners />
+    : route === "runners" ? <Runners q={q} />
     : <Settings section={rest[0]} q={q} go={go} />;
   return (
     <div className="shell">
