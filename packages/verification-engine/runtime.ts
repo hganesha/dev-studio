@@ -1,3 +1,4 @@
+import { windowsCheck } from "../../adapters/runtime-native/windows.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ export function runtimeCommand(runtime: RuntimeHandle, command: string, timeoutM
     return run("docker", ["exec", ...names, "-w", "/workspace", runtime.runtimeId, "sh", "-c", command], { timeoutMs, env: names.length ? { ...process.env, ...secretEnv } : undefined });
   }
   if (runtime.runtime !== "native") throw new Error(`verification unavailable on ${runtime.runtime}`);
+  if (process.platform === "win32") return windowsCheck(runtime, command, timeoutMs, secretEnv);
   return run("bash", ["--noprofile", "--norc", "-c", command], { cwd: runtime.workspacePath, env: { ...runtime.env, ...secretEnv }, timeoutMs });
 }
 

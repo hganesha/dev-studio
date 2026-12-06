@@ -1,3 +1,4 @@
+import { powerShellInvocation, windowsCommand } from "../runtime-native/windows.ts";
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
 import { existsSync } from "node:fs";
@@ -103,7 +104,9 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
   async preflight(_lease: EnvironmentLease, runtime: RuntimeHandle): Promise<PreflightResult> {
     const auth = this.needsCredential ? await probeCredential(runtime, this.cfg) : this.authStatus(runtime);
     const env = harnessLaunchEnv(runtime);
-    const cli = await runtimeCommand(runtime, [this.cfg.binary, ...this.cfg.versionArgs]
+    const cli = await runtimeCommand(runtime, process.platform === "win32" && runtime.runtime === "native"
+      ? powerShellInvocation(windowsCommand(this.cfg.binary, this.cfg.versionArgs, { ...runtime.env, ...env }))
+      : [this.cfg.binary, ...this.cfg.versionArgs]
       .map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "), 15_000, { secretEnv: env });
     const version = cli.stdout.match(/\d+\.\d+\.\d+/)?.[0];
     const checks = [

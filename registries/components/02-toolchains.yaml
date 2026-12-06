@@ -57,6 +57,7 @@
   requires: [{ capability: os.windows }]
   platforms: [windows-amd64]
   docker: { layer: toolchain, image: "mcr.microsoft.com/dotnet/framework/sdk:4.8" }
+  native: { probe: "msbuild -version", versionRegex: 'NET Framework targeting pack (4\.8\.0)' }
   verification: [{ probe: msbuild.version, command: "msbuild -version" }]
 - id: runtime.go
   category: runtime

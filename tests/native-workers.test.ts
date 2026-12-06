@@ -29,8 +29,10 @@ async function nativeBuild(t: TestContext, fixture: string, command: string, edi
   installAccess(app, parseCredentials([{ id: runnerId, role: "runner", runnerId, token }, { id: "operator", role: "admin", token: actor }]));
   await registerRoutes(app, studio);
   const address = await app.listen({ host: "127.0.0.1", port: 0 });
+  const keys = ["PATH", "HOME", "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"];
+  const env = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const child = spawn(process.execPath, ["--import", "tsx", "apps/runner-daemon/src/daemon.ts", "--api", address + "/api", "--id", runnerId,
-    "--jobs", "--runtime", "native"], { cwd: ROOT, env: { ...process.env, DEVSTUDIO_TOKEN: token }, stdio: ["ignore", "pipe", "pipe"] });
+    "--jobs", "--runtime", "native"], { cwd: ROOT, env: { ...env, DEVSTUDIO_TOKEN: token }, stdio: ["ignore", "pipe", "pipe"] });
   let log = "";
   child.stdout.on("data", d => { log += d; }); child.stderr.on("data", d => { log += d; });
   const exited = once(child, "exit");
@@ -46,6 +48,15 @@ async function nativeBuild(t: TestContext, fixture: string, command: string, edi
   const source = join(DATA, "source with spaces");
   cpSync(join(ROOT, "fixtures", fixture), source, { recursive: true });
   writeFileSync(join(source, ".gitignore"), ".build/\nbin/\nobj/\n");
+  if (fixture === "legacy-dotnet") {
+    writeFileSync(join(source, "Legacy.csproj"), [
+      '<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">',
+      '<PropertyGroup><TargetFrameworkVersion>v4.8</TargetFrameworkVersion><OutputType>Exe</OutputType>',
+      '<AssemblyName>Legacy</AssemblyName><OutputPath>bin/</OutputPath></PropertyGroup>',
+      '<ItemGroup><Compile Include="Program.cs" /></ItemGroup>',
+      '<Import Project="$(MSBuildToolsPath)/Microsoft.CSharp.targets" /></Project>',
+    ].join("\n"));
+  }
   await checkedGit(source, "init", "-q", "-b", "main");
   await checkedGit(source, "add", ".");
   await checkedGit(source, "-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-qm", "test");
@@ -74,3 +85,9 @@ test("Studio approval and dispatch build Swift on a separately enrolled Mac", {
   skip: process.platform !== "darwin" || process.env.DEVSTUDIO_TEST_XCODE !== "1", timeout: 270_000,
 }, async t => nativeBuild(t, "swift-app", 'test "$(cat .devstudio/runner-id)" = native-worker && swift build --disable-automatic-resolution',
   { path: "Sources/App/main.swift", content: 'print("hello")\n' }));
+
+test("Studio approval and dispatch build a .NET Framework 4.8 executable on an enrolled Win32 worker", {
+  skip: process.platform !== "win32" || process.env.DEVSTUDIO_TEST_WIN32 !== "1", timeout: 270_000,
+}, async t => nativeBuild(t, "legacy-dotnet",
+  "if ((Get-Content .devstudio/runner-id) -ne 'native-worker') { exit 1 }\nmsbuild Legacy.csproj /nologo /t:Build /nr:false\nif ($LASTEXITCODE -ne 0) { exit 1 }\nif ((& .\\bin\\Legacy.exe) -ne 'hello') { exit 1 }",
+  { path: "Program.cs", content: 'class Program { static void Main() { System.Console.WriteLine("hello"); } }\n' }));

@@ -1,3 +1,4 @@
+import { qualifyWindowsWorker } from "../../adapters/runtime-native/windows.ts";
 import { appleInventory } from "./apple-worker.ts";
 import { nativePlatform } from "../common/platform.ts";
 import os from "node:os";
@@ -15,13 +16,20 @@ import type { ComponentRegistry } from "./component-registry.ts";
 export async function discoverLocalRunner(registry: ComponentRegistry): Promise<RunnerRegistration> {
   const platform: Platform = nativePlatform();
   const installed: ComponentRef[] = [];
+  if (platform.os === "windows") await qualifyWindowsWorker();
   const probes = registry.list().filter((c) => c.spec.bindings.native && c.metadata.category !== "os" && c.metadata.id !== "harness.fixture");
   await Promise.all(probes.map(async (c) => {
     const nat = c.spec.bindings.native!;
     const args = ["--noprofile", "--norc", "-c", `${nat.probe} 2>&1`];
-    const r = c.metadata.category === "harness" ? await discoverHarnessCommand("bash", args) : await run("bash", args, { timeoutMs: 8000 });
+    if (platform.os === "windows" && !c.spec.platforms.includes("windows-" + platform.architecture)) return;
+    if (platform.os !== "windows" && c.metadata.id === "runtime.dotnet-framework") return;
+    const [binary, ...argv] = nat.probe.split(/\s+/);
+    const r = platform.os === "windows"
+      ? await discoverHarnessCommand(binary, argv)
+      : c.metadata.category === "harness" ? await discoverHarnessCommand("bash", args) : await run("bash", args, { timeoutMs: 8000 });
     if (r.code !== 0 || /not found|No such file/i.test(r.stdout)) return;
     const m = nat.versionRegex ? r.stdout.match(new RegExp(nat.versionRegex)) : r.stdout.match(/(\d+\.\d+(?:\.\d+)?)/);
+    if (platform.os === "windows" && nat.versionRegex && !m) return;
     installed.push({ componentId: c.metadata.id, version: m?.[1] ?? c.spec.versions.at(-1)! });
   }));
   if (platform.os === "linux") {

@@ -1,3 +1,4 @@
+import { privateDirectory, protectWindowsSource, windowsCommand, windowsEnv, windowsJob } from "./windows.ts";
 import { createHarnessHome, harnessHome, harnessRedactor, releaseHarnessCredentials } from "../harness-common/credentials.ts";
 import { nativePlatform } from "../../packages/common/platform.ts";
 import { STAGE_ALL } from "../../packages/common/fsutil.ts";
@@ -28,10 +29,15 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   async provision(plan: PhysicalRuntimePlan, workspacePath: string, options?: { readOnlySource?: boolean }): Promise<RuntimeHandle> {
     const platform = nativePlatform();
     if (plan.platform && (platform.os !== plan.platform.os || platform.architecture !== plan.platform.architecture)) throw new Error("Native worker platform differs from the approved target");
+    if (process.platform === "win32") {
+      windowsJob();
+      privateDirectory(workspacePath);
+    }
     const home = join(workspacePath, ".devstudio", "home"); mkdirSync(home, { recursive: true });
     const env: Record<string, string> = { HOME: home, DEVSTUDIO_WORKSPACE: workspacePath, TMPDIR: join(workspacePath, ".devstudio", "tmp"), CI: "1", GIT_TERMINAL_PROMPT: "0" };
     mkdirSync(env.TMPDIR, { recursive: true });
     for (const k of SAFE_ENV) if (process.env[k]) env[k] = process.env[k]!;
+    if (process.platform === "win32") Object.assign(env, windowsEnv(home, env.TMPDIR));
     const runtime: RuntimeHandle = { runtimeId: newId("RT"), runtime: "native", workspacePath, readOnlySource: options?.readOnlySource, env };
     createHarnessHome(runtime);
     return runtime;
@@ -53,6 +59,8 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
       } else if (process.platform === "linux") {
         const probe = await run("bwrap", this.readOnlyArgs(rt, "/usr/bin/true", []), { env: rt.env });
         if (probe.code) throw new Error(`read-only source sandbox unavailable: ${probe.stderr}`);
+      } else if (process.platform === "win32") {
+        await protectWindowsSource(rt, harnessHome(rt)!);
       } else throw new Error("read-only source requires a supported native sandbox or Docker");
       rt.enforcedReadOnlySource = true;
       enforced.push("source mounted or sandboxed read-only, private output writable");
@@ -68,9 +76,12 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   }
   async launch(rt: RuntimeHandle, spec: LaunchSpec, onLine: (s: "stdout" | "stderr", l: string) => void, onExit: (c: number | null) => void): Promise<ProcessHandle> {
     if (rt.readOnlySource && !rt.enforcedReadOnlySource) throw new Error("read-only source sandbox was not established");
-    const launcher = !rt.readOnlySource ? spec.command : process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "bwrap";
-    const args = rt.readOnlySource ? this.readOnlyArgs(rt, spec.command, spec.args) : spec.args;
-    const child = spawn(launcher, args, { cwd: spec.cwd, env: { ...rt.env, ...spec.env }, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    const windows = process.platform === "win32";
+    const env = { ...rt.env, ...spec.env };
+    const launcher = windows ? windowsJob() : !rt.readOnlySource ? spec.command : process.platform === "darwin" ? "/usr/bin/sandbox-exec" : "bwrap";
+    const args = windows ? [rt.readOnlySource ? "low" : "normal", ...windowsCommand(spec.command, spec.args, env)]
+      : rt.readOnlySource ? this.readOnlyArgs(rt, spec.command, spec.args) : spec.args;
+    const child = spawn(launcher, args, { cwd: spec.cwd, env, detached: !windows, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     this.procs.set(rt.runtimeId, child);
     const redact = harnessRedactor(rt);
     const pipe = (stream: NodeJS.ReadableStream | null, name: "stdout" | "stderr") => {
@@ -116,6 +127,15 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   async terminate(rt: RuntimeHandle): Promise<void> {
     const p = this.procs.get(rt.runtimeId);
     if (!p?.pid) return;
+    if (process.platform === "win32") {
+      // The launcher owns the only handle to a kill-on-close Job Object.
+      if (p.exitCode === null && p.signalCode === null && !p.killed) {
+        const closed = new Promise<void>(done => p.once("close", () => done()));
+        if (!p.kill()) throw new Error("Could not terminate the Windows job");
+        await closed;
+      }
+      return;
+    }
     const group = -p.pid;
     try { process.kill(group, "SIGTERM"); } catch { return; }
     // A CLI may exit before a helper in its process group. Keep its attempt HOME until the whole group stops.
