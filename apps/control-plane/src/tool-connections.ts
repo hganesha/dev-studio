@@ -12,9 +12,15 @@ import type { Platform } from "./platform.ts";
  * wave3-B2: Settings → Connections → Tool connections (docs/core-mcp-plan.md "Operator controls and evidence"). An admin
  * approves a managed connection for one Studio workspace: the source it reads through (a connected GitHub App), the
  * repositories it may read and the tools it backs, each pinned to the schema the admin saw. Projects then choose from the
- * workspace's approved connections. Nothing here holds or shows a secret, and nothing here calls an outside service.
+ * workspace's approved connections. Nothing here holds or shows a secret. Only Refresh calls out: it asks GitHub about each
+ * installation the connection reads through, through the GitHub service, before it checks health.
  */
-export function createToolConnectionService(d: { store: OperationalStore; ledger: EventLedger }) {
+export interface ToolConnectionDeps {
+  store: OperationalStore; ledger: EventLedger;
+  /** Asks GitHub about one installation and updates what Studio holds (the GitHub service's verifyInstallation). */
+  verifyInstallation?: (connectionId: string, installationId: number, opts: { by?: string }) => Promise<unknown>;
+}
+export function createToolConnectionService(d: ToolConnectionDeps) {
   const S = () => d.store.state;
   const record = (eventType: string, by: string, payload: Record<string, unknown>) =>
     d.ledger.emitEvent({ eventType, initiativeId: "-", actor: { type: "human", identity: by }, payload: { scope: "workspace", ...payload } });
@@ -106,17 +112,37 @@ export function createToolConnectionService(d: { store: OperationalStore; ledger
     return view(created);
   }
 
-  /** Checks the source again, from what Studio holds about the App and its installations. A revoked connection stays revoked. */
-  function refresh(id: string, by: string) {
+  /**
+   * Asks GitHub about each installation the connection reads through, then checks the source again. When GitHub cannot be
+   * reached, the probe fails and says so, and the state follows what Studio last knew. A revoked connection stays revoked.
+   */
+  async function refresh(id: string, by: string) {
     const current = connection(id);
     if (current.state === "revoked") throw new ScopeError("This connection was revoked, so there is nothing to refresh.", 409);
+    const installations = new Map<string, { connectionId: string; installationId: number; repository: string }>();
+    for (const rid of current.resourceIds) {
+      const b = S().repositoryBindings[rid];
+      if (b && b.connectionId === current.sourceId) installations.set(`${b.connectionId}:${b.installationId}`, { connectionId: b.connectionId, installationId: b.installationId, repository: `${b.owner}/${b.name}` });
+    }
+    const unreachable: string[] = [];
+    const app = S().githubApps[current.sourceId];
+    if (d.verifyInstallation && app?.state === "active") {
+      for (const inst of installations.values()) {
+        try { await d.verifyInstallation(inst.connectionId, inst.installationId, { by }); }
+        catch (e: any) { unreachable.push(`${inst.repository}: ${String(e?.message ?? e).slice(0, 160)}`); }
+      }
+    }
     const h = health(current);
+    const asked = d.verifyInstallation ? installations.size - unreachable.length : 0;
+    const detail = unreachable.length ? `Could not ask GitHub (${unreachable.slice(0, 2).join("; ")}). ${h.detail}`
+      : asked ? h.detail.replace("as the App last reported them", "as GitHub reported them just now") : h.detail;
     d.store.mutate(() => {
-      current.probe = { at: nowIso(), ok: h.ok, detail: h.detail };
+      current.probe = { at: nowIso(), ok: h.ok && !unreachable.length, detail };
       current.state = h.consent ? "active" : "suspended";
       current.revision += 1; current.updatedAt = nowIso(); current.updatedBy = by;
     });
-    record("tool.connection.refreshed", by, { id: current.studioWorkspaceId, connectionId: id, ok: h.ok, state: current.state });
+    record("tool.connection.refreshed", by, { id: current.studioWorkspaceId, connectionId: id, ok: current.probe!.ok, state: current.state,
+      askedGitHub: asked, ...(unreachable.length && { unreachable: unreachable.length }) });
     return view(current);
   }
 

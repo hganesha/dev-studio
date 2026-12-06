@@ -132,7 +132,11 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
   const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id),
     runners: () => p.runnerInventory(), events: (id: string) => p.ledger.query({ executionId: id }), // wave2-B5
-    legacyCiPolling: p.githubCi.legacyPolling }); // wave2-B1
+    legacyCiPolling: p.githubCi.legacyPolling, // wave2-B1
+    runnerLosses: () => p.ledger.query({ type: "runner.lost" }).flatMap(e => { // wave3: an attempt a pull runner lost keeps its item
+      const { runnerId, executionIds } = (e.payload ?? {}) as { runnerId?: unknown; executionIds?: unknown };
+      return typeof runnerId === "string" && Array.isArray(executionIds) ? [{ runnerId, at: e.timestamp, executionIds: executionIds.map(String) }] : [];
+    }) });
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
   // the Deliver tab's one read model: summary, group, batches and deliveries from the same snapshot
   app.get("/api/initiatives/:id/delivery", wrap(async (req) => deliveryView(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(),

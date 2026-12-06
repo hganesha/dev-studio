@@ -29,7 +29,7 @@ const spec = (id: string): WorkPackage => ({
     delivery: { strategy: "independent-pr", approvalRequired: true } },
 });
 
-function setup(t: import("node:test").TestContext) {
+function setup(t: import("node:test").TestContext, verifyInstallation?: (connectionId: string, installationId: number, o: { by?: string }) => Promise<unknown>) {
   const dir = mkdtempSync(join(DATA, "connections-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = new OperationalStore(dir);
@@ -68,7 +68,7 @@ function setup(t: import("node:test").TestContext) {
       checks: { build: { key: "build", kind: "check-run", name: "build", producer: "github-actions", state: "failed", id: 1, suiteId: 1, describedAt: at,
         excerpt: "Error: expected 2 got 3; token=ghp_0123456789abcdefghijABCDEFGHIJ" } } };
   });
-  const connections = createToolConnectionService({ store, ledger });
+  const connections = createToolConnectionService({ store, ledger, verifyInstallation });
   const invocations: ToolInvocation[] = [];
   const binding: ToolBinding = { lease, leases, plan, execution, manifest: compileToolManifest(plan, "A", "attempt", "fixture.cli", "native"),
     artifacts: new ArtifactStore(dir), onInvocation: i => invocations.push(i), isActive: () => true,
@@ -82,8 +82,15 @@ function approve(connections: ReturnType<typeof setup>["connections"], resourceI
   return created;
 }
 
-test("Settings → Connections approves a tool connection, shows its state, refreshes, revokes and lets projects choose it", t => {
-  const { store, ledger, connections } = setup(t);
+test("Settings → Connections approves a tool connection, shows its state, refreshes, revokes and lets projects choose it", async t => {
+  // Refresh asks GitHub first: this stands in for the GitHub service, which updates the installation from GitHub's answer
+  let onGitHub: "active" | "suspended" | "down" = "active";
+  const asked: string[] = [];
+  const { store, ledger, connections } = setup(t, async (connectionId, installationId, o) => {
+    asked.push(`${connectionId}:${installationId}:${o.by}`);
+    if (onGitHub === "down") throw new Error("could not read the installation from GitHub (HTTP 502)");
+    store.mutate(s => { s.githubInstallations[`${connectionId}:${installationId}`].state = onGitHub as "active" | "suspended"; });
+  });
   const view = approve(connections);
   assert.equal(view.origin, "https://github.com", "the origin comes from the App, never from input");
   assert.deepEqual(view.tools, [{ id: "ci.get_results", schemaDigest: TOOL_REGISTRY["ci.get_results"].schemaDigest }]);
@@ -96,19 +103,28 @@ test("Settings → Connections approves a tool connection, shows its state, refr
   }
   store.mutate(s => { s.repositoryBindings["bind-other"].studioWorkspaceId = "elsewhere"; });
   assert.throws(() => connections.create({ name: "Other", provider: "github-app", sourceId: "app", resourceIds: ["bind-other"], tools: ["ci.get_results"] }, "admin"), /another Studio workspace/);
-  // refresh follows the installation: suspended, then healthy again
-  store.mutate(s => { s.githubInstallations["app:7"].state = "suspended"; });
-  const suspended = connections.refresh(view.id, "admin");
+  // refresh asks GitHub about the installation, once per installation, and follows its answer: suspended, then healthy again
+  onGitHub = "suspended";
+  const suspended = await connections.refresh(view.id, "admin");
   assert.deepEqual([suspended.state, suspended.credential.state, suspended.probe!.ok], ["suspended", "suspended", false]);
-  store.mutate(s => { s.githubInstallations["app:7"].state = "active"; });
-  assert.equal(connections.refresh(view.id, "admin").state, "active");
+  assert.deepEqual(asked, ["app:7:admin"]);
+  onGitHub = "active";
+  const healthy = await connections.refresh(view.id, "admin");
+  assert.deepEqual([healthy.state, healthy.probe!.ok], ["active", true]);
+  assert.match(healthy.probe!.detail, /as GitHub reported them just now/);
+  // GitHub down: the probe fails and says so; the state follows what Studio last knew
+  onGitHub = "down";
+  const down = await connections.refresh(view.id, "admin");
+  assert.deepEqual([down.state, down.probe!.ok], ["active", false]);
+  assert.match(down.probe!.detail, /^Could not ask GitHub \(acme\/service: could not read the installation from GitHub \(HTTP 502\)\)/);
+  assert.equal(asked.length, 3);
   assert.throws(() => connections.revoke(view.id, { revision: 1 }, "admin"), /changed since you loaded it/);
   const revoked = connections.revoke(view.id, { revision: store.state.toolConnections[view.id].revision }, "admin");
   assert.deepEqual([revoked.state, revoked.credential.state], ["revoked", "revoked"]);
-  assert.throws(() => connections.refresh(view.id, "admin"), /revoked/);
+  await assert.rejects(connections.refresh(view.id, "admin"), /revoked/);
   assert.throws(() => connections.chooseForProject("default", { connectionIds: [view.id] }, "admin"), /revoked/);
   assert.deepEqual(ledger.query({}).map(e => e.eventType).filter(e => e.startsWith("tool.connection")),
-    ["tool.connection.created", "tool.connection.refreshed", "tool.connection.refreshed", "tool.connection.revoked"]);
+    ["tool.connection.created", "tool.connection.refreshed", "tool.connection.refreshed", "tool.connection.refreshed", "tool.connection.revoked"]);
   assert.ok(!JSON.stringify(connections.list()).includes("PRIVATE KEY"));
 });
 

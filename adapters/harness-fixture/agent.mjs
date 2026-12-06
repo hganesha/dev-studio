@@ -28,7 +28,7 @@ import { callStudioTools } from "./mcp-client.mjs";
 const mcpConfig = flag("--studio-mcp-config");
 if (mcpConfig) {
   const config = JSON.parse(readFileSync(mcpConfig, "utf8"));
-  const names = await callStudioTools(config.mcpServers.studio);
+  const names = await callStudioTools(config.mcpServers.studio, fx.toolArguments);
   emit({ type: "message", text: "Discovered and called Studio tools: " + names.join(", ") });
 }
 emit({ type: "message", text: `fixture agent starting ${wp.metadata.id}: ${wp.spec.title}` });

@@ -1,4 +1,4 @@
-import type { AgentInteraction, DeliveryGroup, DeliveryRecord, EngineeringEvent, ExecutionAttempt, Initiative, IntegrationBatch, RunnerRegistration, WorkPackageState } from "../contracts/index.ts";
+import type { AgentInteraction, DeliveryGroup, GitHubMergeOperation, DeliveryRecord, EngineeringEvent, ExecutionAttempt, Initiative, IntegrationBatch, RunnerRegistration, WorkPackageState } from "../contracts/index.ts";
 import { packageKey, type OperationalState } from "../persistence/store.ts";
 import { EXEC_TERMINAL } from "./state-machines.ts";
 import { ciAttention } from "../github-app/ci-model.ts"; // wave2-B1
@@ -12,7 +12,8 @@ export type Stage = "plan" | "run" | "review" | "deliver" | "done";
 export interface NextAction { label: string; method: "POST"; endpoint: string; body: Record<string, unknown> }
 export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed"
   | "runner-unavailable" | "approval-lapsed" | "partial-rollback" // wave2-B5
-  | "ci-failed"; // wave2-B1: failing CI on the current head of a delivered draft
+  | "ci-failed" // wave2-B1: failing CI on the current head of a delivered draft
+  | "merge-rejected"; // wave3-B1: GitHub did not merge, queue or mark ready a pull request an approver asked for
 /**
  * One thing waiting on a person. `link` opens exactly what it is about: the plan revision, the step and attempt, the agent's
  * request, or the delivery. The ids in the link are repeated as fields so a view can act on them without parsing it.
@@ -54,6 +55,11 @@ export interface SummaryDeps {
   events?: (executionId: string) => Pick<EngineeringEvent, "eventType" | "payload">[];
   /** wave2-B1: whether drafts delivered with the server's legacy token have their CI polled (so failing CI is tracked for them) */
   legacyCiPolling?: boolean;
+  /**
+   * The recorded `runner.lost` events: when a pull runner's job channel went quiet, and the attempts it held then. An attempt
+   * a runner lost keeps its runner-unavailable item after the runner reconnects, because its assignment and tool relay were revoked.
+   */
+  runnerLosses?: () => { runnerId: string; at: string; executionIds: string[] }[];
 }
 
 /** Plain-language names for package states (the UI's technical-detail views keep the raw names). */
@@ -128,11 +134,13 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   const leftBehind = groups[0]?.state === "partial"; // wave2-B5: what a rollback could not undo keeps the task open until it is cleaned up
   // wave2-B1: a delivered draft whose current head fails CI needs a person, even when the task itself is finished
   const ciItems = ciAttention(state, ini.id, deps.legacyCiPolling).map((c) => item("ci-failed", c.text, "deliver", { batchId: c.batchId }));
+  // wave3-B1: the newest merge or ready-for-review request on a pull request was rejected, and nothing has merged it since
+  const mergeItems = mergeAttention(state, ini.id).map((m) => item("merge-rejected", m.text, "deliver", { batchId: m.batchId }));
   if (!deliveryInMotion(batches, groups) && !leftBehind && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
-    return out("done", "Delivered.", null, ciItems);
+    return out("done", "Delivered.", null, [...ciItems, ...mergeItems]);
   }
 
-  const attention: AttentionItem[] = [...ciItems];
+  const attention: AttentionItem[] = [...ciItems, ...mergeItems];
 
   // live questions and approvals from running agents come first: the agent is waiting on a person
   for (const ex of executions.filter((e) => !EXEC_TERMINAL.includes(e.state))) {
@@ -209,14 +217,19 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
         : r.executionUnavailable ? "is not taking jobs: its job channel is offline" : undefined;
     };
     const flagged = new Set<string>();
+    const losses = deps.runnerLosses?.() ?? [];
     for (const ex of executions.filter((e) => !EXEC_TERMINAL.includes(e.state))) {
       const runnerId = ex.placement?.runnerId ?? ex.dispatchOptions?.runnerId ?? plan.executionTarget?.runnerId;
-      const why = runnerId && down(runnerId);
+      // the newest recorded loss of this runner that took this attempt with it
+      const lost = runnerId ? losses.filter((l) => l.runnerId === runnerId && l.executionIds.includes(ex.executionId)).sort((a, b) => b.at.localeCompare(a.at))[0] : undefined;
+      const why = runnerId && (down(runnerId) ?? (lost ? "is back, but its assignment for this attempt was revoked" : undefined));
       if (!runnerId || !why) continue;
       flagged.add(runnerId);
       const title = packages.find((p) => p.id === ex.workPackageId)?.title ?? ex.workPackageId;
-      attention.push({ ...item("runner-unavailable", `${title} ${ex.state === "Requested" ? "is queued for" : ex.state === "Provisioning" ? "was starting on" : "was running on"} runner ${runnerId}, which ${why}`, "run",
-        { packageId: ex.workPackageId, executionId: ex.executionId }), runnerId });
+      const text = lost
+        ? `${title} was running on runner ${runnerId} when Studio lost contact with it at ${lost.at.slice(11, 16)} UTC; the runner ${why}. Retry the step or cancel the attempt.`
+        : `${title} ${ex.state === "Requested" ? "is queued for" : ex.state === "Provisioning" ? "was starting on" : "was running on"} runner ${runnerId}, which ${why}`;
+      attention.push({ ...item("runner-unavailable", text, "run", { packageId: ex.workPackageId, executionId: ex.executionId }), runnerId });
     }
     // steps not started yet, pinned to the runner the plan was approved for: the place to act is that runner
     const target = plan.executionTarget?.runnerId;
@@ -284,6 +297,29 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   return out("run", progress.waiting ? "Waiting on earlier steps to finish." : "Working.", null, attention);
 }
 
+/**
+ * wave3-B1: pull requests whose newest merge or ready-for-review request GitHub rejected. A later request on the same pull
+ * request (a retry), or GitHub showing it merged or closed since, clears the item.
+ */
+export function mergeAttention(state: OperationalState, initiativeId: string): { text: string; batchId?: string }[] {
+  const newest = new Map<string, GitHubMergeOperation>();
+  for (const op of Object.values(state.githubMerges ?? {})) {
+    if (op.initiativeId !== initiativeId) continue;
+    const key = `${op.githubRepositoryId}#${op.pullRequestNumber}`;
+    const seen = newest.get(key);
+    if (!seen || op.createdAt > seen.createdAt) newest.set(key, op);
+  }
+  return [...newest.values()].filter((op) => op.state === "rejected").flatMap((op) => {
+    const b = state.repositoryBindings[op.bindingId];
+    const pull = b && Object.values(state.githubPullRequests).find((p) => p.githubRepositoryId === op.githubRepositoryId && p.number === op.pullRequestNumber && p.host === b.host);
+    if (pull && pull.state !== "open") return [];
+    const where = `${b ? `${b.owner}/${b.name}` : "the repository"}#${op.pullRequestNumber}`;
+    const what = op.kind === "ready-for-review" ? "mark the pull request ready for review" : op.mode === "queue" ? "add the pull request to the merge queue" : "merge the pull request";
+    const batchId = state.deliveries[op.deliveryId]?.batchId;
+    return [{ text: `GitHub did not ${what} ${where}${op.detail ? `: ${op.detail}` : ""}`, ...(batchId && { batchId }) }];
+  });
+}
+
 /** A batch is combining, or a group is checking or delivering. A batch of a stopped group waits for a retry, so it is not in motion. */
 function deliveryInMotion(batches: IntegrationBatch[], groups: DeliveryGroup[]) {
   const stopped = (b: IntegrationBatch) => groups.some((g) => g.id === b.groupId && g.state !== "preparing" && g.state !== "publishing");
@@ -328,7 +364,7 @@ export function summarizeAll(deps: SummaryDeps): InitiativeSummary[] {
 
 /** Cross-initiative inbox: everything that is waiting on a person, newest initiatives first. */
 export function attentionList(deps: SummaryDeps): AttentionItem[] {
-  const order: AttentionKind[] = ["question", "approval", "approval-lapsed", "blocked", "runner-unavailable", "failed", "conflict", "partial-rollback", "integration-failed", "ci-failed", "plan-approval", "review", "start"]; // wave2-B5, wave2-B1
+  const order: AttentionKind[] = ["question", "approval", "approval-lapsed", "blocked", "runner-unavailable", "failed", "conflict", "partial-rollback", "integration-failed", "ci-failed", "merge-rejected", "plan-approval", "review", "start"]; // wave2-B5, wave2-B1
   // a finished task appears only for what still needs a person after delivery (wave2-B1: failing CI on its draft)
   return summarizeAll(deps).filter((s) => s.stage !== "done" || s.attention.length).flatMap((s) => s.attention)
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));

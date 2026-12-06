@@ -8,6 +8,7 @@ import Fastify from "fastify";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { installAccess, parseCredentials } from "../apps/control-plane/src/access.ts";
 import { MergeRefusal } from "../packages/github-app/merge.ts";
+import { attentionList } from "../packages/workflow-runtime/summary.ts";
 import type { GitHubMergeability } from "../packages/contracts/index.ts";
 import { ALICE, connectedStudio, deliveredDraft, PRODUCER_IDS, type GitHubFixture } from "./github-fixture.ts";
 
@@ -357,8 +358,10 @@ test("a merge GitHub accepted but answered with a 502 stays requested until GitH
   p.stopHeartbeat();
 });
 
-test("an unknown merge outcome is rejected once the grace period passes with the pull request still open", { timeout: 120_000 }, async () => {
-  const { fx, p, m, initiative, delivery } = await delivered("merge-slow-gives-up");
+test("an unknown merge outcome is rejected once the grace period passes with the pull request still open; the rejection needs a person until GitHub merges it", { timeout: 120_000 }, async () => {
+  const { fx, p, m, initiative, delivery, number } = await delivered("merge-slow-gives-up");
+  const rejections = () => attentionList({ state: p.store.state, readiness: (id: string) => p.engine.readiness(id), interactions: () => [] })
+    .filter(a => a.kind === "merge-rejected");
   await m.recheck(initiative.id);
   fx.faults.slowMerge = true;
   const { operation } = await m.merge(initiative.id, authorization(delivery.id, facts(m, initiative.id)), APPROVER);
@@ -367,6 +370,15 @@ test("an unknown merge outcome is rejected once the grace period passes with the
   await m.reconcileAll();
   assert.equal(p.store.state.githubMerges[operation.key].state, "rejected");
   assert.equal(fx.merges.length, 1);
+  // the rejection is an attention item that opens Deliver for the delivery's batch
+  const [item] = rejections();
+  assert.match(item.text, new RegExp(`^GitHub did not merge the pull request .*#${number}: GitHub has not merged it`));
+  assert.equal(item.batchId, p.store.state.deliveries[delivery.id].batchId);
+  assert.match(item.link, /\/deliver\?batch=/);
+  // GitHub finishes the merge it accepted: once Studio sees the pull request merged, the item clears
+  await fx.finishMerge(number);
+  await m.recheck(initiative.id);
+  assert.deepEqual(rejections(), []);
   p.stopHeartbeat();
 });
 

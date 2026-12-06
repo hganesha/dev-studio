@@ -91,7 +91,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
   // wave2-B2: model connections (keys in the secret store) and execution profiles
   const models = createModelConnectionService({ store, ledger, secrets, scope, fetcher: opts.modelFetcher });
-  const toolConnections = createToolConnectionService({ store, ledger }); // wave3-B2
+  const toolConnections = createToolConnectionService({ store, ledger, // wave3-B2
+    verifyInstallation: (connectionId, installationId, o) => github.verifyInstallation(connectionId, installationId, o) });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);

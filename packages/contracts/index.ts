@@ -254,7 +254,9 @@ export interface WorkPackage {
         /** keep working after session/cancel, so an interrupt is never acknowledged */ ignoreCancel?: boolean };
         edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
-        recordPrompt?: { prompt?: string; task?: string } };
+        recordPrompt?: { prompt?: string; task?: string };
+        /** the arguments the fixture agent sends to each Studio tool it calls, by tool name; a tool not listed gets `{}` */
+        toolArguments?: Record<string, Record<string, unknown>> };
     };
     delivery: { strategy: "integration-queue" | "independent-pr" | "local-commit" | "patch"; approvalRequired: boolean };
     /** optional: a command that validates the package (e.g. "npm test") */

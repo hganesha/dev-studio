@@ -212,19 +212,6 @@ test("an expansion that needs a plan change, and a blocker, are attention on the
 
 // ───────── fixture runs: the real stdio server, broker and engine ─────────
 
-/**
- * The fixture agent calls every advertised tool with `{}` (adapters/harness-fixture/agent.mjs, chunk A's). Until it can send
- * per-tool arguments, this stands in for those arguments on the controller side; everything else is the real path.
- */
-function fixtureArguments(t: import("node:test").TestContext, args: Record<string, Record<string, unknown>>) {
-  const original = StudioToolBroker.prototype.invoke;
-  StudioToolBroker.prototype.invoke = function (name: unknown, input: unknown) {
-    const empty = !!input && typeof input === "object" && !Object.keys(input).length;
-    return original.call(this, name, empty && typeof name === "string" && args[name] ? args[name] : input);
-  };
-  t.after(() => { StudioToolBroker.prototype.invoke = original; });
-}
-
 let platformPromise: ReturnType<typeof createPlatform> | undefined;
 async function fixtureTask(name: string, fixture: NonNullable<WorkPackage["spec"]["execution"]["fixture"]>) {
   const studio = await (platformPromise ??= createPlatform({ dataDir: DATA, reconcile: false }));
@@ -257,8 +244,7 @@ const ARGS = {
 };
 
 test("a fixture run calls each request tool: records, attention links and audited outcomes", { timeout: 120_000 }, async t => {
-  fixtureArguments(t, ARGS);
-  const { studio, ex, summary } = await fixtureTask("requests", { stepDelayMs: 5, hangSeconds: 30 });
+  const { studio, ex, summary } = await fixtureTask("requests", { stepDelayMs: 5, hangSeconds: 30, toolArguments: ARGS });
   await waitFor(() => Object.values(studio.store.state.toolRequests).filter(r => r.executionId === ex.executionId).length === 4, 60_000, 50);
   assert.equal(ex.state, "Running", ex.error);
   const mine = Object.values(studio.store.state.toolRequests).filter(r => r.executionId === ex.executionId);
@@ -278,8 +264,7 @@ test("a fixture run calls each request tool: records, attention links and audite
 });
 
 test("an expansion request gives the native environment revision 2 and the run continues", { timeout: 120_000 }, async t => {
-  fixtureArguments(t, ARGS);
-  const { studio, ex } = await fixtureTask("expansion", { stepDelayMs: 1500 });
+  const { studio, ex } = await fixtureTask("expansion", { stepDelayMs: 1500, toolArguments: ARGS });
   await waitFor(() => ["Succeeded", "Failed", "Cancelled"].includes(ex.state), 100_000, 50);
   assert.equal(ex.state, "Succeeded", ex.error);
   const request = Object.values(studio.store.state.toolRequests).find(r => r.executionId === ex.executionId && r.kind === "expansion")!;

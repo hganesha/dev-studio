@@ -1959,7 +1959,7 @@ paths:
     post:
       tags: [Tool connections]
       operationId: refreshToolConnection
-      summary: Check a tool connection's source and resources again
+      summary: Ask GitHub about a tool connection's installations, then check its source and resources again
       x-studio-roles: [admin]
       responses:
         '200':
@@ -4235,6 +4235,7 @@ components:
         - approval-lapsed
         - partial-rollback
         - ci-failed
+        - merge-rejected
     BrowseFoldersRequest:
       type: object
       properties:
@@ -10756,6 +10757,10 @@ components:
                       properties:
                         prompt: {type: string}
                         task: {type: string}
+                    toolArguments:
+                      type: object
+                      description: The arguments the fixture agent sends to each Studio tool it calls, by tool name. A tool not listed gets an empty object.
+                      additionalProperties: {type: object}
               required: [preferredHarness, fallbackHarnesses, maxAttempts, timeoutMinutes]
             delivery:
               type: object
