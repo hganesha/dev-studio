@@ -429,6 +429,8 @@ export interface Project {
   /** guards changes to the name and membership */
   revision: number;
   settings: ScopedSettingsRecord;
+  /** wave3-B2: the workspace-approved tool connections this project's steps may read through (`ToolConnection.id`) */
+  toolConnectionIds?: string[];
 }
 
 /** One resolved setting, with where it came from (`GET /api/effective-settings`). */
@@ -1072,13 +1074,13 @@ export interface ExecutionRequest {
 export type ExecutionState =
   | "Requested" | "Provisioning" | "Running" | "Checkpointing" | "Verifying" | "Succeeded" | "Failed" | "Interrupted" | "Cancelled";
 
-/** The native MCP host currently provides only curated, read-only tools. */
+/** Studio tools: curated reads, and (wave3-B2) requests that make a typed record and nothing more. */
 export interface ToolDefinition {
-  readonly id: "package.get_spec" | "contract.get_schema";
+  readonly id: "package.get_spec" | "contract.get_schema" | StudioRequestToolId | "contract.validate" | "ci.get_results"; // wave3-B2
   readonly mcpName: string;
   readonly description: string;
   readonly version: 1;
-  readonly effect: "read";
+  readonly effect: "read" | "request"; // wave3-B2
   readonly inputSchema: Readonly<Record<string, unknown>>;
   readonly outputSchema: Readonly<Record<string, unknown>>;
   readonly schemaDigest: string;
@@ -1114,6 +1116,13 @@ export interface ToolInvocation {
   reason?: string;
   inputBytes: number;
   outputBytes: number;
+  // wave3-B2
+  /** a request tool's idempotency key, as the agent sent it (a short token) */
+  idempotencyKey?: string;
+  /** a request tool's typed outcome and the record it made */
+  request?: ToolRequestResult;
+  /** the tool connection a connection-backed call read through, or was refused by */
+  connectionId?: string;
 }
 
 export interface ExecutionAttempt {
@@ -1655,3 +1664,76 @@ export interface PlanExecutionProfile {
   /** where the profile choice came from: the task, a repository, the project, the workspace or the installation */
   source: SettingScope;
 }
+
+// ───────── wave3-B2: request tools and tool connections (docs/workchunk-w3b-merge-requests-planning.md "B2") ─────────
+export type StudioRequestToolId = "package.report_blocker" | "environment.request_expansion" | "decision.record" | "feedback.submit";
+/** `duplicate`: this attempt already sent this tool and idempotency key; the first outcome is in `firstOutcome`. */
+export type ToolRequestOutcome = "accepted" | "pending" | "refused" | "duplicate";
+export type ToolRequestKind = "blocker" | "expansion" | "decision" | "feedback";
+/** What a request tool returns, and what its invocation records. */
+export interface ToolRequestResult {
+  requestId: string;
+  kind: ToolRequestKind;
+  outcome: ToolRequestOutcome;
+  firstOutcome?: Exclude<ToolRequestOutcome, "duplicate">;
+  reason?: string;
+}
+/**
+ * The record a request tool makes, journaled before it is handled. There is one per attempt, tool and idempotency key, so a
+ * repeated call returns this record. Text from the agent is redacted and bounded before it is stored.
+ */
+export interface ToolRequestRecord {
+  id: string;
+  kind: ToolRequestKind;
+  tool: StudioRequestToolId;
+  executionId: string;
+  idempotencyKey: string;
+  initiativeId: string;
+  planId: string;
+  workPackageId: string;
+  /** journaled: written, not yet handled; handled: its outcome is known; reconciled: an unknown outcome settled without sending it again */
+  journal: "journaled" | "handled" | "reconciled";
+  outcome?: Exclude<ToolRequestOutcome, "duplicate">;
+  reason?: string;
+  summary: string;
+  detail?: string;
+  at: string;
+  updatedAt?: string;
+  /** where a person opens it: the attempt in Run */
+  link: string;
+  expansion?: { capability: string; resolution?: "applied" | "plan-change" | "denied"; environmentRevision?: number;
+    steps?: { step: string; ok: boolean; detail: string }[] };
+  /** an agent's decision is a proposal for a person, never an approval */
+  decision?: { choice: string; alternatives: string[]; status: "proposed" };
+  feedback?: { category: "brief" | "tools" | "environment" | "other" };
+}
+/**
+ * A managed connection a Studio tool reads through. An admin approves its origin, resources and tools for one Studio
+ * workspace; a project uses it only by naming its ID (`Project.toolConnectionIds`). It holds no secret: the GitHub App's key
+ * stays with the App connection it reads through.
+ */
+export interface ToolConnection {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  provider: "github-app";
+  /** the managed source it reads through: a GitHub App connection's ID */
+  sourceId: string;
+  /** taken from the source, never typed: https://<GitHub host> */
+  origin: string;
+  /** the only resources it may read: repository binding IDs in its workspace */
+  resourceIds: string[];
+  /** the tools it backs, each with the schema digest an admin approved (any other digest is schema drift) */
+  tools: { id: ToolDefinition["id"]; schemaDigest: string }[];
+  /** suspended: the last refresh found the App disconnected or an installation suspended or removed */
+  state: "active" | "suspended" | "revoked";
+  probe?: { at: string; ok: boolean; detail: string };
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+// wave3-B2 end

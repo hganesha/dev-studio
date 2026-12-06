@@ -219,6 +219,8 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.getByText("Register a GitHub App", { exact: true }));
     await see(page.getByRole("heading", { name: "Model providers", exact: true })); // wave2-B2
     await see(page.getByText("Add a model connection", { exact: true }));
+    await see(page.getByRole("heading", { name: "Tool connections", exact: true })); // wave3-B2
+    await see(page.getByText(/Connect a GitHub App and bind a repository above first/)); // wave3-B2
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });

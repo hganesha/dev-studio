@@ -144,6 +144,20 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
     }
   }
 
+  // wave3-B2: what an agent asked for through a request tool on a step's latest attempt: a blocker it reported, or an
+  // environment change that needs a new plan revision. Each links to that attempt; a later attempt, or the step finishing (its
+  // record stays with the attempt for review), clears it.
+  for (const r of Object.values(state.toolRequests ?? {}).filter((r) => r.planId === plan.id)) {
+    const p = packages.find((x) => x.id === r.workPackageId);
+    const latest = attemptsOf(r.workPackageId).sort((a, b) => b.attempt - a.attempt)[0];
+    if (!p || latest?.executionId !== r.executionId || FINISHED.includes(p.state) || p.state === "Cancelled") continue;
+    const pin = { packageId: p.id, executionId: r.executionId };
+    if (r.kind === "blocker" && r.outcome === "accepted") attention.push(item("blocked", `${p.title}: the agent reported a blocker: ${r.summary}`, "run", pin));
+    if (r.kind === "expansion" && r.expansion?.resolution === "plan-change") {
+      attention.push(item("blocked", `${p.title}: the agent asked for ${r.expansion.capability}, which needs a new plan revision and a new attempt`, "run", pin));
+    }
+  }
+
   let retry: NextAction | null = null;
   for (const p of packages.filter((x) => STUCK.includes(x.state))) {
     const wp = plan.packages.find((w) => w.metadata.id === p.id)!;
