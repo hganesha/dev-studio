@@ -1,3 +1,4 @@
+import { appleInventory } from "./apple-worker.ts";
 import { nativePlatform } from "../common/platform.ts";
 import os from "node:os";
 import { readFileSync } from "node:fs";
@@ -30,6 +31,7 @@ export async function discoverLocalRunner(registry: ComponentRegistry): Promise<
   }
   // the fixture harness only needs node — always available where the control plane runs
   installed.push({ componentId: "harness.fixture", version: "1.0.0" });
+  const apple = platform.os === "darwin" && installed.some(c => c.componentId === "build.xcode") ? await appleInventory() : undefined;
   return {
     runnerId: `local-${os.hostname().slice(0, 12)}`,
     poolId: "local",
@@ -37,8 +39,8 @@ export async function discoverLocalRunner(registry: ComponentRegistry): Promise<
     integrationProbes: await probeInstalledIntegrations(installed),
     installedComponents: installed.sort((a, b) => a.componentId.localeCompare(b.componentId)),
     cachedImages: [],
-    capacity: { cpu: os.cpus().length, memoryGB: Math.round(os.totalmem() / 1024 ** 3), diskGB: 50 },
-    hardwareCapabilities: [],
+    capacity: { cpu: os.cpus().length, memoryGB: Math.round(os.totalmem() / 1024 ** 3), diskGB: 50, ...(apple && { iosSimulators: apple.iosSimulators }) },
+    hardwareCapabilities: apple?.hardware ?? [],
     securityProfiles: ["standard"],
     // native processes cannot enforce a restricted egress network; only Docker can
     networkProfiles: ["approved-registry", "approved-model-endpoints", "open"],

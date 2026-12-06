@@ -165,3 +165,24 @@ test("the Studio client reports its absent bridge without blocking legacy no-too
     }
   }
 });
+
+test("Swift and .NET Framework never fall back to a Linux or WSL runner, even with an explicit target", async () => {
+  const linux = declaredRunners().find(r => r.platform.os === "linux")!;
+  for (const name of ["swift-app", "legacy-dotnet"]) {
+    const profile = await scanRepository(name, fx(name));
+    const result = factory.compile({ repositoryId: name, profile, commit: profile.commitSha, harness: "fixture", runnerId: linux.runnerId });
+    assert.equal(result.status, "blocked");
+    assert.ok(result.graph.conflicts.some(c => c.kind === "platform"), name);
+  }
+});
+
+test("a leased iOS simulator consumes capacity even when the Mac still has spare CPU", async () => {
+  const mac = declaredRunners().find(r => r.platform.os === "darwin")!;
+  mac.declaredOnly = false;
+  mac.capacity.iosSimulators = 1;
+  mac.reserved = { cpu: 1, memoryGB: 1, iosSimulators: 1 };
+  const profile = await scanRepository("ios", fx("swift-app"));
+  const result = new EnvironmentFactory(registry, policy, () => [mac]).compile({ repositoryId: "ios", profile, requireLive: true, commit: profile.commitSha, harness: "fixture", network: "approved-registry" });
+  assert.equal(result.status, "blocked");
+  assert.match(JSON.stringify(result.physicalPlan?.candidates), /no idle iOS simulator capacity/);
+});

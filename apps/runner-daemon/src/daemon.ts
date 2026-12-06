@@ -52,6 +52,7 @@ async function main() {
     ...discovered,
     ...(process.env.DEVSTUDIO_IMAGE_PUBLIC_KEY && { managedImages: true }),
     platform: jobPlatform,
+    hardwareCapabilities: jobRuntime === "docker" ? [] : discovered.hardwareCapabilities,
     // The host inventory says nothing about the binaries inside a job-specific image.
     integrationProbes: jobRuntime === "docker" ? undefined : discovered.integrationProbes,
     ...(jobRuntime ? { jobTransport: "pull-v1", runtimes: [jobRuntime] } : {}),

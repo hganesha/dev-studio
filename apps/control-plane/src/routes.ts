@@ -28,6 +28,7 @@ function validateRunner(r: RunnerRegistration) {
       !r.platform || !["darwin", "linux", "windows"].includes(r.platform.os) || !["amd64", "arm64"].includes(r.platform.architecture) ||
       !Array.isArray(r.runtimes) || !r.runtimes.length || !r.runtimes.every(runtime => RUNNER_RUNTIMES.has(runtime)) ||
       !r.capacity || ![r.capacity.cpu, r.capacity.memoryGB, r.capacity.diskGB, r.capacity.gpu ?? 0].every(nonnegative) ||
+      r.capacity.iosSimulators !== undefined && (!Number.isSafeInteger(r.capacity.iosSimulators) || r.capacity.iosSimulators < 0) ||
       ![r.cachedImages, r.hardwareCapabilities, r.securityProfiles, r.networkProfiles].every(textList) ||
       !Array.isArray(r.installedComponents) || !r.installedComponents.every(c => c && typeof c.componentId === "string" && typeof c.version === "string") ||
       r.status !== undefined && !RUNNER_STATUSES.includes(r.status) ||

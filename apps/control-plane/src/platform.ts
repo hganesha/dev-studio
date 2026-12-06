@@ -140,7 +140,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
     const details = await run("docker", ["info", "--format", "{{.NCPU}} {{.MemTotal}}"], { timeoutMs: 5000 });
     if (details.code) return;
     const [cpu, bytes] = details.stdout.trim().split(" ").map(Number);
-    return { ...local, runnerId: dockerId, platform: caps.platform, runtimes: ["docker"], installedComponents: [], integrationProbes: undefined,
+    return { ...local, runnerId: dockerId, platform: caps.platform, runtimes: ["docker"], installedComponents: [], hardwareCapabilities: [], integrationProbes: undefined,
       capacity: { cpu, memoryGB: Math.floor(bytes / 1024 ** 3), diskGB: local.capacity.diskGB },
       networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"] };
   }
@@ -181,11 +181,13 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
       .map(r => ({ ...r, runtimes: ["docker" as const] })) : workers;
     return eligible.map((r) => {
       const mine = active.filter(l => l.runnerId === r.runnerId).flatMap(l => {
-        const plan = store.state.environments[store.state.executions[l.executionId]?.environmentId ?? ""]?.compiled?.physicalPlan;
+        const compiled = store.state.environments[store.state.executions[l.executionId]?.environmentId ?? ""]?.compiled;
+        const plan = compiled?.physicalPlan;
         if (!plan) return [];
         const sidecars = plan.runtime === "docker" ? plan.serviceSpecs?.length ?? 0 : 0;
         const proxy = plan.runtime === "docker" && !!plan.modelHosts?.length;
         return [{
+          iosSimulators: compiled.graph.nodes.some(n => n.componentId === "build.xcode") ? 1 : 0,
           cpu: plan.resources.cpu + sidecars * SERVICE_RESERVATION.cpu + (proxy ? 0.25 : 0),
           memoryGB: plan.resources.memoryGB + sidecars * SERVICE_RESERVATION.memoryGB + (proxy ? 96 / 1024 : 0),
         }];
@@ -194,7 +196,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
       const stale = !r.declaredOnly && r.poolId !== "local" && r.lastHeartbeat && Date.now() - Date.parse(r.lastHeartbeat) > 45_000;
       return { ...r, status: stale ? "offline" as const : r.status,
         executionUnavailable: managedPool ? managedPool.unavailable(r) : !r.declaredOnly && !localIds.has(r.runnerId) && (r.jobTransport !== "pull-v1" || !remoteJobs.available(r.runnerId)) ? "runner job channel is offline or disabled" : undefined,
-        reserved: { cpu: mine.reduce((a, b) => a + b.cpu, 0), memoryGB: mine.reduce((a, b) => a + b.memoryGB, 0) } };
+        reserved: { ...(r.capacity.iosSimulators !== undefined && { iosSimulators: mine.reduce((a, b) => a + b.iosSimulators, 0) }), cpu: mine.reduce((a, b) => a + b.cpu, 0), memoryGB: mine.reduce((a, b) => a + b.memoryGB, 0) } };
     });
   };
 

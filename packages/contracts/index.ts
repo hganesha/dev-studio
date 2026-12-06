@@ -930,7 +930,7 @@ export interface RunnerRegistration {
   integrationProbes?: Partial<Record<HarnessIntegrationId, { ok: boolean; at: string; detail?: string; version?: string }>>;
   installedComponents: ComponentRef[];
   cachedImages: string[];
-  capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number };
+  capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number; iosSimulators?: number };
   hardwareCapabilities: string[];
   securityProfiles: string[];
   networkProfiles: string[];
@@ -942,7 +942,7 @@ export interface RunnerRegistration {
   costPerHour?: number;
   provisioningSeconds?: number;
   lastHeartbeat?: string;
-  reserved?: { cpu: number; memoryGB: number };
+  reserved?: { cpu: number; memoryGB: number; iosSimulators?: number };
 }
 
 export interface ResourceBinding { kind: "service" | "port" | "device" | "browser"; name: string; endpoint: string; isolation: string }

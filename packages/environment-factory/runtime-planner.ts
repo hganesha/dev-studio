@@ -59,6 +59,9 @@ export function bindRuntime(a: {
       if (!r.securityProfiles.includes(plan.security.profile)) rej.push(`security profile '${plan.security.profile}' unsupported`);
       if (!r.networkProfiles.includes(plan.security.network)) rej.push(`network profile '${plan.security.network}' unsupported`);
       for (const h of hwNeeds) if (!r.hardwareCapabilities.includes(h)) rej.push(`hardware '${h}' unavailable`);
+      if (hwNeeds.includes("simulator.ios") && r.capacity.iosSimulators !== undefined && r.capacity.iosSimulators <= (r.reserved?.iosSimulators ?? 0)) {
+        rej.push("no idle iOS simulator capacity");
+      }
       if (plan.security.privileged) rej.push("privileged environments are never scheduled");
       const freeCpu = r.capacity.cpu - (r.reserved?.cpu ?? 0), freeMem = r.capacity.memoryGB - (r.reserved?.memoryGB ?? 0);
       const sidecars = runtime === "docker" ? serviceSpecs.length : 0;
