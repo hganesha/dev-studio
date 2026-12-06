@@ -1,3 +1,4 @@
+import { databaseProfile, PostgresPersistence } from "../../../packages/persistence/postgres.ts";
 import Fastify from "fastify";
 import fastifyStatic from "@fastify/static";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import { installAccess, installLoopbackAccess, loadAccessConfig } from "./access
 import { claimProfile } from "./profile-lock.ts";
 import { webhookIngress } from "./github-webhook-ingress.ts";
 
-interface StartupOptions { host: string; port: number; dataDir: string; desktop?: boolean; secretsKey?: Buffer }
+interface StartupOptions { onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; desktop?: boolean; secretsKey?: Buffer }
 
 async function closeListener(server: Server) {
   if (!server.listening) return;
@@ -23,10 +24,15 @@ async function closeListener(server: Server) {
   await closed;
 }
 
-export async function startController({ host, port, dataDir, desktop = false, secretsKey }: StartupOptions): Promise<LocalSession> {
+export async function startController({ host, port, dataDir, desktop = false, secretsKey, onDatabaseLoss }: StartupOptions): Promise<LocalSession> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Choose a port between 0 and 65535.");
   if (desktop && host !== "127.0.0.1") throw new Error("Desktop startup requires IPv4 loopback.");
   const access = loadAccessConfig(host);
+  const databaseFile = desktop ? undefined : process.env.DEVSTUDIO_POSTGRES_FILE;
+  if (databaseFile && !access) throw Error("PostgreSQL startup requires an authenticated controller.");
+  if (!databaseFile && databaseProfile(dataDir)) throw Error("This profile requires DEVSTUDIO_POSTGRES_FILE.");
+  let database: PostgresPersistence | undefined;
+  let ownershipTimer: NodeJS.Timeout | undefined;
   let accepting = false;
   let platform: Awaited<ReturnType<typeof createPlatform>> | undefined;
   // wave2-B1: GitHub's signed webhooks arrive on their own narrow ingress, in front of the Studio API and its access checks
@@ -36,7 +42,7 @@ export async function startController({ host, port, dataDir, desktop = false, se
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? "warn" },
     serverFactory: handler => createServer((req, res) => {
-      if (accepting) { if (!githubWebhooks(req, res)) handler(req, res); }
+      if (accepting && (!database || database.healthy)) { if (!githubWebhooks(req, res)) handler(req, res); }
       else res.writeHead(503, { "retry-after": "1" }).end("Studio is starting or stopping.");
     }),
   });
@@ -60,7 +66,9 @@ export async function startController({ host, port, dataDir, desktop = false, se
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected a TCP listener.");
     const origin = `http://${address.family === "IPv6" ? "[" + address.address + "]" : address.address}:${address.port}`;
+    if (databaseFile) database = new PostgresPersistence(dataDir, databaseFile);
     const studio = platform = await createPlatform({
+      database, workspaceLimitsFile: !desktop && access ? process.env.DEVSTUDIO_WORKSPACE_LIMITS_FILE : undefined,
       dataDir, secretsKey, desktopTargets: desktop, desktopGitHub: !access,
       // wave2-B1: without a public address no webhook arrives, so open drafts' CI is polled through the App (0 turns it off)
       github: { ciPollMs: Math.max(0, Number(process.env.DEVSTUDIO_GITHUB_CI_POLL_SECONDS ?? 60)) * 1000 },
@@ -98,6 +106,19 @@ export async function startController({ host, port, dataDir, desktop = false, se
     }
     await app.ready();
     const receipt = { mode: "local" as const, origin, api: origin + "/api", ready };
+    if (database) {
+      ownershipTimer = setInterval(() => {
+        try { database!.ping(); }
+        catch {
+          clearInterval(ownershipTimer);
+          accepting = false;
+          studio.stopHeartbeat();
+          server.closeAllConnections();
+          console.error("Database ownership lost. Studio has stopped accepting requests.");
+          onDatabaseLoss?.();
+        }
+      }, 5000).unref();
+    }
     accepting = true;
     owner.publish(receipt, hasWeb && (host === "127.0.0.1" || host === "::1" || host === "localhost"));
 
@@ -115,8 +136,9 @@ export async function startController({ host, port, dataDir, desktop = false, se
           await studio.groupsResumed;
           await app.close();
         } finally {
+          clearInterval(ownershipTimer);
           studio.stopHeartbeat();
-          owner.release();
+          try { database?.close(); } finally { owner.release(); }
         }
       })();
       return closing;
@@ -125,8 +147,9 @@ export async function startController({ host, port, dataDir, desktop = false, se
     return { ...receipt, ownership: "started", shutdown };
   } catch (error) {
     await closeListener(server);
+    clearInterval(ownershipTimer);
     platform?.stopHeartbeat();
-    owner.release();
+    try { database?.close(); } finally { owner.release(); }
     if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
       throw new Error(`Port ${port} is in use. Choose another port or stop the application using it.`);
     }

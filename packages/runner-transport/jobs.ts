@@ -1,3 +1,4 @@
+import type { JobJournal } from "../persistence/postgres.ts";
 import { RunnerToolChannels, type JobToolManifest } from "./tools.ts";
 import { randomUUID } from "node:crypto";
 import type { ExecResult } from "../common/fsutil.ts";
@@ -68,6 +69,7 @@ interface Pending {
 
 /** Pending RPCs belong to one controller epoch. Engine restart reconciliation handles interrupted executions. */
 export class RunnerJobs {
+  journal?: JobJournal;
   readonly epoch = randomUUID();
   private pending = new Map<string, Pending>();
   readonly tools = new RunnerToolChannels(this);
@@ -83,6 +85,7 @@ export class RunnerJobs {
     this.tools.closeRunner(runnerId);
     for (const [id, pending] of this.pending) {
       if (pending.runnerId !== runnerId) continue;
+      if (pending.claimed) this.journal?.finish(this.epoch, runnerId, id, "abandoned");
       clearTimeout(pending.timer);
       this.pending.delete(id);
       pending.reject(new Error("runner job channel was lost"));
@@ -109,7 +112,9 @@ export class RunnerJobs {
     const needsCredential = command.operation === "checkCredential" || command.operation === "preflight" && command.input.credentialSource !== undefined;
     command.v = needsCredential ? RUNNER_JOB_VERSION : needsRelay ? TOOL_JOB_VERSION : needsDescriptorSupport ? 2 : 1;
     return new Promise((resolve, reject) => {
+      if (this.pending.has(id)) return reject(new Error("duplicate pending runner job ID"));
       const timer = setTimeout(() => {
+        if (this.pending.get(id)?.claimed) this.journal?.finish(this.epoch, runnerId, id, "abandoned");
         this.pending.delete(id);
         reject(new Error(`runner did not complete ${operation} before its deadline`));
       }, timeoutMs);
@@ -135,6 +140,12 @@ export class RunnerJobs {
         : "runner does not support launch descriptors (runner job protocol v2 required)"));
       return { epoch: this.epoch, job: null };
     }
+    if (this.journal && !this.journal.claim(this.epoch, runnerId, pending.command)) {
+      clearTimeout(pending.timer);
+      this.pending.delete(pending.command.id);
+      pending.reject(new Error("runner job was already claimed"));
+      return { epoch: this.epoch, job: null };
+    }
     pending.claimed = true;
     if (pending.command.operation === "prepareTools" || pending.command.operation === "launch") {
       this.tools.claim(pending.command.runtimeId, pending.command.id, pending.command.operation);
@@ -146,6 +157,7 @@ export class RunnerJobs {
     if (epoch !== this.epoch || !this.available(runnerId)) return false;
     const pending = this.pending.get(id);
     if (!pending || !pending.claimed || pending.runnerId !== runnerId) return false;
+    if (this.journal && !this.journal.finish(epoch, runnerId, id, "completed")) return false;
     clearTimeout(pending.timer);
     this.pending.delete(id);
     if (result.ok) pending.resolve(result.value);

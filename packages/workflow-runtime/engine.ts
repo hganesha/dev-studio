@@ -53,6 +53,7 @@ import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from 
 interface Live { closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
 export interface EngineDeps {
+  admitExecution?: (initiativeId: string) => void;
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
   harnesses: HarnessRegistry; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
   verifyTree: VerifyTree;
@@ -156,6 +157,7 @@ export class WorkflowEngine {
     // wave2-A: even attempts that stop before placement have an empty manifest.
     ex.tools = { manifestDigest: compileToolManifest(plan, wpId, executionId, null, null).digest, attached: [], invocations: [] };
     if (opts.tier && !isComplexity(opts.tier)) throw new Error(`unknown model tier ${opts.tier}`);
+    this.d.admitExecution?.(ex.initiativeId);
     this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
     if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
     this.wpTo(planId, wpId, "Provisioning", `attempt ${attempt} (${harness})`);

@@ -58,10 +58,14 @@ import { createPlannerRouteService } from "./planner-route.ts"; // wave3-B3
 import { createToolConnectionService } from "./tool-connections.ts"; // wave3-B2
 import { canSee, type Identity } from "./access.ts";
 
+import { workspaceAdmission } from "../../../packages/persistence/workspace-limits.ts";
+import type { PostgresPersistence } from "../../../packages/persistence/postgres.ts";
+
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
-export async function createPlatform(opts: { desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
+export async function createPlatform(opts: { workspaceLimitsFile?: string; database?: PostgresPersistence;
+  desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
@@ -78,13 +82,13 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   modelFetcher?: typeof fetch } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
-  const store = new OperationalStore(dataDir);
-  const ledger = new EventLedger(dataDir);
+  const store = new OperationalStore(dataDir, opts.database);
+  const ledger = new EventLedger(dataDir, store);
   const artifacts = new ArtifactStore(dataDir);
   const rkpCompiler = new RkpCompiler(dataDir, artifacts, opts.rkpEnvironment);
   const registry = new ComponentRegistry(undefined, dataDir);
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
-  const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
+  const prompts = new PromptStore(resolve(dataDir, "prompts.json"), undefined, opts.database);
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
   // Studio workspaces, projects and scoped settings (wave 1, B2)
@@ -99,6 +103,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const docker = new DockerRuntimeAdapter(artifacts);
   const dockerCaps = await docker.discover();
   const remoteJobs = new RunnerJobs();
+  remoteJobs.journal = opts.database;
   const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts,
     // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
     ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
@@ -171,6 +176,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+    admitExecution: opts.workspaceLimitsFile ? workspaceAdmission(opts.workspaceLimitsFile, store.state, scope.workspaceOfTask) : undefined,
     prepareCredential: credentials.prepare,
     scopedTiers: id => scope.tierTableFor(id),
     harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3

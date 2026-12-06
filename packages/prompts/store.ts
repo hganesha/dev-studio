@@ -1,3 +1,4 @@
+import type { PostgresPersistence } from "../persistence/postgres.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { writeJsonAtomic } from "../common/fsutil.ts";
 import { nowIso } from "../common/canonical.ts";
@@ -112,12 +113,18 @@ export function validateTemplate(registry: PromptRegistry, id: PromptId, body: u
 
 /** The overlay store. It resolves revisions for rendering (PromptResolver) and records every change. */
 export class PromptStore implements PromptResolver {
-  constructor(readonly file: string, readonly registry: PromptRegistry = promptRegistry()) {}
+  constructor(readonly file: string, readonly registry: PromptRegistry = promptRegistry(), private database?: PostgresPersistence) {}
+
+  private persist(state: PromptState) {
+    if (this.database) this.database.savePrompts(state);
+    else writeJsonAtomic(this.file, state);
+  }
 
   partials() { return this.registry.partials(); }
 
   private read(): PromptState {
     const empty: PromptState = { revisions: {}, active: {}, variants: {}, audit: [] };
+    if (this.database) return { ...empty, ...this.database.readPrompts() };
     if (!existsSync(this.file)) return empty;
     const state = JSON.parse(readFileSync(this.file, "utf8")) as Partial<PromptState>; // a corrupt overlay is an error, never a silent revert
     return { ...empty, ...state };
@@ -191,7 +198,7 @@ export class PromptStore implements PromptResolver {
     };
     state.revisions[id] = [...existing, revision];
     state.audit.push({ at: revision.createdAt, promptId: id, action: "save", revision: revision.revision, actor: author });
-    writeJsonAtomic(this.file, state);
+    this.persist(state);
     return revision;
   }
 
@@ -203,7 +210,7 @@ export class PromptStore implements PromptResolver {
     state.active[id] = revision as number;
     if (revision === 0) delete state.active[id];
     state.audit.push({ at: nowIso(), promptId: id, action: revision === 0 ? "revert" : "activate", revision: revision as number, actor: author });
-    writeJsonAtomic(this.file, state);
+    this.persist(state);
     return this.detail(id);
   }
 
@@ -220,7 +227,7 @@ export class PromptStore implements PromptResolver {
       variants[name] = revision as number;
     }
     state.audit.push({ at: nowIso(), promptId: id, action: "variant", revision: revision === null ? -1 : revision as number, actor: author, variant: name });
-    writeJsonAtomic(this.file, state);
+    this.persist(state);
     return { ...variants };
   }
 
@@ -233,7 +240,7 @@ export class PromptStore implements PromptResolver {
     const written = exportSeed(this.registry, found, dir);
     const state = this.read();
     state.audit.push({ at: nowIso(), promptId: id, action: "export", revision: found.revision, actor: author });
-    writeJsonAtomic(this.file, state);
+    this.persist(state);
     return written;
   }
 

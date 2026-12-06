@@ -229,7 +229,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   app.get("/api/executions/:id/events", (req: any, reply) => sse(req, reply, (e) => e.executionId === req.params.id, p.ledger.query({ executionId: req.params.id })));
   app.get("/api/events/stream", (req: any, reply) => {
     const visible = p.scope.eventVisible(req.studioIdentity); // only events of the identity's Studio workspaces
-    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 }).filter(visible));
+    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.cursor), limit: 0 }).filter(visible));
   });
   app.get("/api/events", async (req: any) => ({ catalog: EVENT_CATALOG, events: p.ledger.query({ limit: Number(req.query.limit ?? 300), type: req.query.type, initiativeId: req.query.initiativeId }) }));
 
