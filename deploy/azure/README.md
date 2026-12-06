@@ -46,3 +46,18 @@ For an authorized live pilot, import a private repository through the GitHub App
 The controller journals submitted run IDs in `managed-builds`. A lost status reply resumes that run. An ambiguous submission is reported for operator reconciliation in ACR run history. Signed cache entries are verified before reuse. A failed signature or digest comparison blocks dispatch. Replace invalid registry content through a reviewed rebuild. Application records keep Docker image IDs separate from OCI manifest references.
 
 Before teardown stop new approvals, drain work and stop the hosted controller's pool reconciler. Confirm no leases or ACR runs remain. Export logs, evidence and the hosted backup. Remove only the dedicated pilot group after verifying its resource inventory and ownership. Verify zero VMSS instances and no surviving managed disks, worker NICs, private build agents or stale external role assignments. Preserve the external backup and restoration keys. Cloud qualification requires observations from a real deployment.
+
+## Durable services and recovery
+
+Deploy `durable.bicep` separately in a protected recovery group. Supply a subnet delegated to PostgreSQL Flexible Server, a separate private endpoint subnet, and private DNS zones linked to the controller network for PostgreSQL (ending in `.postgres.database.azure.com`), `privatelink.blob.core.windows.net` and `privatelink.vaultcore.azure.net`. Supply the administrator password via secure deployment parameters. Confirm zone-redundant storage and the configured database SKU are supported. Restrict network access to the controller and recovery operators.
+
+The template provisions a private PostgreSQL 16 server and database, a versioned private Blob container and a purge-protected Key Vault. The controller principal can read vault secrets and manage blobs in the designated container. Use a vault dedicated to this profile. An authorized operator must store a canonical base64 encoding of 32 random bytes as a secret, escrow it independently and pin the version. Keep both configuration files readable only by the controller. Set `DEVSTUDIO_CLOUD_STORE_FILE` to a JSON file such as the following, using the actual output of `defaultWorkspace` and the vault secret identifiers.
+
+```json
+{
+  "workspaces": { "default": { "provider": "azure", "account": "pilotstorage", "bucket": "studio-default" } },
+  "key": { "provider": "azure", "vault": "pilotvault", "name": "profile-key", "version": "0123456789abcdef0123456789abcdef" }
+}
+```
+
+Create a database application role with schema creation and table privileges in `studio`. Set `DEVSTUDIO_POSTGRES_FILE` to its node-postgres connection JSON using `postgresHost`, `database`, the application credentials and verified TLS (`"ssl": true` with a trusted server chain). Keep the controller stopped, back up `DEVSTUDIO_DATA`, then run `node --import tsx scripts/deployment-db.ts import` followed by `node --import tsx scripts/deployment-db.ts verify`. Compare the reported digests and counts before enabling writes. Keep backing up the profile volume, including build journals, configuration and GitHub App bindings. Verify a point-in-time database restore, matching Blob versions, pinned vault secret and profile backup together on an isolated controller before accepting the recovery procedure.
