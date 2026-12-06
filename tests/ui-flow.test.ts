@@ -2,7 +2,7 @@ import { DATA } from "./helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1203,4 +1203,66 @@ test("Credentials selects and tests a login or saved key independently for each 
     assert.equal(await page.locator(".main").evaluate((e: HTMLElement) => e.scrollWidth <= e.clientWidth + 1), true);
   }
   assert.deepEqual(problems, []);
+});
+
+test("Settings opens both API references and Swagger runs only controller requests", { timeout: 90_000 }, async t => {
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  if (!existsSync(join(root, "apps/studio-web/dist/api-docs/index.html")) || !existsSync(join(root, "apps/studio-web/dist/index.html"))) {
+    return t.skip("Run npm run build:web to test the packaged documentation");
+  }
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); } catch { return t.skip("Chromium unavailable"); }
+  t.after(() => browser.close());
+  const { startController } = await import("../apps/control-plane/src/controller.ts");
+  const session = await startController({ host: "127.0.0.1", port: 0, dataDir: join(DATA, "api-browser") });
+  t.after(() => session.shutdown?.());
+  const context = await browser.newContext();
+  const outside: string[] = [];
+  await context.route(/^https?:/, (route: any) => {
+    const url = new URL(route.request().url());
+    if (url.origin === session.origin) return route.continue();
+    outside.push(url.origin);
+    return route.abort();
+  });
+  const page = await context.newPage();
+  await page.goto(session.origin + "/#/settings");
+  const opened = page.waitForEvent("popup");
+  await page.getByRole("link", { name: /API documentation/ }).click();
+  const docs = await opened;
+  docs.setDefaultTimeout(10000);
+  const errors: string[] = [];
+  docs.on("pageerror", (e: Error) => errors.push(e.message));
+  const home = session.origin + "/api-docs/";
+  await docs.getByRole("heading", { name: "API documentation" }).waitFor();
+  if (process.env.DEVSTUDIO_SHOTS) {
+    mkdirSync(process.env.DEVSTUDIO_SHOTS, { recursive: true });
+    await docs.screenshot({ path: join(process.env.DEVSTUDIO_SHOTS, "api-docs.png"), fullPage: true });
+  }
+  for (const [i, label, endpoint] of [
+    [0, "Read controller readiness and backend capabilities", "/api/startup"],
+    [1, "Check that the private proxy is listening", "/healthz"],
+  ] as const) {
+    await docs.goto(home);
+    await docs.getByRole("link", { name: "Read reference" }).nth(i).click();
+    if (i === 0) await docs.getByText("Controller", { exact: true }).click();
+    await docs.getByText(label, { exact: true }).first().click();
+    await docs.getByText(endpoint, { exact: true }).first().waitFor();
+    await docs.goto(home);
+    await docs.getByRole("link", { name: "Open Swagger UI" }).nth(i).click();
+    if (i === 0) await docs.getByPlaceholder("Filter by tag").fill(endpoint);
+    await docs.locator(".opblock-summary-control").filter({ hasText: endpoint }).first().click();
+    const action = docs.getByRole("button", { name: "Try it out", exact: true });
+    if (i === 0) {
+      await action.click();
+      const response = docs.waitForResponse(session.origin + endpoint);
+      await docs.getByRole("button", { name: "Execute", exact: true }).click();
+      assert.equal((await response).status(), 200);
+      await docs.locator(".live-responses-table").getByText("200", { exact: true }).waitFor();
+    } else {
+      assert.equal(await action.count(), 0);
+    }
+  }
+  assert.deepEqual(errors, []);
+  assert.deepEqual(outside, []);
 });

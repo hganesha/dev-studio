@@ -403,7 +403,7 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
-              x-event-data-schema: {$ref: '#/components/schemas/EngineeringEvent'}
+              x-event-data-schema: '#/components/schemas/EngineeringEvent'
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -596,7 +596,7 @@ paths:
           content:
             text/event-stream:
               schema: {type: string}
-              x-event-data-schema: {$ref: '#/components/schemas/EngineeringEvent'}
+              x-event-data-schema: '#/components/schemas/EngineeringEvent'
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
@@ -1687,6 +1687,7 @@ paths:
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/runner-credentials:
     get:
+      tags: [Runner credentials]
       operationId: listRunnerCredentials
       summary: List registered runners and their saved credential references
       x-studio-roles: [admin]
@@ -1716,6 +1717,7 @@ paths:
                             installed: {type: array, items: {enum: [codex, claude, pi, opencode]}}
         '403': {$ref: '#/components/responses/Forbidden'}
     put:
+      tags: [Runner credentials]
       operationId: saveRunnerCredential
       summary: Select one agent credential for future attempts on a runner
       x-studio-roles: [admin]
@@ -1741,6 +1743,7 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
   /api/runner-credentials/test:
     post:
+      tags: [Runner credentials]
       operationId: testRunnerCredential
       summary: Check a selection on its worker without saving it
       x-studio-roles: [admin]
@@ -1765,6 +1768,7 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
   /api/runner-credentials/sign-in:
     post:
+      tags: [Runner credentials]
       operationId: openAgentLogin
       summary: Request an interactive terminal on the local loopback controller
       x-studio-roles: []
@@ -4444,7 +4448,7 @@ components:
       description: wave3-B1. The ready panel per delivered pull request, from what Studio last read on GitHub (no GitHub call).
       type: object
       properties:
-        canAct: {type: boolean, description: Whether the caller may mark ready or merge (an approver or admin, or no sign-in).}
+        canAct: {type: boolean, description: 'Whether the caller may mark ready or merge (an approver or admin, or no sign-in).'}
         note: {type: string}
         pullRequests:
           type: array

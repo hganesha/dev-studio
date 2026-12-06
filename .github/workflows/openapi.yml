@@ -1,0 +1,27 @@
+name: OpenAPI documentation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build the web app and validate both OpenAPI specs
+        run: npm run build:web
+      - name: Check live routes, response schemas and documentation access
+        run: node --import tsx --test tests/openapi.test.ts tests/api-docs.test.ts
