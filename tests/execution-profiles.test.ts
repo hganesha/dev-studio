@@ -170,3 +170,37 @@ test("a profile that requires an integration the runner lacks blocks with a reas
     await app.close();
   }
 });
+
+// wave 2 merge: B3's scoped harnessIntegrations and B2's pinned profile both choose an integration; the plan's profile wins
+test("a pinned profile that names an integration wins over the project's integration setting, and the attempt says so", { timeout: 120_000 }, async (t) => {
+  const dir = join(DATA, "profile-over-scope");
+  const p = await createPlatform({ dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile() });
+  const repo = await repoIn(p, dir, "money");
+  const { app, call } = await serve(p);
+  try {
+    if (!p.store.state.runners[p.local.runnerId].integrationProbes?.["fixture.acp"]?.ok) return t.skip("the fixture's ACP probe does not pass on this runner");
+    assert.equal((await call("POST", "/api/projects", { id: "cli-only", name: "CLI only", repositoryIds: [repo.id] })).status, 201);
+    assert.equal((await call("PUT", "/api/scopes/project/cli-only/settings", { revision: 0, set: { harnessIntegrations: { fixture: { integration: "fixture.cli", protocol: "cli" } } } })).status, 200);
+    const profile = (await call("POST", "/api/execution-profiles", { name: "ACP", harness: "fixture", integration: "fixture.acp" })).body;
+    const run = async (withProfile: boolean) => {
+      const task = (await call("POST", "/api/initiatives", { title: "T", objective: "T", repositoryIds: [repo.id], workflow: "feature", checks: { test: "node test.cjs" }, projectId: "cli-only" })).body;
+      if (withProfile) assert.equal((await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId: profile.id })).status, 200);
+      const plan = (await call("POST", `/api/initiatives/${task.id}/plan`, {})).body;
+      p.store.mutate(() => { for (const w of p.store.state.plans[plan.id].packages) {
+        w.spec.scope = { writable: ["notes.txt"], protected: [] };
+        w.spec.execution = { ...w.spec.execution, preferredHarness: "fixture", fallbackHarnesses: [], maxAttempts: 1, fixture: { stepDelayMs: 5, edits: [{ path: "notes.txt", content: "hi\n" }] } };
+      } });
+      p.approvePlan(plan.id);
+      const ex = await p.engine.dispatch(plan.id, "WP-01", { harness: "fixture" });
+      await waitFor(() => terminal(ex), 60_000, 50);
+      return ex;
+    };
+    const scoped = await run(false);
+    assert.ok(scoped.integration, `${scoped.state}: ${scoped.error}`);
+    assert.deepEqual([scoped.integration?.id, scoped.integrationSetting], ["fixture.cli", { source: "project", sourceId: "cli-only" }]);
+    const pinned = await run(true);
+    assert.deepEqual([pinned.integration?.id, pinned.integrationSetting], ["fixture.acp", { source: "profile", sourceId: profile.id }]);
+  } finally {
+    await app.close();
+  }
+});
