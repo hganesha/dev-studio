@@ -4,6 +4,8 @@ Dev Studio is a local-first workspace for planning, running, and reviewing codin
 
 You can use **Codex, Claude Code, OpenCode, or Pi**. The built-in demo runs without an agent account, a model API key, Docker, or a GitHub connection.
 
+See the [requirements and implementation status](docs/requirements-and-status.md) for acceptance criteria, current limits, and planned work.
+
 ## Quick start
 
 From the repository root, use Node.js 20 or later, npm, and Git. On Windows, run the source commands in WSL2.
