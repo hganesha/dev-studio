@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { tierChoiceWords, tierSourceWords } from "../tierWords";
 import { api } from "../api";
-import { toast, useAction, useApi, useEventStream } from "../hooks";
+import { useAction, useApi, useEventStream } from "../hooks";
 import { ago, Badge, Btn, Card, CheckMark, checkLabel, Disclosure, Empty, humanState, KV, Loading, short, time } from "../ui";
 import { ActivityFeed, Timeline } from "./timeline";
 import { SkillEvidence } from "./SkillEvidence";
+import { Steering } from "./Steering"; // wave2-B3
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
@@ -116,13 +117,11 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const { events, connected } = useEventStream(exId ? `/api/executions/${exId}/events` : null);
   const interactionEvent = events.filter(event => event.executionId === exId && INTERACTION_EVENTS.has(event.eventType)).at(-1)?.eventId;
   useEffect(() => { if (interactionEvent) void reload(); }, [interactionEvent, reload]);
-  const [msg, setMsg] = useState("");
   const [harness, setHarness] = useState("");
   const [raw, setRaw] = useState(false);
   const { busy, run } = useAction();
   const ex = detail?.execution?.executionId === exId ? detail.execution : undefined;
   const live = ex && LIVE.includes(ex.state);
-  const canSend = ex && ["Running", "Failed", "Interrupted"].includes(ex.state);
   const changed = () => { void reload(); onChanged(); };
   // a link to one request (from an attention item) brings it into view once its attempt is loaded
   const pending = ex ? detail?.interactions as AgentInteraction[] | undefined : undefined;
@@ -133,8 +132,6 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
     const card = document.getElementById(`interaction-${q.interaction}`);
     card?.scrollIntoView({ block: "center" }); card?.focus({ preventScroll: true });
   }, [linked, q.interaction]);
-  const send = () => run("Send instruction", () => api<{ delivery: string }>(`/executions/${ex.executionId}/steer`, { instruction: msg.trim() }),
-    result => { setMsg(""); changed(); toast(result.delivery === "live" ? "Sent to the running agent" : "Queued for the next attempt", "info"); });
 
   // a network block anywhere in the plan is pinned, not only on the execution being viewed
   const latestOf = (pkg: string) => execs.filter(e => e.workPackageId === pkg).sort((a, b) => b.attempt - a.attempt)[0];
@@ -183,16 +180,10 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
           <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}{repoOf(ex.workPackageId) && <span className="chip repo-chip">{repoOf(ex.workPackageId)}</span>}</>} extra={<span className="row gap wrap"><StreamIndicator connected={connected} running={!!live} /><Badge>{ex.state}</Badge></span>}>
             <p className="status-line" role="status">{status}</p>
             {ex.error && <div className="errbox" style={{ marginTop: 12, marginBottom: 0 }}>{ex.error}</div>}
-            <div className="row gap" style={{ marginTop: 16 }}>
-              <input aria-label="Tell the agent something" value={msg} onChange={e => setMsg(e.target.value)}
-                placeholder="Tell the agent something…" disabled={!canSend} maxLength={8000}
-                onKeyDown={e => { if (e.key === "Enter" && msg.trim() && canSend) void send(); }} />
-              <Btn disabled={!canSend || !msg.trim()} busy={busy === "Send instruction"} onClick={send}>Send</Btn>
+            {/* wave2-B3: only the steering choices this attempt's integration supports */}
+            <Steering key={ex.executionId} execution={ex} modes={detail.steeringModes ?? []} changed={changed}>
               <Btn kind="danger" disabled={!live} busy={busy === "Cancel"} onClick={() => run("Cancel", () => api(`/executions/${ex.executionId}/cancel`, {}), changed)}>Cancel</Btn>
-            </div>
-            {ex.queuedSteering?.length ? <div className="dim" role="status" style={{ marginTop: 8 }}>
-              {ex.queuedSteering.length} instruction(s) queued for the next attempt.
-            </div> : null}
+            </Steering>
             {!live && ["Failed", "Interrupted"].includes(ex.state) && <div className="row gap wrap" style={{ marginTop: 12 }}>
               <span className="dim">Continue from the saved progress with</span>
               <select aria-label="Agent to continue with" value={harness} onChange={(e) => setHarness(e.target.value)} style={{ width: 170 }}><option value="">the same or a fallback agent</option>{HARNESSES.map((h) => <option key={h}>{h}</option>)}</select>
@@ -217,6 +208,8 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
               <KV items={[
                 ["Environment", detail.environment ? <>{detail.environment.environmentId} <Badge>{detail.environment.state}</Badge> r{detail.environment.revision}</> : "—"],
                 ["Runtime", detail.environment?.compiled?.physicalPlan ? `${detail.environment.compiled.physicalPlan.runtime} · ${detail.environment.compiled.physicalPlan.runnerId} · ${detail.environment.compiled.graph.platform.os}/${detail.environment.compiled.graph.platform.architecture}${ex.placement?.environmentId ? ` · environment ${ex.placement.environmentId}` : ""}` : "—"],
+                // wave2-B3: which scope chose the integration setting
+                ["Integration", ex.integration ? <>{ex.integration.id}<div className="dim">{ex.integration.reason}{ex.integrationSetting ? ` · setting from ${ex.integrationSetting.source === "seed" ? "the shipped default" : `the ${ex.integrationSetting.source}${ex.integrationSetting.sourceId && ex.integrationSetting.source !== "installation" ? ` ${ex.integrationSetting.sourceId}` : ""}`}` : ""}</div></> : "—"],
                 ["Model tier", ex.modelTier ? <>{tierChoiceWords(ex.modelTier)}<div className="dim">from {tierSourceWords(ex.modelTier)}{ex.modelTier.ignored ? ` · ${ex.modelTier.ignored}` : ""}</div></> : "—"],
                 ["Lease", detail.lease ? <>{detail.lease.status} · fencing token <b>{detail.lease.fencingToken}</b></> : "—"],
                 ["Checkpoint", detail.checkpoint ? <>{detail.checkpoint.checkpointId ?? ex.checkpointRef} · {detail.checkpoint.completedRequirements?.length ?? 0} completed · {detail.checkpoint.diffBytes} B portable diff</> : "—"]]} />

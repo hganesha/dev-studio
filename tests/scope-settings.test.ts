@@ -304,10 +304,10 @@ test("a project's harness integration applies to its next attempt, another proje
     assert.ok(Date.parse(local.probes["fixture.acp"].at), "each probe carries its time");
     const unverified = (await call("GET", "/api/harness-integrations/preflight?harness=claude&protocol=acp")).body;
     assert.equal(unverified.ready, false);
-    assert.match(unverified.results[0].reason, /ACP is not verified for claude/);
+    assert.match(unverified.results.find((r: any) => r.runnerId === studio.local.runnerId).reason, /ACP is not verified for claude/);
     const planned = (await call("GET", "/api/harness-integrations/preflight?harness=claude&integration=claude.acp")).body;
     assert.equal(planned.ready, false);
-    assert.match(planned.results[0].reason, /planned and has no Studio adapter/);
+    assert.match(planned.results.find((r: any) => r.runnerId === studio.local.runnerId).reason, /planned and has no Studio adapter/);
     const ready = (await call("GET", "/api/harness-integrations/preflight?harness=fixture&protocol=acp")).body;
     assert.equal(ready.ready, true);
     assert.equal(ready.results.find((r: any) => r.runnerId === studio.local.runnerId).integration, "fixture.acp");

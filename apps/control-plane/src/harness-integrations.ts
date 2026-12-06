@@ -89,7 +89,8 @@ export function harnessSettingsOf(setting: HarnessIntegrationsSetting, harness: 
   return { settings, ...(setting.sources[harness] ?? { source: "seed" as const }) };
 }
 
-export type IntegrationPreflight = { runnerId: string; available: boolean; integration?: HarnessIntegrationId; reason: string; probedAt?: string };
+/** `probed: false`: the runner has reported no integration probes at all (it is checked when a step is placed on it). */
+export type IntegrationPreflight = { runnerId: string; available: boolean; probed: boolean; integration?: HarnessIntegrationId; reason: string; probedAt?: string };
 /**
  * What a choice would do on each runner before anyone runs a task: the integration it resolves to and whether that runner
  * probed it, or why the choice cannot run (an unverified ACP harness, an integration with no Studio adapter). Uses the
@@ -98,10 +99,13 @@ export type IntegrationPreflight = { runnerId: string; available: boolean; integ
 export function preflightChoice(harness: HarnessId, settings: HarnessSettings, runners: RunnerRegistration[]): IntegrationPreflight[] {
   // TODO(wave2-merge): chunk A's verified list may admit more harnesses than registry.ts's fixture-only check does today.
   if (settings.protocol === "acp" && settings.integration === "auto" && !ACP_VERIFIED_HARNESSES.includes(harness)) {
-    return runners.map(r => ({ runnerId: r.runnerId, available: false, reason: `ACP is not verified for ${harness} yet. Choose CLI or Automatic.` }));
+    return runners.map(r => ({ runnerId: r.runnerId, available: false, probed: true, reason: `ACP is not verified for ${harness} yet. Choose CLI or Automatic.` }));
   }
   return runners.map(runner => {
     const probes = runner.integrationProbes ?? {};
+    if (!Object.keys(probes).length) {
+      return { runnerId: runner.runnerId, available: false, probed: false, reason: "No integration report from this runner yet" };
+    }
     try {
       const { integration, available } = integrationChoice(harness, settings, probes, {});
       const probe = probes[integration.id];
@@ -109,9 +113,9 @@ export function preflightChoice(harness: HarnessId, settings: HarnessSettings, r
       const reason = available ? `Uses ${integration.id}${probe?.version ? ` ${probe.version}` : ""}` :
         planned ? `${integration.id} is planned and has no Studio adapter yet` :
         probe ? `${integration.id} is not available here: ${integration.reason}` : `${integration.id} was not probed on this runner`;
-      return { runnerId: runner.runnerId, available, integration: integration.id, reason, ...(probe?.at && { probedAt: probe.at }) };
+      return { runnerId: runner.runnerId, available, probed: true, integration: integration.id, reason, ...(probe?.at && { probedAt: probe.at }) };
     } catch (error) {
-      return { runnerId: runner.runnerId, available: false, reason: error instanceof Error ? error.message : String(error) };
+      return { runnerId: runner.runnerId, available: false, probed: true, reason: error instanceof Error ? error.message : String(error) };
     }
   });
 }
