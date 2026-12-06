@@ -1,0 +1,30 @@
+[Unit]
+Description=Dev Studio isolated tenant %i
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/devstudio-tenants/%i
+
+[Service]
+Type=simple
+User=ds-%i
+Group=ds-%i
+WorkingDirectory=/opt/devstudio
+ExecStart=/usr/bin/node --import tsx scripts/tenant-installations.ts serve /etc/devstudio-tenants/%i/controller.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=300
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ReadWritePaths=/var/lib/devstudio-tenants/%i
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+TasksMax=512
+MemoryMax=4G
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

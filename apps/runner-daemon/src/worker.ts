@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import type { EnvironmentLease, HarnessId, HarnessIntegrationId, LaunchDescriptor, RuntimeAdapter, RuntimeHandle, ToolDefinition } from "../../../packages/contracts/index.ts";
 import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
-import { checkedGit, git, STAGE_ALL } from "../../../packages/common/fsutil.ts";
+import { run, STAGE_ALL } from "../../../packages/common/fsutil.ts";
 import { digestOf } from "../../../packages/common/canonical.ts";
 import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
 import { isAcpIntegration, createHarnessRegistry, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
@@ -17,7 +17,8 @@ import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts"
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { importWorkspace, checkPatch, readRemoteReport } from "../../../packages/runner-transport/workspace.ts";
 import type { JobResult, OutputLine, RunnerJob } from "../../../packages/runner-transport/jobs.ts";
-import { RUNNER_JOB_VERSION, RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
+import { workerObjects } from "../../../packages/runner-transport/objects.ts";
+import { CREDENTIAL_JOB_VERSION, MAX_PATCH_BYTES, RUNNER_JOB_VERSION, RUNNER_LOSS_MS } from "../../../packages/runner-transport/jobs.ts";
 import { runtimeCommand } from "../../../packages/verification-engine/runtime.ts";
 import { scrubSecrets } from "../../../packages/persistence/secrets.ts";
 
@@ -102,13 +103,13 @@ export class RunnerWorker {
 
   async execute(job: RunnerJob, relay?: { epoch: string; post: RunnerPost }): Promise<unknown> {
     if (this.closed || job.deadline < Date.now()) throw new Error("job expired or runner is draining");
-    if (![1, 2, 3, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
+    if (![1, 2, 3, CREDENTIAL_JOB_VERSION, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
     if ((job.operation === "launch" || job.operation === "preflight") &&
         (job.input.launchDescriptor !== undefined) !== ((job.v ?? 1) >= 2)) throw new Error("launch descriptor requires runner job protocol v2");
     if (!/^RJOB-[A-Z0-9]+$/.test(job.runtimeId)) throw new Error("invalid remote runtime identifier");
     if (job.operation === "checkCredential") {
       const { agent, source } = job.input;
-      if (job.v !== RUNNER_JOB_VERSION || !isAgent(agent) || !validRunnerSource(agent, source, this.runtime === "docker", process.platform === "darwin")) {
+      if ((job.v ?? 1) < CREDENTIAL_JOB_VERSION || !isAgent(agent) || !validRunnerSource(agent, source, this.runtime === "docker", process.platform === "darwin")) {
         throw new Error("Unsupported credential check");
       }
       return { ok: (await checkRunnerCredential(agent, source, this.runtime)).ok };
@@ -121,7 +122,7 @@ export class RunnerWorker {
       const generation = this.generation;
       let handle: RuntimeHandle | undefined;
       try {
-        await importWorkspace(dir, source);
+        await importWorkspace(dir, source, job.v === RUNNER_JOB_VERSION && relay ? workerObjects(this.runnerId, job.id, relay) : undefined);
         writeFileSync(join(dir, ".devstudio", "runner-id"), this.runnerId + "\n");
         handle = await this.adapter.provision(plan, dir, options);
         if (generation !== this.generation || this.closed || Date.now() > job.deadline) throw new Error("provisioning no longer belongs to an active controller");
@@ -165,7 +166,7 @@ export class RunnerWorker {
           validateDescriptor(launchDescriptor, id, inst.contextDigest);
           const source = job.input.credentialSource;
           if (source !== undefined) {
-            if (job.v !== RUNNER_JOB_VERSION || !isAgent(id) || !validRunnerSource(id, source, this.runtime === "docker", process.platform === "darwin")) {
+            if ((job.v ?? 1) < CREDENTIAL_JOB_VERSION || !isAgent(id) || !validRunnerSource(id, source, this.runtime === "docker", process.platform === "darwin")) {
               throw new Error("Unsupported runner credential source");
             }
             if (!inst.negotiation) selectForAttempt(handle, id, runnerChoice(id, source, this.runtime));
@@ -302,19 +303,33 @@ export class RunnerWorker {
       }
       case "inspect": return adapter.inspect(handle);
       case "collect": {
-        await checkedGit(dir, ...STAGE_ALL);
-        const privateDiff = await git(dir, "diff", "--cached", "--quiet", inst.baseline, "--", ".devstudio");
-        if (privateDiff.code) return { patch: "", blockedPath: true };
-        const change = await git(dir, "diff", "--cached", "--binary", "--full-index", inst.baseline);
-        if (change.code) throw new Error(change.stderr);
+        // A live checkpoint must leave the agent's own staged and unstaged changes intact.
+        const scratch = job.input === null ? mkdtempSync(join(this.root, "index-")) : undefined;
+        const snapshot = async (...args: string[]) => {
+          const result = await run("git", args, { cwd: dir, env: scratch ? { ...process.env, GIT_INDEX_FILE: join(scratch, "index") } : undefined });
+          if (result.code !== 0) throw new Error(result.stderr || "remote Git snapshot failed");
+          return result.stdout;
+        };
+        let diff: string;
+        try {
+          if (scratch) await snapshot("read-tree", inst.baseline);
+          await snapshot(...STAGE_ALL);
+          if ((await snapshot("diff", "--cached", "--name-only", inst.baseline, "--", ".devstudio")).length) return { patch: "", blockedPath: true };
+          diff = await snapshot("diff", "--cached", "--binary", "--full-index", inst.baseline);
+        } finally {
+          if (scratch) rmSync(scratch, { recursive: true, force: true });
+        }
         const checkOutput = credentialGuard(handle);
-        checkOutput(change.stdout);
-        checkPatch(change.stdout);
+        checkOutput(diff);
+        const objects = job.v === RUNNER_JOB_VERSION && relay ? workerObjects(this.runnerId, job.id, relay) : undefined;
+        checkPatch(diff, !!objects);
         // Older controllers omitted the report preference. ACP is duplex but can still deliver a file-based report.
         const includeReport = handle.readOnlySource && (job.input?.includeReport ?? !inst.interactive);
         const report = includeReport ? readRemoteReport(dir) : undefined;
         if (report) checkOutput(report);
-        return { patch: change.stdout, report };
+        const patch = objects && Buffer.byteLength(diff) > MAX_PATCH_BYTES
+          ? await objects.write(Buffer.from(diff)) : diff;
+        return { patch, report };
       }
       case "steer": {
         if (typeof job.input.instruction !== "string" || job.input.instruction.length > 8_000) throw new Error("invalid steering message");
@@ -357,7 +372,7 @@ export async function pollJobs(worker: RunnerWorker, runnerId: string, post: Run
         const response = await post(base + "/claim", { epoch, jobVersion: RUNNER_JOB_VERSION });
         const disconnected = Date.now() - lastContact > RUNNER_LOSS_MS;
         lastContact = Date.now();
-        if (disconnected || epoch !== response.epoch) {
+        if (disconnected || response.reset || epoch !== response.epoch) {
           await worker.reset();
           epoch = response.epoch;
         }

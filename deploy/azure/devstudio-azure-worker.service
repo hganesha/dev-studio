@@ -1,0 +1,28 @@
+[Unit]
+Description=Dev Studio Azure managed Docker worker
+After=network-online.target docker.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+User=studio
+Group=studio
+SupplementaryGroups=docker
+WorkingDirectory=/opt/dev-studio
+EnvironmentFile=/etc/devstudio/azure.env
+Environment=DEVSTUDIO_MANAGED_PROVIDER=azure
+Environment=DEVSTUDIO_IMAGE_PUBLIC_KEY=/etc/devstudio/image.pub
+Environment=DEVSTUDIO_DATA=/var/lib/devstudio-worker
+StateDirectory=devstudio-worker
+ExecStartPre=/usr/bin/az login --identity --output none
+ExecStartPre=/usr/bin/az acr login --name ${DEVSTUDIO_ACR} --output none
+ExecStart=/usr/bin/node --import tsx scripts/managed-worker.ts
+ExecReload=/usr/bin/az acr login --name ${DEVSTUDIO_ACR} --output none
+Restart=always
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

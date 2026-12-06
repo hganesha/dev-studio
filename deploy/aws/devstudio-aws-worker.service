@@ -1,0 +1,25 @@
+[Unit]
+Description=Dev Studio managed EC2 Docker worker
+After=network-online.target docker.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+User=studio
+Group=studio
+SupplementaryGroups=docker
+WorkingDirectory=/opt/dev-studio
+EnvironmentFile=/etc/devstudio/aws.env
+Environment=DEVSTUDIO_MANAGED_PROVIDER=aws
+Environment=DEVSTUDIO_IMAGE_PUBLIC_KEY=/etc/devstudio/image.pub
+Environment=DEVSTUDIO_DATA=/var/lib/devstudio-worker
+StateDirectory=devstudio-worker
+ExecStart=/usr/bin/node --import tsx scripts/managed-worker.ts
+Restart=always
+RestartSec=15
+KillMode=mixed
+TimeoutStopSec=120
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

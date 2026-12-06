@@ -67,6 +67,7 @@ export class IntegrationEngine {
         evidence.resultCommit !== whole.commit || evidence.sourceBaseline !== whole.baseline ||
         evidence.environmentDigest !== environment?.compiled?.lock?.environmentDigest ||
         environment?.runtimeImageId && evidence.imageDigest !== environment.runtimeImageId ||
+        digestOf(evidence.managedImage) !== digestOf(environment?.compiled.physicalPlan?.managedImage) ||
         digestOf(evidence.serviceImageDigests ?? {}) !== digestOf(environment?.runtimeServiceImages ?? {})) throw new Error("change set does not match verified evidence");
     const workspaces = join(dirname(this.store.path), "workspaces");
     const workspace = change.derivedFrom ? join(workspaces, `${execution.workspaceId}.members`, change.memberDir ?? "") : join(workspaces, execution.workspaceId);

@@ -50,10 +50,14 @@ import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from "../skills/index.ts"; // wave1-B3
 
-interface Live { closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
+interface Live { build?: AbortController; closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
 export interface EngineDeps {
+  admitExecution?: (initiativeId: string) => void;
+  managedPool?: import("../managed-runtime/controller.ts").ManagedRuntime;
+  workspaceOfTask?: (task: Initiative) => string;
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
+  hosted?: boolean;
   harnesses: HarnessRegistry; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
   verifyTree: VerifyTree;
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
@@ -127,6 +131,11 @@ export class WorkflowEngine {
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
     if (!wp) throw new Error(`unknown work package ${wpId}`);
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
+    if (this.d.hosted && (!plan.executionTarget || plan.executionTarget.runtime !== "docker" ||
+      !this.d.runnerInventory().some(r => r.runnerId === plan.executionTarget!.runnerId && r.jobTransport === "pull-v1" &&
+        r.runtimes.includes("docker") && r.status === "ready" && !r.executionUnavailable))) {
+      throw new Error("Hosted execution requires an approved online Docker worker.");
+    }
     if (plan.executionTarget) {
       if (opts.runnerId && opts.runnerId !== plan.executionTarget.runnerId) throw new Error("Dispatch runner differs from approved target");
       opts = { ...opts, runnerId: plan.executionTarget.runnerId };
@@ -156,6 +165,7 @@ export class WorkflowEngine {
     // wave2-A: even attempts that stop before placement have an empty manifest.
     ex.tools = { manifestDigest: compileToolManifest(plan, wpId, executionId, null, null).digest, attached: [], invocations: [] };
     if (opts.tier && !isComplexity(opts.tier)) throw new Error(`unknown model tier ${opts.tier}`);
+    this.d.admitExecution?.(ex.initiativeId);
     this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
     if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
     this.wpTo(planId, wpId, "Provisioning", `attempt ${attempt} (${harness})`);
@@ -165,6 +175,7 @@ export class WorkflowEngine {
   }
 
   private async fail(ex: ExecutionAttempt, plan: ExecutionPlan, error: string, wpState: WorkPackageState = "Failed") {
+    if (ex.state === "Interrupted") return;
     const live = this.live.get(ex.executionId);
     const env = ex.environmentId ? this.d.store.state.environments[ex.environmentId] : undefined;
     // wave2-A: an unmet required binding is a pre-turn blocker.
@@ -361,10 +372,10 @@ export class WorkflowEngine {
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
     // The executing runner can provide a different integration or binary version.
-    const discovered = hasBundledSkills(wp) ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
-    let skills = discovered
-      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered.integration.active), this.d.artifacts) : undefined;
-    if (skills) skills.harnessVersion = discovered!.version; // wave2-B4
+    const discovered = hasBundledSkills(wp) && !this.d.hosted ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
+    let skills = hasBundledSkills(wp)
+      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered?.integration.active), this.d.artifacts) : undefined;
+    if (skills) skills.harnessVersion = discovered?.version; // wave2-B4
     // wave2-A: fail impossible locks before provisioning. A different protocol or worker version
     // can still supply a binding for this harness, so resolve those after negotiation.
     if (skills) {
@@ -449,7 +460,20 @@ export class WorkflowEngine {
     this.emit("environment.compiled", ex, { digest: compiled.lock!.environmentDigest, components: compiled.lock!.components.length });
     const pp = compiled.physicalPlan!;
     this.emit("environment.resolved", ex, { runtime: pp.runtime, runner: pp.runnerId, imageKey: pp.imageKey, reuse: pp.reuseStrategy });
-    if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
+    if (this.d.managedPool) {
+      const workspace = this.d.workspaceOfTask!(s.initiatives[ex.initiativeId]);
+      if (live.cancelled) throw new Error("managed build cancelled");
+      live.build = new AbortController();
+      const started = Date.now();
+      const prepared = await this.d.managedPool.prepare(pp, workspace, live.build.signal);
+      if (live.cancelled || !this.d.runnerInventory().some(r => r.runnerId === pp.runnerId && !r.executionUnavailable && r.status === "ready")) {
+        throw new Error("managed worker lost while building the environment image");
+      }
+      const image = prepared.managedImage;
+      this.d.store.mutate(() => { Object.assign(pp, prepared); pp.cacheStatus = Date.parse(image.builtAt) < started ? "hit" : "miss"; });
+      this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex,
+        { imageKey: pp.imageKey, managedImage: image, waitMs: Date.now() - started });
+    } else if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
     // executions bound to another runner never run in-process: they go through the remote dispatch adapter. A shared
     // workspace travels like any other: it is one Git tree here, shipped whole (read-only members included), and its
     // result comes back as one patch that is split per repository below, exactly as for a local run.
@@ -487,7 +511,7 @@ export class WorkflowEngine {
     // model-broker: the connection's key goes from the model connection service to the local Docker runtime, nowhere else
     const modelBroker = pp.modelBroker && !offHost && plan.executionProfile ? this.d.modelRoute?.broker?.(plan.executionProfile) : undefined;
     if (pp.modelBroker && !modelBroker) throw new Error("model connection blocked: Studio's model proxy cannot sign requests for this run's connection");
-    const runtime = await runtimeAdapter.provision(pp, ws.path, { readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length, ...(modelBroker && { modelBroker }) });
+    const runtime = await runtimeAdapter.provision(pp, ws.path, { executionId: ex.executionId, readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length, ...(modelBroker && { modelBroker }) });
     live.runtime = runtime;
     this.d.store.mutate(() => {
       env.runtimeId = runtime.runtimeId;
@@ -691,6 +715,17 @@ export class WorkflowEngine {
       void harness.cancel(session);
     }, wp.spec.execution.timeoutMinutes * 60_000);
     live.timers.push(agentTimer);
+    if (remote && wp.spec.output !== "report") {
+      let saving = false;
+      const timer = setInterval(async () => {
+        if (saving || ex.state !== "Running") return;
+        saving = true;
+        try { await this.checkpointRemote(ex.executionId); }
+        catch { /* Keep the last complete checkpoint if a transfer is interrupted. */ }
+        finally { saving = false; }
+      }, 60_000);
+      live.timers.push(timer);
+    }
     const attemptEnds = Date.now() + wp.spec.execution.timeoutMinutes * 60_000; // wave3-B4: no approval outlives the attempt's limit
 
     // wave1-A: the ACP adapter normalizes cumulative cost and per-session context occupancy.
@@ -698,6 +733,7 @@ export class WorkflowEngine {
     let lastError: string | undefined; let exitText = "";
     const skillObserver = skills?.observer([ws.path, "/workspace"]); // wave1-B3
     for await (const e of harness.events(session)) {
+      if (ex.state === "Interrupted") return;
       skillObserver?.see(e); // wave1-B3
       const actor = { type: "agent" as const, identity: ex.executionId, harness: ex.harness };
       // wave1-A: ACP metadata belongs to this session and carries child attribution through the ledger.
@@ -739,6 +775,7 @@ export class WorkflowEngine {
     this.stopApprovalClocks(ex.executionId); // wave3-B4
     await this.closeTools(live); // wave3-A
     const status = await harness.inspect(session);
+    if (this.live.get(ex.executionId) !== live) return;
     // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
     // turn cancelled on its own has failed: its changes are verified and the normal retry policy applies.
     if (status.state === "cancelled" && !live.cancelled) {
@@ -799,6 +836,7 @@ export class WorkflowEngine {
       executionTarget: { runnerId: pp.runnerId, runtime: pp.runtime, platform: compiled.graph.platform },
       executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
       contextDigest: descriptor.contextDigest, environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
+      ...(pp.managedImage && { managedImage: pp.managedImage }),
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
       policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
       testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
@@ -956,7 +994,7 @@ export class WorkflowEngine {
     const live = this.live.get(executionId);
     if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
     if (typeof instruction !== "string" || !instruction.trim() || instruction.length > 8_000) throw new Error("enter an instruction of 1 to 8000 characters");
-    const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (await live.harness.discover()).supports.steer);
+    const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (!this.d.hosted && (await live.harness.discover()).supports.steer));
     if (canSteer) {
       if (!live.session!.interactive && live.runtimeAdapter instanceof PullRuntimeAdapter) await live.runtimeAdapter.steer(live.runtime!, instruction);
       else await live.harness.steer(live.session!, instruction, interrupt);
@@ -1071,10 +1109,56 @@ export class WorkflowEngine {
     for (const [id, expiresAt] of open) if (Date.parse(expiresAt) <= Date.now()) this.recordExpiry(ex, id, expiresAt);
   }
 
+  /** Save only complete, fenced worker snapshots. The controller checkout can still be at the original baseline. */
+  async checkpointRemote(executionId: string) {
+    const live = this.live.get(executionId);
+    const ex = this.d.store.state.executions[executionId];
+    if (!live?.runtime || !live.lease || !(live.runtimeAdapter instanceof PullRuntimeAdapter) || ex?.state !== "Running") return;
+    const wp = this.d.store.state.plans[ex.planId].packages.find(p => p.metadata.id === ex.workPackageId);
+    if (!wp || wp.spec.output === "report" || !ex.sourceBaseline) return;
+    const { artifact } = await live.runtimeAdapter.checkpoint(live.runtime);
+    if (this.live.get(executionId) !== live || ex.state !== "Running" || live.cancelled) return;
+    this.d.leases.assertValid(live.lease.leaseId, live.lease.fencingToken);
+    const diff = this.d.artifacts.get(artifact.uri)?.toString("utf8");
+    if (diff === undefined || diff === this.d.store.state.checkpoints[ex.checkpointRef ?? ""]?.currentDiff) return;
+    const checkpoint = this.makeCheckpoint(ex, wp, ex.sourceBaseline, diff, live.lease.environmentDigest);
+    this.d.store.mutate(s => {
+      s.checkpoints[checkpoint.checkpointId] = checkpoint;
+      ex.checkpointRef = checkpoint.checkpointId;
+    });
+    this.emit("agent.checkpoint.created", ex, { checkpointId: checkpoint.checkpointId, reason: "remote snapshot" }, { artifactRefs: [artifact.uri] });
+  }
+
+  runnerLost(executionId: string) {
+    const live = this.live.get(executionId);
+    const ex = this.d.store.state.executions[executionId];
+    if (!live?.runtime || !live.lease || !(live.runtimeAdapter instanceof PullRuntimeAdapter) || ex?.state !== "Running") return;
+    const reason = "runner disconnected";
+    live.runtimeAdapter.abandon(live.runtime);
+    this.live.delete(executionId);
+    live.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(executionId);
+    void this.closeTools(live).catch(() => {});
+    this.d.store.mutate(s => {
+      const lease = s.leases[live.lease!.leaseId];
+      if (lease?.status === "active") lease.status = "superseded";
+      const key = packageKey(ex.planId, ex.workPackageId);
+      s.fencing[key] = (s.fencing[key] ?? 0) + 1;
+    });
+    const env = this.d.store.state.environments[ex.environmentId ?? ""];
+    if (env?.state === "Running") {
+      this.envTo(env, "Releasing", reason);
+      this.envTo(env, "Released", reason);
+    }
+    this.exTo(ex, "Interrupted", { error: reason });
+    this.wpForce(ex.planId, ex.workPackageId, "Interrupted", reason);
+    this.emit("agent.execution.interrupted", ex, { reason, checkpoint: ex.checkpointRef });
+  }
+
   async cancel(executionId: string) {
     const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
     if (!ex) throw new Error("unknown execution");
-    if (live) live.cancelled = true;
+    if (live) { live.cancelled = true; live.build?.abort(); }
     await this.closeTools(live); // wave3-A
     if (!live?.session) { if (!EXEC_TERMINAL.includes(ex.state)) { this.exTo(ex, "Cancelled"); this.wpForce(ex.planId, ex.workPackageId, "Cancelled"); } return ex; }
     this.emit("agent.execution.interrupted", ex, { reason: "cancel requested" }, { actor: { type: "human", identity: "studio-user" } });
@@ -1171,7 +1255,8 @@ export class WorkflowEngine {
       // capture whatever the agent left on disk into a portable checkpoint
       const wsPath = ex.workspaceId ? resolve(dirname(this.d.store.path), "workspaces", ex.workspaceId) : undefined;
       const plan = this.d.store.state.plans[ex.planId]; const wp = plan?.packages.find((p) => p.metadata.id === ex.workPackageId);
-      if (wsPath && existsSync(wsPath) && wp) {
+      const received = ex.placement?.runtime === "remote" && ex.checkpointRef && this.d.store.state.checkpoints[ex.checkpointRef];
+      if (!received && wsPath && existsSync(wsPath) && wp) {
         const g = await import("../common/fsutil.ts");
         const wpBase = ex.sourceBaseline ?? wp.spec.repositories[0].baseline;
         const hasBase = (await g.git(wsPath, "cat-file", "-e", `${wpBase}^{commit}`)).code === 0;

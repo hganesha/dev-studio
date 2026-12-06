@@ -28,6 +28,7 @@ function validateRunner(r: RunnerRegistration) {
       !r.platform || !["darwin", "linux", "windows"].includes(r.platform.os) || !["amd64", "arm64"].includes(r.platform.architecture) ||
       !Array.isArray(r.runtimes) || !r.runtimes.length || !r.runtimes.every(runtime => RUNNER_RUNTIMES.has(runtime)) ||
       !r.capacity || ![r.capacity.cpu, r.capacity.memoryGB, r.capacity.diskGB, r.capacity.gpu ?? 0].every(nonnegative) ||
+      r.capacity.iosSimulators !== undefined && (!Number.isSafeInteger(r.capacity.iosSimulators) || r.capacity.iosSimulators < 0) ||
       ![r.cachedImages, r.hardwareCapabilities, r.securityProfiles, r.networkProfiles].every(textList) ||
       !Array.isArray(r.installedComponents) || !r.installedComponents.every(c => c && typeof c.componentId === "string" && typeof c.version === "string") ||
       r.status !== undefined && !RUNNER_STATUSES.includes(r.status) ||
@@ -54,6 +55,26 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
+  if (p.hosted) {
+    const localOnly = new Set(["/api/local-folders/browse", "/api/repositories/register", "/api/demo/bootstrap", "/api/demo/preview",
+      "/api/prompts/:id/export", "/api/plans/:id/packages/:pkg/publishing"]);
+    app.addHook("preHandler", async (request, reply) => {
+      if (request.method === "GET" || request.method === "HEAD") return;
+      const route = request.routeOptions.url ?? "";
+      if (localOnly.has(route)) return reply.code(403).send({ error: "This action requires a local controller. Import repositories through a GitHub App." });
+      if (route === "/api/runners/register") {
+        const worker = request.body as RunnerRegistration;
+        if (request.studioIdentity?.role !== "runner" || worker?.jobTransport !== "pull-v1" || worker.platform?.os !== "linux" ||
+            !Array.isArray(worker.runtimes) || worker.runtimes.length !== 1 || worker.runtimes[0] !== "docker") {
+          return reply.code(403).send({ error: "Enroll a Linux Docker worker with its assigned runner credential." });
+        }
+      }
+      if (route === "/api/integration/enqueue" || route === "/api/delivery/:id/publish") {
+        const body = request.body as { strategy?: string } | undefined;
+        if (body?.strategy === "local-commit") return reply.code(403).send({ error: "Choose a patch or GitHub App draft in hosted mode." });
+      }
+    });
+  }
   registerCredentialRoutes(app, p, localController);
   await registerEnvironmentRoutes(app, p);
   await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
@@ -64,10 +85,11 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
 
   // ── overview ──
-  app.get("/api/overview", wrap(async () => {
+  app.get("/api/overview", wrap(async req => {
     const s = S();
     return {
-      edition: "local-developer", apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
+      edition: p.hosted ? "hosted" : "local-developer",
+      ...(p.hosted && { browserSession: !!req.studioBrowserSession, readyWorkers: p.runnerInventory().filter(r => r.status === "ready" && !r.executionUnavailable).length }), apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
       counts: { repositories: Object.keys(s.repositories).length, initiatives: Object.keys(s.initiatives).length, executions: Object.keys(s.executions).length, activeExecutions: p.engine.activeCount(), environments: Object.keys(s.environments).length, events: p.ledger.size, components: p.registry.list().length },
       harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name, network: p.factory.networkReadiness(),
     };
@@ -151,7 +173,18 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
       executions: Object.values(S().executions).filter((e) => e.planId === id), modelTiers: p.plannedTiers(id) };
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
-  app.post("/api/plans/:id/approve", wrap(async (req) => { await p.refreshDocker(); p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by, req.body?.executionTarget); return planView(req.params.id); }));
+  app.post("/api/plans/:id/approve", wrap(async (req) => {
+    await p.refreshDocker();
+    const plan = S().plans[req.params.id];
+    let target = req.body?.executionTarget;
+    if (plan && !plan.approved && p.managedPool) {
+      const workspace = p.scope.workspaceOfTask(S().initiatives[plan.initiativeId]);
+      const runnerId = await p.managedPool.ensureCapacity(workspace, target?.runnerId);
+      target = { ...target, runnerId, runtime: target?.runtime ?? "docker" };
+    }
+    p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by, target);
+    return planView(req.params.id);
+  }));
   // publishing a step's repository as a package: chosen before approval, never carries a credential value
   app.get("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.publishing(req.params.id, req.params.pkg)));
   app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
@@ -229,12 +262,13 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   app.get("/api/executions/:id/events", (req: any, reply) => sse(req, reply, (e) => e.executionId === req.params.id, p.ledger.query({ executionId: req.params.id })));
   app.get("/api/events/stream", (req: any, reply) => {
     const visible = p.scope.eventVisible(req.studioIdentity); // only events of the identity's Studio workspaces
-    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 }).filter(visible));
+    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.cursor), limit: 0 }).filter(visible));
   });
   app.get("/api/events", async (req: any) => ({ catalog: EVENT_CATALOG, events: p.ledger.query({ limit: Number(req.query.limit ?? 300), type: req.query.type, initiativeId: req.query.initiativeId }) }));
 
   // ── integration & delivery ──
   app.post("/api/integration/enqueue", wrap(async (req) => {
+    if (p.hosted && req.body && req.body.strategy === undefined) req.body.strategy = "patch-bundle";
     const ini = req.body.initiativeId as string;
     const planId = req.body.planId ?? S().initiatives[ini]?.planId;
     const plan = S().plans[planId];
@@ -284,9 +318,12 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   // ── runners, capacity, registry, governance ──
   app.get("/api/runners", async () => { await p.refreshDocker(); return { runners: p.runnerInventory(), leases: Object.values(S().leases).reverse().slice(0, 50), profiles: WORKLOAD_PROFILES }; });
   // runner daemon protocol (§19): register → heartbeat → drain → offline
-  app.post("/api/runners/register", wrap(async (req) => {
+  app.post("/api/runners/register", wrap(async (req, reply) => {
     const r = req.body as RunnerRegistration;
     validateRunner(r);
+    if (req.studioIdentity?.poolId && req.studioIdentity.poolId !== (r.poolId || "daemon")) return err(reply, "runner is assigned to another pool", 403);
+    if (p.managedPool && (req.studioIdentity?.role !== "runner" || !r.runnerId.startsWith("vm-") ||
+        p.managedPool.registrationError(r))) return err(reply, "managed worker enrollment or pool policy mismatch", 403);
     if (r.runnerId === p.local.runnerId || r.runnerId === p.local.runnerId + "-docker") throw new Error("runnerId collides with the in-process local runner");
     if (r.poolId === "local") throw new Error("daemon registration cannot claim the local runner pool");
     const rec: RunnerRegistration = { ...r, declaredOnly: false,
@@ -305,17 +342,22 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
     return { ok: true, status };
   }));
   const jobOwner = (req: any) => req.studioIdentity?.role === "runner" && req.studioIdentity.runnerId === req.params.id &&
+    (!req.studioIdentity.poolId || req.studioIdentity.poolId === S().runners[req.params.id]?.poolId) &&
     S().runners[req.params.id]?.jobTransport === "pull-v1";
   app.post("/api/runners/:id/jobs/claim", wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
-    return p.remoteJobs.claim(req.params.id, req.body?.epoch, req.body?.jobVersion);
+    return p.remoteJobs.claim(req.params.id, req.body?.epoch, req.body?.jobVersion, req.studioIdentity);
+  }));
+  app.post("/api/runners/:id/jobs/:jobId/objects", wrap(async (req, reply) => {
+    if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
+    return p.remoteJobs.transfer(req.params.id, req.params.jobId, req.body?.epoch, req.body, req.studioIdentity);
   }));
   app.post("/api/runners/:id/jobs/:jobId/complete", { bodyLimit: RPC_BODY_LIMIT }, wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
     const { epoch, result } = req.body ?? {};
     if (typeof epoch !== "string" || !result || typeof result.ok !== "boolean" ||
         !result.ok && typeof result.error !== "string") return err(reply, "invalid runner job result");
-    if (!p.remoteJobs.complete(req.params.id, req.params.jobId, epoch, result)) return err(reply, "stale or unassigned runner job", 409);
+    if (!p.remoteJobs.complete(req.params.id, req.params.jobId, epoch, result, req.studioIdentity)) return err(reply, "stale or unassigned runner job", 409);
     return { ok: true };
   }));
   app.post("/api/capacity/estimate", wrap(async (req) => estimateCapacity(req.body)));

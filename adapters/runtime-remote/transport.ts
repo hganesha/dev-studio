@@ -27,7 +27,15 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
     return { runtime: "remote", available: true, isolation: ["runner-authenticated-pull", "private-workspace"], platform: { os: "linux", architecture: "amd64" } };
   }
 
+  private lost = new WeakSet<RuntimeHandle>();
+  abandon(rt: RuntimeHandle) {
+    this.lost.add(rt);
+    this.jobs.unbind(rt.runtimeId);
+    this.jobs.tools.closeRuntime(rt.runtimeId);
+  }
+
   private call<K extends Operation>(rt: RuntimeHandle, operation: K, input: JobOperations[K]["input"], timeout?: number) {
+    if (this.lost.has(rt)) throw new Error("runner assignment was lost");
     if (!rt.runnerId) throw new Error("remote runtime is missing its runner identity");
     return this.jobs.call(rt.runnerId, rt.runtimeId, operation, input, timeout);
   }
@@ -45,7 +53,9 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
       },
     };
     try {
-      const source = await exportWorkspace(workspacePath);
+      const workspace = this.jobs.bind(runtime.runtimeId, options?.executionId);
+      const storage = this.jobs.objects && this.jobs.supportsObjects(plan.runnerId) ? { objects: this.jobs.objects, workspace } : undefined;
+      const source = await exportWorkspace(workspacePath, storage);
       const info = await this.call(runtime, "provision", { plan, source, options }, 35 * 60_000);
       return Object.assign(runtime, info);
     } catch (error) {
@@ -98,11 +108,11 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
   }
 
   async sync(rt: RuntimeHandle, baseline: string, preserveReport = false) {
-    const result = await this.call(rt, "collect", { includeReport: preserveReport });
-    checkPatch(result.patch);
+    const result = await this.call(rt, "collect", { includeReport: preserveReport }, 180_000);
+    checkPatch(result.patch, true);
     if (result.blockedPath) throw new Error("runner staged platform-private state");
     await checkedGit(rt.workspacePath, "reset", "--hard", baseline);
-    await applyTransportPatch(rt.workspacePath, result.patch);
+    await applyTransportPatch(rt.workspacePath, result.patch, true);
     if (preserveReport && result.report !== undefined) {
       if (typeof result.report !== "string" || Buffer.byteLength(result.report) > 256_000) throw new Error("invalid remote report");
       writeFileSync(join(rt.workspacePath, ".devstudio", "findings.json"), result.report);
@@ -113,8 +123,9 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
   async steer(rt: RuntimeHandle, instruction: string) { await this.call(rt, "steer", { instruction }); }
   inspect(rt: RuntimeHandle): Promise<RuntimeStatus> { return this.call(rt, "inspect", null); }
   async checkpoint(rt: RuntimeHandle): Promise<CheckpointRef> {
-    const result = await this.call(rt, "collect", null);
-    checkPatch(result.patch);
+    const result = await this.call(rt, "collect", null, 180_000);
+    if (result.blockedPath) throw new Error("runner staged platform-private state");
+    checkPatch(result.patch, true);
     return { checkpointId: newId("CKPT"), artifact: this.artifacts.put(result.patch, "text/x-diff") };
   }
   async terminate(rt: RuntimeHandle) {
@@ -123,6 +134,7 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
   }
   async release(rt: RuntimeHandle) {
     this.jobs.tools.closeRuntime(rt.runtimeId);
-    await this.call(rt, "release", null, 10_000);
+    try { await this.call(rt, "release", null, 10_000); }
+    finally { this.jobs.unbind(rt.runtimeId); }
   }
 }

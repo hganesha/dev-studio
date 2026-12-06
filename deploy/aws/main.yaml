@@ -1,0 +1,302 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private, single-workspace Studio CodeBuild, ECR and EC2 worker pool
+Parameters:
+  WorkerAmi:
+    Type: AWS::EC2::Image::Id
+  WorkerSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  ControllerOrigin:
+    Type: String
+    AllowedPattern: '^https://[a-zA-Z0-9.-]+(:[0-9]+)?$'
+  ControllerRole:
+    Type: String
+    Description: Name of the IAM role on the hosted controller
+  MaxWorkers:
+    Type: Number
+    MinValue: 1
+    MaxValue: 100
+    Default: 2
+  WorkerType:
+    Type: String
+    Default: m6i.xlarge
+  DatabaseSubnetGroup:
+    Type: String
+    Default: ''
+  DatabaseSecurityGroup:
+    Type: String
+    Default: ''
+Conditions:
+  ManagedDatabase: !Not [!Equals [!Ref DatabaseSubnetGroup, '']]
+Resources:
+  Registry:
+    Type: AWS::ECR::Repository
+    Properties:
+      EncryptionConfiguration: { EncryptionType: AES256 }
+      ImageScanningConfiguration: { ScanOnPush: true }
+      ImageTagMutability: IMMUTABLE
+  Recipes:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireRecipes
+            Prefix: recipes/
+            Status: Enabled
+            ExpirationInDays: 7
+  StorageKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+  Objects:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt StorageKey.Arn
+      VersioningConfiguration: { Status: Enabled }
+      LifecycleConfiguration:
+        Rules:
+          - Id: PreviousVersions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+  MasterKey:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      KmsKeyId: !GetAtt StorageKey.Arn
+      Description: Provision one base64-encoded 32-byte controller key and pin its version before startup
+  Database:
+    Type: AWS::RDS::DBInstance
+    Condition: ManagedDatabase
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceClass: db.t4g.medium
+      Engine: postgres
+      AllocatedStorage: '50'
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !GetAtt StorageKey.Arn
+      BackupRetentionPeriod: 7
+      DBName: studio
+      MasterUsername: studio_admin
+      ManageMasterUserPassword: true
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+  BuildLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildAndPush
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BuildLogs.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${Recipes.Arn}/recipes/*'
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage, ecr:DescribeImages, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !GetAtt Registry.Arn
+  Builder:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 30
+      ConcurrentBuildLimit: 2
+      Artifacts: { Type: NO_ARTIFACTS }
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogs
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - { Name: BUCKET, Value: !Ref Recipes }
+          - { Name: REPOSITORY, Value: !Ref Registry }
+          - { Name: URI, Value: !GetAtt Registry.RepositoryUri }
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          env:
+            exported-variables:
+              - IMAGE_DIGEST
+          phases:
+            build:
+              commands:
+                - set -eu
+                - test "$BUILD_PLATFORM" = linux/amd64
+                - echo "$RECIPE_KEY" | grep -Ex '[a-f0-9]{64}'
+                - echo "$RECIPE_HASH" | grep -Ex '[a-f0-9]{64}'
+                - aws s3 cp "s3://$BUCKET/recipes/$RECIPE_KEY" Dockerfile
+                - echo "$RECIPE_HASH  Dockerfile" | sha256sum -c -
+                - aws ecr get-login-password | docker login --username AWS --password-stdin "${URI%%/*}"
+                - docker build --platform "$BUILD_PLATFORM" -t "$URI:$RECIPE_KEY" - < Dockerfile
+                - docker push "$URI:$RECIPE_KEY"
+                - export IMAGE_DIGEST=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids "imageTag=$RECIPE_KEY" --query 'imageDetails[0].imageDigest' --output text)
+                - test -n "$IMAGE_DIGEST"
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RegistryPull
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource: !GetAtt Registry.Arn
+  WorkerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref WorkerRole]
+  WorkerLaunch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref WorkerAmi
+        InstanceType: !Ref WorkerType
+        IamInstanceProfile: { Arn: !GetAtt WorkerProfile.Arn }
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            DeleteOnTermination: true
+            Groups: [!Ref WorkerSecurityGroup]
+        UserData:
+          Fn::Base64: !Sub |
+            #cloud-config
+            write_files:
+              - path: /etc/devstudio/aws.env
+                content: |
+                  DEVSTUDIO_PUBLIC_ORIGIN=${ControllerOrigin}
+                  AWS_REGION=${AWS::Region}
+            runcmd:
+              - [systemctl, enable, --now, devstudio-aws-worker.service]
+  Pool:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      MinSize: '0'
+      MaxSize: !Ref MaxWorkers
+      DesiredCapacity: '0'
+      VPCZoneIdentifier: !Ref WorkerSubnets
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerLaunch
+        Version: !GetAtt WorkerLaunch.LatestVersionNumber
+      Tags:
+        - { Key: Owner, Value: dev-studio, PropagateAtLaunch: true }
+  ControllerPermissions:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-studio'
+      Roles: [!Ref ControllerRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [autoscaling:DescribeAutoScalingGroups, ec2:DescribeInstances, ecr:GetAuthorizationToken]
+            Resource: '*'
+          - Effect: Allow
+            Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup]
+            Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${Pool}'
+          - Effect: Allow
+            Action: [codebuild:StartBuild, codebuild:BatchGetBuilds, codebuild:StopBuild]
+            Resource:
+              - !GetAtt Builder.Arn
+              - !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:build/${Builder}:*'
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource: !Sub '${Recipes.Arn}/recipes/*'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub '${Objects.Arn}/studio/default/*'
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Objects.Arn
+            Condition:
+              StringLike:
+                s3:prefix: 'studio/default/*'
+          - Effect: Allow
+            Action: [kms:Decrypt, kms:GenerateDataKey]
+            Resource: !GetAtt StorageKey.Arn
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref MasterKey
+          - Effect: Allow
+            Action: [ecr:DescribeImages, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage]
+            Resource: !GetAtt Registry.Arn
+Outputs:
+  PoolName: { Value: !Ref Pool }
+  WorkerRoleName: { Value: !Ref WorkerRole }
+  BuildProject: { Value: !Ref Builder }
+  RecipeBucket: { Value: !Ref Recipes }
+  Repository: { Value: !Ref Registry }
+  ObjectsBucket: { Value: !Ref Objects }
+  KmsKey: { Value: !GetAtt StorageKey.Arn }
+  ProfileSecret: { Value: !Ref MasterKey }
+  DatabaseAddress:
+    Condition: ManagedDatabase
+    Value: !GetAtt Database.Endpoint.Address

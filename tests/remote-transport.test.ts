@@ -272,3 +272,36 @@ test("a remote Docker worker runs the isolated provider connectivity check over 
     await run("docker", ["image", "rm", "devstudio/env:" + imageKey.slice(7, 19)]);
   }
 });
+
+test("a lost runner is fenced and a replacement resumes only the last received patch", { timeout: 90_000 }, async t => {
+  const studio = await createPlatform({ dataDir: join(DATA, "resume-controller") });
+  const runnerId = "checkpoint-runner";
+  const runner = await startRunner(studio, runnerId, "native");
+  t.after(async () => { await runner.close(); studio.stopHeartbeat(); });
+  await runner.wait();
+  const source = join(DATA, "resume-source");
+  mkdirSync(source);
+  await checkedGit(source, "init", "-q", "-b", "main");
+  const repo = await studio.registerRepository(source);
+  const initiative = await studio.createInitiative("Write a note", "Create notes.txt", [repo.id], "bootstrap", { test: "test -f notes.txt" });
+  const plan = await studio.planInitiative(initiative.id);
+  const work = plan.packages[0];
+  work.spec.execution.fixture = { stepDelayMs: 1800, edits: [{ path: "notes.txt", content: "received before loss\n" }] };
+  work.spec.scope = { writable: ["notes.txt"], protected: [] };
+  studio.approvePlan(plan.id);
+  const ex = await studio.engine.dispatch(plan.id, work.metadata.id, { harness: "fixture", runnerId });
+  await waitFor(() => studio.ledger.query({ executionId: ex.executionId }).some(e => JSON.stringify(e.payload).includes("wrote notes.txt")) || ex.state === "Failed", 40_000, 30);
+  assert.equal(ex.state, "Running", ex.error);
+  await studio.engine.checkpointRemote(ex.executionId);
+  const checkpoint = ex.checkpointRef!;
+  assert.match(studio.store.state.checkpoints[checkpoint].currentDiff, /received before loss/);
+  studio.remoteJobs.expire(runnerId, Date.now() + 60_000);
+  assert.equal(ex.state, "Interrupted");
+  assert.equal(studio.store.state.leases[ex.leaseId!].status, "superseded");
+  await waitFor(() => studio.remoteJobs.available(runnerId), 8000, 20);
+  const next = await studio.engine.resume(ex.executionId);
+  await waitFor(() => ["Succeeded", "Failed", "Interrupted"].includes(next.state), 36_000, 40);
+  assert.equal(next.state, "Succeeded", next.error);
+  assert.ok(studio.ledger.query({ executionId: next.executionId }).some(e => JSON.stringify(e.payload).includes("already completed in prior attempt")));
+  assert.equal(ex.checkpointRef, checkpoint);
+});

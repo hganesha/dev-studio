@@ -5,6 +5,7 @@
  *   npm run cli -- <command> [args]     (DEVSTUDIO_API defaults to http://localhost:8080/api)
  */
 import { readFileSync } from "node:fs";
+import { bearer, login, logout } from "./cli-sign-in.ts";
 import { lineDiff } from "../../../packages/prompts/diff.ts";
 
 process.stdout.on("error", (e: any) => { if (e.code === "EPIPE") process.exit(0); throw e; });
@@ -16,7 +17,8 @@ for (let i = 0; i < args.length; i++) { const a = args[i]; if (a.startsWith("--"
 
 async function call(method: string, path: string, body?: unknown) {
   const headers: Record<string, string> = body ? { "content-type": "application/json" } : {};
-  if (process.env.DEVSTUDIO_TOKEN) headers.authorization = `Bearer ${process.env.DEVSTUDIO_TOKEN}`;
+  const token = bearer(API);
+  if (token) headers.authorization = "Bearer " + token;
   const r = await fetch(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const text = await r.text();
   let json: any; try { json = JSON.parse(text); } catch { json = text; }
@@ -28,6 +30,8 @@ const table = (rows: Record<string, unknown>[]) => { if (flags.json) return out(
 const list = (s?: string) => (s ? s.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
 
 const commands: Record<string, [string, () => Promise<void>]> = {
+  login: ["Sign in through the hosted Studio identity provider", () => login(API)],
+  logout: ["Revoke the saved Studio session for this controller", () => logout(API)],
   startup: ["Show controller readiness, instance and backend capabilities", async () => out(await call("GET", "/startup"))],
   "github-account": ["github-account [LOGIN | --token] — show or choose the local publication identity", async () =>
     out(pos[0] || flags.token ? await call("PUT", "/settings/personal-github", { account: flags.token ? null : pos[0] }) : await call("GET", "/settings/personal-github"))],
@@ -95,7 +99,8 @@ const commands: Record<string, [string, () => Promise<void>]> = {
   components: ["Registry components", async () => table((await call("GET", "/registry/components")).components.map((c: any) => ({ id: c.metadata.id, lifecycle: c.metadata.lifecycle, provides: c.spec.provides.join(","), versions: (c.spec.versions ?? []).join(",") })))],
   events: ["events [--type t] [--limit n] [--follow]", async () => {
     if (flags.follow) {
-      const r = await fetch(API + "/events/stream", { headers: process.env.DEVSTUDIO_TOKEN ? { authorization: `Bearer ${process.env.DEVSTUDIO_TOKEN}` } : {} }); const dec = new TextDecoder(); let buf = "";
+      const token = bearer(API);
+      const r = await fetch(API + "/events/stream", { headers: token ? { authorization: "Bearer " + token } : {} }); const dec = new TextDecoder(); let buf = "";
       for await (const chunk of r.body as any) { buf += dec.decode(chunk); let i; while ((i = buf.indexOf("\n\n")) >= 0) { const block = buf.slice(0, i); buf = buf.slice(i + 2); const d = block.split("\n").find((l) => l.startsWith("data:")); if (d) { const e = JSON.parse(d.slice(5)); console.log(`${e.timestamp} ${e.eventType.padEnd(36)} ${e.workPackageId ?? ""} ${JSON.stringify(e.payload).slice(0, 100)}`); } } }
       return;
     }

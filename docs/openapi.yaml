@@ -7,6 +7,8 @@ info:
 
     Loopback controllers without an auth file permit anonymous local calls. They verify the Host header and reject cross-origin browser writes. Authenticated controllers accept a Studio bearer token or HTTP Basic with the identity ID as username and its token as password. The configured public origin is used for browser writes. Workspace and project grants filter collections and can yield 404 for inaccessible resources.
 
+    Hosted controllers use HTTPS, accept scoped bearer tokens, and can enable OIDC sign-in under /auth. A signed-in browser sends a secure session cookie and its matching Origin on writes. Hosted tasks use GitHub App sources and remote Docker workers. Local folder registration, fixture bootstrap, package publishing and local analysis are unavailable in hosted mode.
+
     Studio operations list the eligible roles in authenticated mode under x-studio-roles. GitHub authenticates webhook deliveries with a signature. The startup gate can return 503 with Retry-After: 1 and a plain-text body before any handler runs.
 servers:
   - url: /
@@ -14,6 +16,7 @@ servers:
 security:
   - BearerToken: []
   - BasicToken: []
+  - BrowserSession: []
   - {}
 paths:
   /api/artifacts/{hex}:
@@ -805,6 +808,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       responses:
         '200':
           description: Success.
@@ -867,6 +871,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       requestBody:
         required: true
         content:
@@ -900,6 +905,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       requestBody:
         required: true
         content:
@@ -957,6 +963,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       responses:
         '200':
           description: Success.
@@ -990,6 +997,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       requestBody:
         required: true
         content:
@@ -1017,6 +1025,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       requestBody:
         required: true
         content:
@@ -3360,6 +3369,48 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/runners/enroll:
+    post:
+      tags: [Runners]
+      operationId: enrollManagedWorker
+      summary: Obtain a one-use challenge or exchange an attested worker proof for a runner ticket
+      description: Send an empty object for a nonce, then supply the nonce and provider-signed identity proof over HTTPS.
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - {type: object, maxProperties: 0}
+                - type: object
+                  properties:
+                    nonce: {type: string, pattern: '^[0-9]{10}$'}
+                    proof: {type: string, writeOnly: true}
+                  required: [nonce, proof]
+      responses:
+        '200':
+          description: A challenge or a short-lived runner-scoped credential. expiresAt is Unix time in milliseconds.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    properties:
+                      nonce: {type: string}
+                    required: [nonce]
+                  - type: object
+                    properties:
+                      runnerId: {type: string}
+                      poolId: {type: string}
+                      token: {type: string}
+                      expiresAt: {type: integer}
+                    required: [runnerId, poolId, token, expiresAt]
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429':
+          description: Too many pending challenges.
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/runners/register:
     post:
       tags: [Runners]
@@ -3560,6 +3611,72 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/runners/{id}/jobs/{jobId}/objects:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string}
+      - name: jobId
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      tags: [Runners]
+      operationId: transferRunnerObject
+      summary: Read source bytes or upload a collected patch for a claimed job
+      description: |
+        Version 5 workers request a slot in their claimed provision job or append a patch to
+        their claimed collect job. Chunks carry up to 524288 decoded bytes with zero-based
+        byte offsets. Retrying a write at the same offset requires identical bytes.
+        The last write returns the reference to submit as the collected patch in the job result.
+      x-studio-roles: [runner]
+      security:
+        - BearerToken: []
+        - BasicToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [epoch, op, slot, offset]
+                  properties:
+                    epoch: {type: string}
+                    op: {const: read}
+                    slot: {type: string, enum: [bundle, patch]}
+                    offset: {type: integer, minimum: 0}
+                - type: object
+                  required: [epoch, op, offset, size, sha256, data]
+                  properties:
+                    epoch: {type: string}
+                    op: {const: write}
+                    offset: {type: integer, minimum: 0, multipleOf: 524288}
+                    size: {type: integer, minimum: 1, maximum: 33554432}
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+                    data: {type: string, contentEncoding: base64, maxLength: 699052}
+      responses:
+        '200':
+          description: Source chunk or acknowledged upload position.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [data]
+                    properties:
+                      data: {type: string, contentEncoding: base64}
+                  - type: object
+                    required: [received]
+                    properties:
+                      received: {type: integer, minimum: 1}
+                      ref: {$ref: '#/components/schemas/WorkspaceObject'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/scopes/{scope}/{id}/settings:
@@ -3812,6 +3929,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       requestBody:
         required: true
         content:
@@ -3837,6 +3955,7 @@ paths:
       security:
         - BearerToken: []
         - BasicToken: []
+        - BrowserSession: []
       responses:
         '200':
           description: Success.
@@ -3967,8 +4086,109 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /auth/login:
+    get:
+      tags: [Hosted sign-in]
+      operationId: startHostedSignIn
+      summary: Start browser sign-in on an OIDC-enabled controller
+      security: []
+      parameters:
+        - name: cli
+          in: query
+          description: Optional S256 challenge generated by the Studio CLI.
+          schema: {type: string, pattern: '^[a-zA-Z0-9_-]{43}$'}
+      responses:
+        '302': {description: Redirect to the configured identity provider with a temporary state cookie.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '429': {description: Sign-in capacity reached.}
+  /auth/callback:
+    get:
+      tags: [Hosted sign-in]
+      operationId: finishHostedSignIn
+      summary: Verify an OIDC authorization response for a pending browser sign-in
+      security: []
+      parameters:
+        - {name: code, in: query, schema: {type: string}}
+        - {name: state, in: query, required: true, schema: {type: string}}
+        - {name: __Host-studio-state, in: cookie, required: true, schema: {type: string}}
+      responses:
+        '302': {description: Sets a secure HTTP-only Studio session cookie and redirects to the browser UI.}
+        '200':
+          description: One-time code for a CLI login. Redeem within 60 seconds.
+          content:
+            text/plain:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /auth/cli:
+    post:
+      tags: [Hosted sign-in]
+      operationId: redeemHostedCliCode
+      summary: Exchange a one-time browser code and verifier for an expiring Studio bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: {type: string, writeOnly: true}
+                verifier: {type: string, writeOnly: true}
+              required: [code, verifier]
+      responses:
+        '200':
+          description: Session token and expiry in Unix milliseconds.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: {type: string}
+                  expires: {type: integer}
+                required: [token, expires]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+  /auth/logout:
+    post:
+      tags: [Hosted sign-in]
+      operationId: revokeHostedSession
+      summary: Revoke the current browser or CLI session and close its event streams
+      security:
+        - BrowserSession: []
+        - BearerToken: []
+      responses:
+        '200':
+          description: Signed out.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  signedOut: {const: true}
+                required: [signedOut]
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /auth/signed-out:
+    get:
+      tags: [Hosted sign-in]
+      operationId: getSignedOutPage
+      summary: Show the signed-out page with a link to sign in again
+      security: []
+      responses:
+        '200':
+          description: Signed-out page.
+          content:
+            text/html:
+              schema: {type: string}
 components:
   securitySchemes:
+    BrowserSession:
+      type: apiKey
+      in: cookie
+      name: __Host-studio-session
+      description: Secure HTTP-only session established by the hosted OIDC callback.
     BearerToken:
       type: http
       scheme: bearer
@@ -4631,6 +4851,7 @@ components:
           properties:
             epoch: {type: string}
             job: {type: 'null'}
+            reset: {type: boolean, description: Release all previous runtimes after a disconnected assignment.}
           required: [epoch, job]
         - type: object
           properties:
@@ -5878,6 +6099,7 @@ components:
     ExecutionEvidence:
       type: object
       properties:
+        managedImage: {$ref: '#/components/schemas/ManagedImage'}
         executionTarget: {$ref: '#/components/schemas/ExecutionTarget'}
         executionId: {type: string}
         sourceBaseline: {type: string}
@@ -6298,7 +6520,9 @@ components:
     GetOverviewResponse:
       type: object
       properties:
-        edition: {type: string}
+        edition: {type: string, enum: [local-developer, hosted]}
+        readyWorkers: {type: integer, minimum: 0}
+        browserSession: {type: boolean}
         apiVersion: {type: string}
         meta:
           type: object
@@ -7955,9 +8179,23 @@ components:
         account:
           type: ['null', string]
       required: [enabled, account]
+    ManagedImage:
+      type: object
+      properties:
+        builder: {type: string}
+        buildId: {type: string}
+        logRef: {type: string}
+        reference: {type: string, pattern: '@sha256:[a-f0-9]{64}$'}
+        recipeDigest: {type: string}
+        environmentDigest: {type: string}
+        platform: {$ref: '#/components/schemas/Platform'}
+        builtAt: {type: string, format: date-time}
+        durationMs: {type: integer, minimum: 0}
+      required: [builder, buildId, logRef, reference, recipeDigest, environmentDigest, platform, builtAt, durationMs]
     PhysicalRuntimePlan:
       type: object
       properties:
+        managedImage: {$ref: '#/components/schemas/ManagedImage'}
         platform: {$ref: '#/components/schemas/Platform'}
         id: {type: string}
         environmentDigest: {type: string}
@@ -8487,6 +8725,7 @@ components:
     ProvisionOptions:
       type: object
       properties:
+        executionId: {type: string}
         modelAccess: {type: boolean}
         readOnlySource: {type: boolean}
         imageId: {type: string}
@@ -8627,6 +8866,7 @@ components:
     RegisterRunnerRequest:
       type: object
       properties:
+        managedImages: {type: boolean}
         runnerId: {type: string, pattern: '^[a-zA-Z0-9_.-]{1,128}$'}
         poolId:
           type: string
@@ -8741,6 +8981,7 @@ components:
             memoryGB: {type: number}
             diskGB: {type: number}
             gpu: {type: number}
+            iosSimulators: {type: integer, minimum: 0}
           required: [cpu, memoryGB, diskGB]
         hardwareCapabilities:
           type: array
@@ -9801,6 +10042,7 @@ components:
     RunnerRegistration:
       type: object
       properties:
+        managedImages: {type: boolean}
         runnerId: {type: string}
         poolId: {type: string}
         platform: {$ref: '#/components/schemas/Platform'}
@@ -9911,6 +10153,7 @@ components:
             memoryGB: {type: number}
             diskGB: {type: number}
             gpu: {type: number}
+            iosSimulators: {type: integer, minimum: 0}
           required: [cpu, memoryGB, diskGB]
         hardwareCapabilities:
           type: array
@@ -9935,6 +10178,7 @@ components:
           properties:
             cpu: {type: number}
             memoryGB: {type: number}
+            iosSimulators: {type: integer, minimum: 0}
           required: [cpu, memoryGB]
       required:
         - runnerId
@@ -11032,10 +11276,26 @@ components:
       type: string
       enum: [repository-analysis, standard-implementation, build-intensive, browser-testing, data-engineering, large-monorepo,
         gpu, apple-native]
+    WorkspaceObject:
+      type: object
+      description: A transfer reference expires at the specified Unix time in milliseconds and is usable only inside its assigned job.
+      required: [workspace, kind, sha256, size, expiresAt]
+      properties:
+        workspace: {type: string}
+        kind: {type: string, enum: [bundle, patch, checkpoint]}
+        sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+        size: {type: integer, minimum: 1}
+        expiresAt: {type: integer}
     WorkspaceTransfer:
       type: object
       properties:
-        bundle: {type: string}
+        bundle:
+          oneOf:
+            - {type: string, contentEncoding: base64}
+            - {$ref: '#/components/schemas/WorkspaceObject'}
         head: {type: string}
-        patch: {type: string}
+        patch:
+          oneOf:
+            - {type: string}
+            - {$ref: '#/components/schemas/WorkspaceObject'}
       required: [bundle, head, patch]

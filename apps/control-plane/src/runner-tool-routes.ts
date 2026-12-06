@@ -5,6 +5,7 @@ export function registerRunnerToolRoutes(app: FastifyInstance, p: Platform) {
   p.remoteJobs.onLost = runnerId => {
     const executionIds = Object.values(p.store.state.leases)
       .filter(lease => lease.runnerId === runnerId && lease.status === "active").map(lease => lease.executionId);
+    for (const id of executionIds) p.engine.runnerLost(id);
     p.ledger.emitEvent({ eventType: "runner.lost", initiativeId: "-", runnerId, payload: { runnerId, executionIds } });
   };
   app.addHook("onClose", async () => {

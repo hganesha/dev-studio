@@ -1,3 +1,4 @@
+import { databaseProfile, type PostgresPersistence } from "./postgres.ts";
 import { resolve } from "node:path";
 import { DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
 import type {
@@ -132,9 +133,10 @@ export function migrateScopes(state: OperationalState, at = new Date().toISOStri
 export class OperationalStore {
   readonly path: string;
   state: OperationalState;
-  constructor(dir = DATA_DIR) {
+  constructor(dir = DATA_DIR, readonly database?: PostgresPersistence) {
+    if (!database && databaseProfile(dir)) throw Error("This profile requires PostgreSQL.");
     this.path = resolve(dir, "operational.json");
-    this.state = { ...empty(), ...readJson<Partial<OperationalState>>(this.path, {}) } as OperationalState;
+    this.state = { ...empty(), ...(database?.initial.state ?? readJson<Partial<OperationalState>>(this.path, {})) } as OperationalState;
     for (const [key, value] of Object.entries(this.state.packageStates)) {
       if (!key.startsWith("[")) {
         this.state.packageStates[packageKey(value.planId, key)] ??= value;
@@ -143,7 +145,10 @@ export class OperationalStore {
     }
     migrateScopes(this.state);
   }
-  flush() { writeJsonAtomic(this.path, this.state); }
+  flush() {
+    if (this.database) this.database.save(this.state);
+    else writeJsonAtomic(this.path, this.state);
+  }
   mutate<T>(fn: (s: OperationalState) => T): T { const r = fn(this.state); this.flush(); return r; }
 
   /** Idempotency guard (§30.3): returns the existing result id if the key was already processed. */

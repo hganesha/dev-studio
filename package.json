@@ -9,6 +9,7 @@
     "docs:lint": "node scripts/api-docs.mjs --lint",
     "docs:api": "node scripts/api-docs.mjs",
     "predev": "npm run docs:api",
+    "deployment-db": "tsx scripts/deployment-db.ts",
     "desktop": "tsx apps/control-plane/src/desktop.ts",
     "dev": "tsx apps/control-plane/src/server.ts",
     "build:web": "vite build --config apps/studio-web/vite.config.ts && npm run docs:api",
@@ -29,7 +30,10 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "fastify": "^5.0.0",
     "fs-native-extensions": "1.6.0",
+    "jose": "6.3.0",
     "mustache": "^4.2.0",
+    "openid-client": "6.9.1",
+    "pg": "^8.23.1",
     "sanitize-html": "^2.18.2",
     "tsx": "^4.19.0",
     "yaml": "^2.6.0"

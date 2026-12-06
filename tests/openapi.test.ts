@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
+import { Configuration } from "openid-client";
+import { installSignIn } from "../apps/control-plane/src/hosted-sign-in.ts";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { parse } from "yaml";
 import { startController } from "../apps/control-plane/src/controller.ts";
@@ -17,7 +19,7 @@ test("OpenAPI describes the registered controller operations and their live resp
   const recordRoutes = (message: unknown) => {
     const { fastify } = message as { fastify: FastifyInstance };
     fastify.addHook("onRoute", route => {
-      if (!route.url.startsWith("/api/")) return;
+      if (!route.url.startsWith("/api/") && !route.url.startsWith("/auth/")) return;
       const path = route.url.replace(/:(\w+)/g, "{$1}");
       for (const method of [route.method].flat()) {
         if (method !== "HEAD") routes.add(method + " " + path);
@@ -28,6 +30,12 @@ test("OpenAPI describes the registered controller operations and their live resp
   const session = await startController({ host: "127.0.0.1", port: 0, dataDir: DATA })
     .finally(() => initialization.unsubscribe(recordRoutes));
   t.after(() => session.shutdown?.());
+
+  // Hosted sign-in routes are registered only when a provider is configured.
+  const hosted = Fastify();
+  recordRoutes({ fastify: hosted });
+  installSignIn(hosted, { credentials: [], origin: "https://studio.test" }, new Configuration({ issuer: "https://id.test" }, "studio"));
+  await hosted.close();
 
   // The raw HTTP webhook ingress runs before Fastify.
   routes.add("POST " + WEBHOOK_PATH);

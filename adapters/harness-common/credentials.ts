@@ -1,3 +1,4 @@
+import { privateDirectory, windowsEnv, windowsProbe } from "../runtime-native/windows.ts";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -121,6 +122,10 @@ export function createHarnessHome(runtime: RuntimeHandle) {
     }
   }
   const home = mkdtempSync(join(tmpdir(), `devstudio-agent-${process.pid}-`));
+  if (process.platform === "win32") {
+    try { privateDirectory(home); }
+    catch (err) { rmSync(home, { recursive: true, force: true }); throw err; }
+  }
   mkdirSync(join(home, "tmp"), { mode: 0o700 });
   attempts.set(runtime, { home });
   return home;
@@ -163,6 +168,7 @@ export function boundStatus(cfg: Sources, runtime?: RuntimeHandle) {
 export async function discoverHarnessCommand(command: string, args: string[]) {
   const home = mkdtempSync(join(tmpdir(), "devstudio-harness-probe-"));
   try {
+    if (process.platform === "win32") return await windowsProbe(command, args, home);
     const env: NodeJS.ProcessEnv = { HOME: home, TMPDIR: home, CI: "1", PATH: process.env.PATH, LANG: process.env.LANG };
     return await run(command, args, { cwd: home, env, timeoutMs: 8000 });
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -288,6 +294,9 @@ export function bindCredential(runtime: RuntimeHandle, cfg: Sources) {
 
 export function harnessLaunchEnv(runtime: RuntimeHandle): Record<string, string> {
   const attempt = attempts.get(runtime);
+  if (process.platform === "win32" && runtime.runtime === "native" && attempt?.home) {
+    return { ...windowsEnv(attempt.home, join(attempt.home, "tmp")), ...(attempt.choice?.ok && attempt.choice.env) };
+  }
   return { ...(attempt?.home && { HOME: attempt.home, TMPDIR: join(attempt.home, "tmp") }), ...(attempt?.choice?.ok && attempt.choice.env) };
 }
 
@@ -299,7 +308,10 @@ export async function probeCredential(runtime: RuntimeHandle, cfg: Sources) {
   if (!bound.ok) return bound;
   const choice = attempts.get(runtime)?.choice;
   if (!choice?.ok) throw Error("harness credential binding is missing");
-  const command = choice.file
+  const command = process.platform === "win32" && runtime.runtime === "native"
+    ? choice.file ? "if ((Get-Item -LiteralPath (Join-Path $env:HOME '" + choice.file.name.replaceAll("'", "''") + "')).Length -le 0) { exit 1 }"
+      : "if (-not $env:" + Object.keys(choice.env)[0] + ") { exit 1 }"
+    : choice.file
     ? `test -r "$HOME/${choice.file.name}" && test -s "$HOME/${choice.file.name}"`
     : `test -n "$${Object.keys(choice.env)[0]}"`;
   const result = await runtimeCommand(runtime, command, 5_000, { secretEnv: harnessLaunchEnv(runtime) });

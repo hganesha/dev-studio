@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
-import { Badge, Btn, Card, Disclosure, Empty, Field, Page, Popover, StageBadge } from "../ui";
+import { Badge, Btn, Card, Disclosure, Empty, Field, Page, Popover, plural, StageBadge } from "../ui";
 import { PromptVariantSelect } from "./PromptVariants";
 import type { RepositoryKnowledge, RkpModelOptions, RkpOptions, TaskSource } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
@@ -39,6 +39,9 @@ export const deriveTitle = (text: string) => {
 
 function ReadyLine({ ov }: { ov: any }) {
   if (!ov) return <span className="dim">Checking what is available…</span>;
+  if (ov.edition === "hosted") {
+    return <a href="#/runners">{ov.readyWorkers ? plural(ov.readyWorkers, "remote worker") + " ready" : "Waiting for a remote worker"}</a>;
+  }
   const harnesses = (Object.values(ov.harnesses) as any[]).filter(h => h.harness !== "fixture");
   const usable = harnesses.filter(h => h.available);
   const runnerOk = ov.localRunner?.status === "ready";
@@ -120,8 +123,9 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
   const previewFixture = () => run("Run UI preview fixture", () => api<{ executionId: string }>("/demo/preview", {}), () => go("work"));
   const advanced = ["modernization", "performance", "migration", "conversion", "audit"].includes(workflow);
   const canPreview = !["review", "audit", "demo"].includes(workflow);
-  const brownfield = !["bootstrap", "demo"].includes(workflow);
-  const targeting = !["review", "audit", "demo"].includes(workflow);
+  const hosted = ov?.edition === "hosted";
+  const brownfield = !hosted && !["bootstrap", "demo"].includes(workflow);
+  const targeting = !hosted && !["review", "audit", "demo"].includes(workflow);
   const analyze = brownfield && enableRkp;
   const [models, modelError] = useApi<RkpModelOptions & { canUseModels: boolean }>(analyze ? "/rkp/models" : null);
   const available = [...new Map([...(repos ?? []), ...attached].map(repo => [repo.id, repo])).values()];
@@ -174,13 +178,17 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
   return (
     <Page title="Work" subtitle="Say what should change. Studio plans it, does the work, and brings it back for your review."
       actions={<>
-        <Popover kind="ghost" label="Developer">
+        {ov && !hosted && <Popover kind="ghost" label="Developer">
           <div className="stack" style={{ paddingBottom: 12 }}>
             <p className="dim">Sample data and fixtures for trying Studio without a real project.</p>
             <div><Btn small onClick={bootstrap} busy={busy === "Load conformance fixtures"}>Load conformance fixtures</Btn></div>
             <div><Btn small onClick={previewFixture} busy={busy === "Run UI preview fixture"}>Run UI preview fixture</Btn></div>
           </div>
-        </Popover>
+        </Popover>}
+        {ov?.browserSession && <Btn kind="ghost" onClick={async () => {
+          const result = await fetch("/auth/logout", { method: "POST" });
+          if (result.ok) window.location.replace("/auth/signed-out");
+        }}>Sign out</Btn>}
         <Btn kind="primary" onClick={newTask}>New task</Btn>
       </>}>
       {ov?.reconciled?.length > 0 && <div className="warnbox" style={{ marginBottom: 20 }}><b>Restart recovery:</b> {ov.reconciled.join(" · ")}</div>}
@@ -211,15 +219,16 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
           </select>
           <span className="dim">{projectId ? "Tasks, inbox and repositories of this project" : "Every project's tasks and inbox"}</span>
         </div>}
-        <Field label="Repository" hint={available.length ? undefined : "Choose a project folder for Studio to work in."}>
+        <Field label="Repository" hint={available.length ? undefined : hosted ? "Import a repository from an installed GitHub App." : "Choose a project folder for Studio to work in."}>
           <div className="stack" style={{ gap: 10 }}>
             {available.length > 5 && <input aria-label="Filter repositories" placeholder="Filter repositories" value={filter} onChange={e => setFilter(e.target.value)} />}
             <div className="list-box" role="group" aria-label="Repositories" style={{ maxHeight: 188 }}>
               {!available.length && <Empty>
                 <span>No repositories yet.</span>
-                <Btn small onClick={() => setFolderPicker("source")}>Add a folder</Btn>
+                {ov && !hosted && <Btn small onClick={() => setFolderPicker("source")}>Add a folder</Btn>}
+                {hosted && !githubConnected && <a href="#/settings/connections">Connect GitHub</a>}
                 {githubConnected && <Btn small onClick={() => setGithubPicker(true)}>Import from GitHub</Btn>}
-                <Btn small onClick={bootstrap} busy={busy === "Load conformance fixtures"}>Use sample repositories</Btn>
+                {ov && !hosted && <Btn small onClick={bootstrap} busy={busy === "Load conformance fixtures"}>Use sample repositories</Btn>}
               </Empty>}
               {shown.map(r => (
                 <label key={r.id} className="chk"><input type="checkbox" checked={sel.includes(r.id)} onChange={e => { setTouched(true); setSel(e.target.checked ? [...sel, r.id] : sel.filter(x => x !== r.id)); }} />
@@ -227,9 +236,9 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               ))}
               {available.length > 0 && !shown.length && <span className="dim">No repository matches “{filter}”.</span>}
             </div>
-            {available.length > 0 && <div className="row gap"><Btn small kind="ghost" onClick={() => setFolderPicker(folderPicker === "source" ? undefined : "source")}>Add a folder…</Btn>
+            {available.length > 0 && <div className="row gap">{ov && !hosted && <Btn small kind="ghost" onClick={() => setFolderPicker(folderPicker === "source" ? undefined : "source")}>Add a folder…</Btn>}
               {githubConnected && <Btn small kind="ghost" onClick={() => setGithubPicker(!githubPicker)}>Import from GitHub…</Btn>}</div>}
-            {folderPicker === "source" && <LocalFolderPicker purpose="source" attach={attach} close={() => setFolderPicker(undefined)} projectId={projectId || undefined} />}
+            {!hosted && folderPicker === "source" && <LocalFolderPicker purpose="source" attach={attach} close={() => setFolderPicker(undefined)} projectId={projectId || undefined} />}
             {githubPicker && <GitHubImportPicker projectId={projectId || undefined} attach={repo => { setGithubPicker(false); attach(repo); }} close={() => setGithubPicker(false)} />}
           </div>
         </Field>
@@ -242,7 +251,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
                 <option value="fix">Fix a bug</option><option value="review">Read-only review</option>
                 <option value="modernization">Modernization</option><option value="performance">Performance</option>
                 <option value="migration">Migration</option><option value="conversion">Conversion</option><option value="audit">Read-only audit</option>
-                <option value="demo">Conformance demo</option>
+                {!hosted && <option value="demo">Conformance demo</option>}
               </select>
             </Field>
             {workflow === "fix" && <div className="grid g2">
@@ -311,7 +320,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
         <InheritedSummary settings={inherited?.settings} />
         <div className="row between wrap" style={{ marginTop: 20 }}>
           {/* with no repository there is nothing to run in: the footer names that next step instead of "Ready to run" */}
-          {repos && !available.length
+          {ov && !hosted && repos && !available.length
             ? <Btn kind="ghost" onClick={() => setFolderPicker("source")}><span className="dot warn" aria-hidden /> Add a repository to run</Btn>
             : <ReadyLine ov={ov} />}
           <Btn kind="primary" disabled={!canCreate} busy={busy === "Make a plan"} onClick={create}>Make a plan</Btn>

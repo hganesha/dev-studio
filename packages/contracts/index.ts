@@ -852,7 +852,21 @@ export interface RuntimeService extends ServiceRecipe {
   componentId: string;
 }
 
+/** The registry manifest, environment lock and Docker daemon image ID are distinct identities. */
+export interface ManagedImage {
+  builder: string;
+  buildId: string;
+  logRef: string;
+  reference: string;
+  platform: Platform;
+  environmentDigest: string;
+  recipeDigest: string;
+  builtAt: string;
+  durationMs: number;
+}
+
 export interface PhysicalRuntimePlan {
+  managedImage?: ManagedImage;
   platform?: Platform;
   id: string;
   environmentDigest: string;
@@ -908,6 +922,7 @@ export interface ComponentRef { componentId: string; version: string }
 
 /** §20.2 */
 export interface RunnerRegistration {
+  managedImages?: boolean;
   runnerId: string;
   poolId: string;
   platform: Platform;
@@ -915,7 +930,7 @@ export interface RunnerRegistration {
   integrationProbes?: Partial<Record<HarnessIntegrationId, { ok: boolean; at: string; detail?: string; version?: string }>>;
   installedComponents: ComponentRef[];
   cachedImages: string[];
-  capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number };
+  capacity: { cpu: number; memoryGB: number; diskGB: number; gpu?: number; iosSimulators?: number };
   hardwareCapabilities: string[];
   securityProfiles: string[];
   networkProfiles: string[];
@@ -927,7 +942,7 @@ export interface RunnerRegistration {
   costPerHour?: number;
   provisioningSeconds?: number;
   lastHeartbeat?: string;
-  reserved?: { cpu: number; memoryGB: number };
+  reserved?: { cpu: number; memoryGB: number; iosSimulators?: number };
 }
 
 export interface ResourceBinding { kind: "service" | "port" | "device" | "browser"; name: string; endpoint: string; isolation: string }
@@ -978,7 +993,7 @@ export interface RuntimeHandle {
  * the Docker runtime: the key reaches the proxy container through a mounted file, never the agent's container, events or logs.
  */
 export interface ModelBrokerGrant { connectionId: string; provider: ModelProvider; origin: string; key: string }
-export interface ProvisionOptions { modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string>;
+export interface ProvisionOptions { executionId?: string; modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string>;
   /** model-broker: the bound connection's route, when the physical plan says Studio's proxy signs this run's requests */
   modelBroker?: ModelBrokerGrant }
 export interface ExecutionPolicy { network: string; allowPaths: string[]; denyPaths: string[]; privileged: boolean; cpu: number; memoryGB: number }
@@ -1290,6 +1305,7 @@ export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: num
 
 /** §39 */
 export interface ExecutionEvidence {
+  managedImage?: ManagedImage;
   executionTarget?: ExecutionTarget;
   executionId: string;
   sourceBaseline: string;

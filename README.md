@@ -147,6 +147,8 @@ The default local server listens on loopback without credentials. For shared acc
 
 The file contains an array of identities with `id`, `role`, and a unique random `token` of 32–256 characters. Use `workspaces` and `projects` to limit visibility. The roles are `viewer` for inspecting work, `operator` for running approved tasks, `approver` for authorizing plans and delivery, and `admin` for managing the installation. A `runner` identity also needs a matching `runnerId`.
 
+The [Linux Docker worker guide](docs/worker-enrollment.md) covers enrollment as a service, restricted pool and workspace grants, large workspace transfers, checkpoint recovery and offline backups.
+
 On a provisioned worker with this checkout and its dependencies, set `DEVSTUDIO_TOKEN` to the runner’s token and start the pull daemon. Replace the example URL and runner ID with your own.
 
 ```sh
@@ -155,7 +157,9 @@ npm run runner -- --api https://studio.example.com/api --id builder-07 --jobs --
 
 Without `--jobs`, the worker only reports inventory. Use `--runtime native` for a trusted native worker. Enroll only machines authorized to read the source and Git history reachable from the approved commit.
 
-Studio can use existing workers. Provisioning cloud fleets requires separate infrastructure. See the [desktop deployment acceptance record](docs/desktop-d1-d5-acceptance.md) for tested configurations and remaining release checks.
+The [deployment options plan](docs/deployment-options-plan.md) compares macOS and Windows desktops, hybrid workers and cloud installations. For a controller that delegates repository commands to workers, follow the [hosted pilot guide](deploy/hosted/README.md). It covers OIDC, the CLI, GitHub App delivery, TLS, backups and monitoring. See [PostgreSQL recovery](docs/deployment-recovery.md) for standby and migration.
+
+The managed Docker pilot has separate [AWS](deploy/aws/README.md), [Azure](deploy/azure/README.md) and [GCP](deploy/gcp/README.md) adapters. Review the [deployment qualification record](docs/deployment-qualification.md) before choosing a target. It distinguishes local checks from release tests that require hardware, credentials or a cloud environment.
 
 ## CLI, API, and development
 

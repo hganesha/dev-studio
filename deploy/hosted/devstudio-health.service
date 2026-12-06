@@ -1,0 +1,16 @@
+[Unit]
+Description=Dev Studio authenticated readiness, disk and backup check
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=devstudio
+Group=devstudio
+EnvironmentFile=/etc/devstudio/monitor.env
+WorkingDirectory=/opt/devstudio
+ExecStart=/usr/bin/node --import tsx scripts/hosted-health.ts
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+TimeoutStartSec=30
