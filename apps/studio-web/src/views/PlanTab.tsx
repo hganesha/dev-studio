@@ -9,6 +9,7 @@ import { PlanRevisions } from "./PromptVariants";
 import { StepSkills } from "./StepSkills";
 import { StepTools } from "./ToolEvidence"; // wave 2 merge: chunk A's tool grants
 import { PlanProfile } from "./ExecutionProfiles"; // wave2-B2
+import { PlanRoute } from "./PlannerRoute"; // wave3-B3
 
 export interface Overrides { network?: string; runnerId?: string; harness?: string; briefVariant?: string }
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
@@ -259,6 +260,7 @@ export function PlanTab({ summary, plan, overrides, reload, go }: {
         </ol>
       </Disclosure>}
       <PlanProfile plan={plan} initiativeId={summary.initiativeId} /> {/* wave2-B2 */}
+      <PlanRoute plan={plan} initiativeId={summary.initiativeId} /> {/* wave3-B3 */}
       <Disclosure summary="Technical details">
         <div className="row gap wrap" style={{ marginBottom: 12 }}>
           <span className="chip">Planner: {plan.planner}</span><span className="chip">Revision {plan.revision}</span>

@@ -15,6 +15,7 @@ import { newId, nowIso } from "../../../packages/common/canonical.ts";
 import { canSee, GLOBAL_SCOPE, type Identity, type ScopePair } from "./access.ts";
 import { harnessSettingsOf, resolveHarnessIntegrations, validateHarnessIntegrations, type HarnessIntegrationsSetting } from "./harness-integrations.ts"; // wave2-B3
 import type { HarnessIntegrationSettings } from "../../../packages/contracts/index.ts"; // wave2-B3
+import type { ModelConnection, PlannerRoute } from "../../../packages/contracts/index.ts"; // wave3-B3
 
 /**
  * Studio workspaces, projects and scoped settings (wave 1, track B2; docs/calm-ui-alignment-plan.md "Scope, persistence,
@@ -337,6 +338,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
           throw new ScopeError("approvalTimeoutMinutes is a number of minutes above 0 and at most 1440", 400);
         }
         return raw;
+      case "plannerRoute": return checkPlannerRoute(raw, S().modelConnections ?? {}, workspaceOfScope?.()); // wave3-B3
     }
   }
   // wave2-B2: an execution profile choice names a profile of the same Studio workspace (any workspace for the installation
@@ -496,3 +498,35 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
 }
 
 export type ScopeService = ReturnType<typeof createScopeService>;
+
+// wave3-B3: planner routes (apps/control-plane/src/planner-route.ts)
+/** Harnesses a planner route can name (OpenCode is not offered for planning). */
+export const PLANNING_HARNESSES: HarnessId[] = ["pi", "claude", "codex"];
+/**
+ * Checks a `plannerRoute` value as a scope saves it. `studioWorkspaceId` is the scope's workspace, when it has one (the
+ * installation and a repository have none; a task resolving to another workspace's connection is refused at planning).
+ * Whether the connection's last test listed the model is checked at planning, since a test can change after this is saved.
+ */
+export function checkPlannerRoute(raw: unknown, connections: Record<string, ModelConnection>, studioWorkspaceId?: string): PlannerRoute {
+  const value = raw as Record<string, unknown> | null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ScopeError("plannerRoute is { kind: \"harness\" } or { kind: \"api\", connectionId, model }", 400);
+  if (value.kind === "harness") {
+    const extra = Object.keys(value).filter(k => k !== "kind" && k !== "harness");
+    if (extra.length) throw new ScopeError(`a harness planner route has no ${extra.join(", ")}`, 400);
+    if (value.harness === undefined || value.harness === null || value.harness === "") return { kind: "harness" };
+    if (!PLANNING_HARNESSES.includes(value.harness as HarnessId)) throw new ScopeError(`a planning harness is one of ${PLANNING_HARNESSES.join(", ")}`, 400);
+    return { kind: "harness", harness: value.harness as HarnessId };
+  }
+  if (value.kind !== "api") throw new ScopeError("plannerRoute.kind is harness or api", 400);
+  const extra = Object.keys(value).filter(k => !["kind", "connectionId", "model", "allowHarnessFallback"].includes(k));
+  if (extra.length) throw new ScopeError(`an API planner route has no ${extra.join(", ")}`, 400);
+  const connectionId = typeof value.connectionId === "string" ? value.connectionId.trim() : "";
+  const bound = connections[connectionId];
+  if (!bound) throw new ScopeError(`unknown model connection ${connectionId || "(none given)"}`, 400);
+  if (studioWorkspaceId && bound.studioWorkspaceId !== studioWorkspaceId) throw new ScopeError(`${bound.name} belongs to another Studio workspace`, 400);
+  if (bound.state !== "active") throw new ScopeError(`${bound.name} was revoked; choose an active connection`, 400);
+  const model = typeof value.model === "string" ? value.model.trim() : "";
+  if (!model || model.length > 200 || /\s/.test(model)) throw new ScopeError("an API planner route names one model, as the connection's test listed it", 400);
+  if (value.allowHarnessFallback !== undefined && typeof value.allowHarnessFallback !== "boolean") throw new ScopeError("allowHarnessFallback is true or false", 400);
+  return { kind: "api", connectionId: bound.id, model, ...(value.allowHarnessFallback === true && { allowHarnessFallback: true }) };
+}
