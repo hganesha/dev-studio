@@ -3332,6 +3332,57 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/runners/{id}/tools/{executionId}:
+    parameters:
+      - {name: id, in: path, required: true, schema: {type: string}}
+      - {name: executionId, in: path, required: true, schema: {type: string}}
+    post:
+      tags: [Runners]
+      operationId: relayRunnerTool
+      summary: List or call the tools granted to a claimed runner job
+      description: Only the assigned pull runner can use the current controller epoch, runtime, lease, fence and manifest. Maximum body size is 18 KiB.
+      x-studio-roles: [runner]
+      security:
+        - BearerToken: []
+        - BasicToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [epoch, jobId, runtimeId, leaseId, fencingToken, manifestDigest, op]
+              properties:
+                epoch: {type: string}
+                jobId: {type: string}
+                runtimeId: {type: string}
+                leaseId: {type: string}
+                fencingToken: {type: integer}
+                manifestDigest: {type: string}
+                op: {enum: [list, call]}
+                name: {type: string}
+                args: {type: object}
+              if: {properties: {op: {const: call}}}
+              then: {required: [name, args]}
+              else: {properties: {name: false, args: false}}
+      responses:
+        '200':
+          description: The approved catalog or an MCP call result, including audited tool refusals.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tools: {type: array, items: {type: object}}
+                  content: {type: array, items: {type: object}}
+                  structuredContent: {type: object}
+                  isError: {type: boolean}
+                oneOf: [{required: [tools]}, {required: [content]}]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/runners/{id}/jobs/claim:
     parameters:
       - name: id
@@ -5539,6 +5590,7 @@ components:
                 properties:
                   server: {type: string}
                   transport: {const: stdio}
+                  relay: {enum: [docker, runner]}
                   probe:
                     type: object
                     properties:
@@ -5564,7 +5616,7 @@ components:
             requested:
               type: string
               enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                pi.cli, fixture.cli, fixture.acp, auto]
+                pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
             reason: {type: string}
             binaryVersion: {type: string}
             protocolVersion: {type: number}
@@ -5892,7 +5944,7 @@ components:
         harness: {$ref: '#/components/schemas/HarnessId'}
         integration:
           type: string
-          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli,
+          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli, pi.acp,
             fixture.cli, fixture.acp, auto]
         connectionId: {type: string}
         modelTiers: {$ref: '#/components/schemas/ModelTierTable'}
@@ -6514,6 +6566,7 @@ components:
                 - {const: opencode.cli}
                 - {const: opencode.acp}
                 - {const: pi.cli}
+                - {const: pi.acp}
                 - {const: fixture.cli}
                 - {const: fixture.acp}
             fallback:
@@ -6527,6 +6580,7 @@ components:
                 - {const: opencode.cli}
                 - {const: opencode.acp}
                 - {const: pi.cli}
+                - {const: pi.acp}
                 - {const: fixture.cli}
                 - {const: fixture.acp}
           required: [preferred, active, fallback]
@@ -6614,14 +6668,14 @@ components:
       enum: [codex, claude, opencode, pi, fixture]
     HarnessIntegrationId:
       type: string
-      enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli,
+      enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli, pi.acp,
         fixture.cli, fixture.acp]
     HarnessSettings:
       type: object
       properties:
         integration:
           type: string
-          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli,
+          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli, pi.acp,
             fixture.cli, fixture.acp, auto]
         protocol:
           type: string
@@ -6961,11 +7015,12 @@ components:
                       enum:
                         - Streaming CLI (claude -p --output-format stream-json) · Agent SDK planned
                         - Claude Agent SDK (planned)
-                        - Claude ACP (planned)
+                        - Claude Agent ACP (stdio)
                         - App Server (JSON-RPC)
                         - Headless CLI (codex exec --json)
                         - Headless CLI (opencode run --format json) · OpenCode server planned
                         - OpenCode ACP (stdio JSON-RPC)
+                        - Pi ACP (opt-in stdio bridge)
                         - CLI (pi --mode json -p) · Pi RPC planned
                         - Fixture RPC (stdio JSONL)
                         - Scripted ACP fixture (stdio JSON-RPC)
@@ -7040,6 +7095,14 @@ components:
                       version: {type: string}
                     required: [ok, at]
                   pi.cli:
+                    type: object
+                    properties:
+                      ok: {type: boolean}
+                      at: {type: string}
+                      detail: {type: string}
+                      version: {type: string}
+                    required: [ok, at]
+                  pi.acp:
                     type: object
                     properties:
                       ok: {type: boolean}
@@ -7405,6 +7468,19 @@ components:
                   items: {type: string}
               required: [root, observation, note]
             pi.cli:
+              type: object
+              properties:
+                root: {type: string}
+                observation:
+                  type: string
+                  enum: [tool-event, none]
+                note: {type: string}
+                minVersion: {type: string}
+                sources:
+                  type: array
+                  items: {type: string}
+              required: [root, observation, note]
+            pi.acp:
               type: object
               properties:
                 root: {type: string}
@@ -7894,7 +7970,7 @@ components:
         harness: {$ref: '#/components/schemas/HarnessId'}
         integration:
           type: string
-          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli,
+          enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp, pi.cli, pi.acp,
             fixture.cli, fixture.acp, auto]
         connectionId: {type: string}
         modelTiers: {$ref: '#/components/schemas/ModelTierTable'}
@@ -8515,6 +8591,14 @@ components:
                 version: {type: string}
               required: [ok, at]
             pi.cli:
+              type: object
+              properties:
+                ok: {type: boolean}
+                at: {type: string}
+                detail: {type: string}
+                version: {type: string}
+              required: [ok, at]
+            pi.acp:
               type: object
               properties:
                 ok: {type: boolean}
@@ -9363,8 +9447,36 @@ components:
           type: string
           enum: [ready, busy, draining, offline]
         load: {}
+    JobToolManifest:
+      type: object
+      additionalProperties: false
+      required: [executionId, leaseId, fencingToken, manifestDigest, integrationId, tools]
+      properties:
+        executionId: {type: string}
+        leaseId: {type: string}
+        fencingToken: {type: integer}
+        manifestDigest: {type: string}
+        integrationId: {$ref: '#/components/schemas/HarnessIntegrationId'}
+        tools:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, schemaDigest]
+            properties:
+              id: {type: string}
+              schemaDigest: {type: string}
     RunnerJob:
       anyOf:
+        - type: object
+          properties:
+            v: {const: 3}
+            id: {type: string}
+            runtimeId: {type: string}
+            operation: {const: prepareTools}
+            input: {$ref: '#/components/schemas/JobToolManifest'}
+            deadline: {type: number}
+          required: [v, id, runtimeId, operation, input, deadline]
         - type: object
           properties:
             v: {type: number}
@@ -9450,6 +9562,7 @@ components:
                 harness: {$ref: '#/components/schemas/HarnessId'}
                 context: {$ref: '#/components/schemas/AgentContextBundle'}
                 launchDescriptor: {$ref: '#/components/schemas/LaunchDescriptor'}
+                toolManifest: {$ref: '#/components/schemas/JobToolManifest'}
               required: [harness, context]
             deadline: {type: number}
           required: [id, runtimeId, operation, input, deadline]
@@ -9612,6 +9725,14 @@ components:
                 version: {type: string}
               required: [ok, at]
             pi.cli:
+              type: object
+              properties:
+                ok: {type: boolean}
+                at: {type: string}
+                detail: {type: string}
+                version: {type: string}
+              required: [ok, at]
+            pi.acp:
               type: object
               properties:
                 ok: {type: boolean}
@@ -9850,7 +9971,7 @@ components:
                 integration:
                   type: string
                   enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                    pi.cli, fixture.cli, fixture.acp, auto]
+                    pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
                 protocol:
                   type: string
                   enum: [auto, cli, acp]
@@ -9860,7 +9981,7 @@ components:
                 integration:
                   type: string
                   enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                    pi.cli, fixture.cli, fixture.acp, auto]
+                    pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
                 protocol:
                   type: string
                   enum: [auto, cli, acp]
@@ -9870,7 +9991,7 @@ components:
                 integration:
                   type: string
                   enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                    pi.cli, fixture.cli, fixture.acp, auto]
+                    pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
                 protocol:
                   type: string
                   enum: [auto, cli, acp]
@@ -9880,7 +10001,7 @@ components:
                 integration:
                   type: string
                   enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                    pi.cli, fixture.cli, fixture.acp, auto]
+                    pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
                 protocol:
                   type: string
                   enum: [auto, cli, acp]
@@ -9890,7 +10011,7 @@ components:
                 integration:
                   type: string
                   enum: [claude.cli, claude.agent-sdk, claude.acp, codex.app-server, codex.exec, opencode.cli, opencode.acp,
-                    pi.cli, fixture.cli, fixture.acp, auto]
+                    pi.cli, pi.acp, fixture.cli, fixture.acp, auto]
                 protocol:
                   type: string
                   enum: [auto, cli, acp]

@@ -93,7 +93,7 @@ export type IntegrationPreflight = { runnerId: string; available: boolean; probe
  * same `integrationChoice` the engine uses at dispatch, without operator environment overrides.
  */
 export function preflightChoice(harness: HarnessId, settings: HarnessSettings, runners: RunnerRegistration[]): IntegrationPreflight[] {
-  if (settings.protocol === "acp" && settings.integration === "auto" && !ACP_VERIFIED_HARNESSES.includes(harness)) {
+  if (settings.protocol === "acp" && settings.integration === "auto" && harness !== "pi" && !ACP_VERIFIED_HARNESSES.includes(harness)) {
     return runners.map(r => ({ runnerId: r.runnerId, available: false, probed: true, reason: `ACP is not verified for ${harness} yet. Choose CLI or Automatic.` }));
   }
   return runners.map(runner => {

@@ -50,7 +50,7 @@ function setup(t: import("node:test").TestContext, grants: WorkPackage["spec"]["
   const invocations: ToolInvocation[] = [];
   const manifest = compileToolManifest(plan, "A", "attempt", "fixture.cli", "native");
   const binding: ToolBinding = { lease, leases, plan, execution, manifest, artifacts, onInvocation: i => invocations.push(i), isActive: () => true };
-  return { binding, invocations, base, contract };
+  return { binding, invocations, base, contract, store, dir };
 }
 
 test("manifest grants only approved schemas on qualified routes and freezes nested scope", t => {
@@ -180,5 +180,58 @@ test("the real stdio server permits only its attempt's channel and refuses furth
   assert.deepEqual(invocations.map(i => i.outcome), ["succeeded", "succeeded", "denied"]);
   await first.close();
   assert.equal(existsSync(first.configPath), false);
+  await assert.rejects(client.listTools(), /channel unavailable/);
+});
+
+test("a retry of the same package fences its live predecessor and cannot reuse its ticket", async t => {
+  const { binding, base, invocations } = setup(t);
+  const first = await openStudioTools(binding);
+  t.after(() => first.close());
+  const lease = binding.leases.acquire({ ...base, workspaceId: "retry-workspace", executionId: "retry", runtimeId: "native-2" });
+  const retryCalls: ToolInvocation[] = [];
+  const second = await openStudioTools({ ...binding, lease,
+    execution: { ...binding.execution, attempt: 2, executionId: lease.executionId, leaseId: lease.leaseId, workspaceId: lease.workspaceId },
+    manifest: compileToolManifest(binding.plan, "A", lease.executionId, "fixture.cli", "native"),
+    onInvocation: invocation => retryCalls.push(invocation) });
+  t.after(() => second.close());
+  const connect = async (env: Record<string, string>) => {
+    const client = new Client({ name: "retry", version: "1" });
+    t.after(() => client.close());
+    await client.connect(new StdioClientTransport({ ...second.config, env }));
+    return client;
+  };
+  const stale = await connect(first.config.env);
+  assert.equal((await stale.callTool({ name: "package.get_spec", arguments: {} })).isError, true);
+  const substituted = await connect({ ...second.config.env, DEVSTUDIO_TOOL_TICKET: first.config.env.DEVSTUDIO_TOOL_TICKET });
+  await assert.rejects(substituted.listTools(), /channel unavailable/);
+  const current = await connect(second.config.env);
+  assert.ok(!(await current.callTool({ name: "package.get_spec", arguments: {} })).isError);
+  assert.deepEqual(invocations.map(i => i.outcome), ["denied"]);
+  assert.deepEqual(retryCalls.map(i => i.outcome), ["succeeded"]);
+  await first.close();
+  assert.equal((await current.listTools()).tools.length, 2);
+});
+
+test("controller restart interrupts the persisted attempt without reissuing its private native channel", { timeout: 60_000 }, async t => {
+  const { binding, store, dir } = setup(t);
+  store.mutate(s => {
+    s.plans[binding.plan.id] = binding.plan;
+    s.executions[binding.execution.executionId] = binding.execution;
+  });
+  const channel = await openStudioTools(binding, { runtime: "native", workspacePath: dir, runtimeId: binding.lease.runtimeId, env: {} });
+  t.after(() => channel.close());
+  const client = new Client({ name: "restart", version: "1" });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport(channel.config));
+  assert.equal((await client.listTools()).tools.length, 2);
+  const persisted = readFileSync(store.path, "utf8");
+  assert.doesNotMatch(persisted, /ds-mcp-|broker\.sock|DEVSTUDIO_TOOL_/);
+  await channel.close();
+  const { createPlatform } = await import("../apps/control-plane/src/platform.ts");
+  const recovered = await createPlatform({ dataDir: dir });
+  assert.equal(recovered.store.state.executions[binding.execution.executionId].state, "Interrupted");
+  assert.equal(recovered.store.state.leases[binding.lease.leaseId].status, "superseded");
+  assert.equal(recovered.engine.activeCount(), 0);
+  assert.equal(existsSync(channel.configPath), false);
   await assert.rejects(client.listTools(), /channel unavailable/);
 });

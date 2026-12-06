@@ -62,6 +62,7 @@ const LABELS: Record<string, string> = {
   "runner.heartbeat": "Runner checked in",
   "runner.draining": "Runner finishing its work",
   "runner.offline": "Runner went offline",
+  "runner.lost": "Lost contact with runner",
   "runner.removed": "Runner removed",
   "agent.execution.started": "Agent started",
   "agent.tool.started": "Agent started a step",

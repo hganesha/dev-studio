@@ -305,7 +305,7 @@ test("a project's harness integration applies to its next attempt, another proje
     const unverified = (await call("GET", "/api/harness-integrations/preflight?harness=claude&protocol=acp")).body;
     assert.equal(unverified.ready, false);
     assert.match(unverified.results.find((r: any) => r.runnerId === studio.local.runnerId).reason, /ACP is not verified for claude/);
-    const planned = (await call("GET", "/api/harness-integrations/preflight?harness=claude&integration=claude.acp")).body;
+    const planned = (await call("GET", "/api/harness-integrations/preflight?harness=claude&integration=claude.agent-sdk")).body;
     assert.equal(planned.ready, false);
     assert.match(planned.results.find((r: any) => r.runnerId === studio.local.runnerId).reason, /planned and has no Studio adapter/);
     const ready = (await call("GET", "/api/harness-integrations/preflight?harness=fixture&protocol=acp")).body;

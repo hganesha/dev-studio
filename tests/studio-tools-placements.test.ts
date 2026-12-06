@@ -12,7 +12,7 @@ import { toolGrant } from "../packages/studio-tools/registry.ts";
 
 type Studio = Awaited<ReturnType<typeof createPlatform>>;
 
-async function expectRelayBlock(studio: Studio, runnerId: string, runtime: "remote" | "docker") {
+async function expectRelayBlock(studio: Studio, runnerId: string) {
   const [repo] = await studio.bootstrapFixtures(["node-service"]);
   const task = await studio.createInitiative("Test Studio tool placement", "Add a greeting helper", [repo.id], "demo");
   const plan = await studio.planInitiative(task.id);
@@ -24,7 +24,7 @@ async function expectRelayBlock(studio: Studio, runnerId: string, runtime: "remo
   const ex = await studio.engine.dispatch(plan.id, work.metadata.id, { harness: "fixture", runnerId });
   await waitFor(() => ["Failed", "Succeeded", "Running"].includes(ex.state), 30_000, 20);
   assert.equal(ex.state, "Failed", ex.error);
-  assert.equal(ex.placement?.runtime, runtime, ex.error);
+  assert.equal(ex.placement?.runtime, "remote", ex.error);
   assert.equal(ex.placement?.runnerId, runnerId);
   assert.match(ex.blocked?.reasons.join(" ") ?? "", /no relay/i, ex.error);
   assert.equal(studio.store.state.packageStates[packageKey(plan.id, work.metadata.id)].state, "Blocked");
@@ -46,6 +46,8 @@ test("a live authenticated pull runner cannot receive a required Studio tool wit
   await registerRoutes(api, studio);
   const address = await api.listen({ host: "127.0.0.1", port: 0 });
   const post = async (path: string, body: unknown) => {
+    // A descriptor-capable v2 worker still has no tool relay.
+    if (path.endsWith("/jobs/claim")) body = { ...body as object, jobVersion: 2 };
     const response = await fetch(address + "/api" + path, {
       method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
       headers: { authorization: "Bearer " + token, "content-type": "application/json" },
@@ -59,14 +61,5 @@ test("a live authenticated pull runner cannot receive a required Studio tool wit
   await post("/runners/register", { ...studio.local, runnerId, poolId: "tool-test", jobTransport: "pull-v1" });
   jobs = pollJobs(new RunnerWorker(runnerId, "native"), runnerId, post, stop.signal);
   await waitFor(() => studio.remoteJobs.available(runnerId), 8_000, 20);
-  await expectRelayBlock(studio, runnerId, "remote");
-});
-
-test("a required Studio tool blocks on a discovered Docker runner before the image build", {
-  skip: process.env.DEVSTUDIO_TEST_TOOLS_DOCKER !== "1" && "set DEVSTUDIO_TEST_TOOLS_DOCKER=1 with Docker running",
-  timeout: 60_000,
-}, async () => {
-  const studio = await createPlatform({ dataDir: join(DATA, "docker") });
-  assert.ok(studio.dockerCaps.available, studio.dockerCaps.reason);
-  await expectRelayBlock(studio, studio.local.runnerId + "-docker", "docker");
+  await expectRelayBlock(studio, runnerId);
 });

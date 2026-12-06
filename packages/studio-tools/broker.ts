@@ -3,9 +3,11 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { BRIDGE_SHA256, IMAGE_SERVER, SERVER } from "./bridge-image.ts";
+import { spawn } from "node:child_process";
+import { run } from "../common/fsutil.ts";
 import type { ArtifactStore } from "../artifact-store/cas.ts";
-import type { EnvironmentLease, ExecutionAttempt, ExecutionPlan, ToolDefinition, ToolInvocation, ToolManifest } from "../contracts/index.ts";
+import type { EnvironmentLease, ExecutionAttempt, ExecutionPlan, RuntimeHandle, ToolDefinition, ToolInvocation, ToolManifest } from "../contracts/index.ts";
 import { digestOf, newId, nowIso } from "../common/canonical.ts";
 import type { LeaseManager } from "../execution-runtime/lease-manager.ts";
 import { redact } from "../github-app/redact.ts";
@@ -17,7 +19,6 @@ const MAX_INPUT = 8_192;
 const MAX_FRAME = 16 * 1024;
 const MAX_OUTPUT = 64 * 1024;
 const MAX_CALLS = 128;
-const SERVER = fileURLToPath(new URL("./devstudio-mcp.mjs", import.meta.url));
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 class Refusal extends Error {}
 
@@ -45,7 +46,8 @@ export class StudioToolBroker {
   private readonly packages: Map<string, ReturnType<typeof publicPackage>>;
   constructor(private binding: ToolBinding) {
     const { manifest, plan, execution, lease } = binding;
-    const verified = compileToolManifest(plan, execution.workPackageId, execution.executionId, manifest.integrationId, manifest.runtime);
+    const verified = compileToolManifest(plan, execution.workPackageId, execution.executionId, manifest.integrationId, manifest.runtime,
+      manifest.runtime === "docker" ? "docker" : manifest.runtime === "remote" ? "runner" : undefined);
     if (verified.digest !== manifest.digest || digestOf(verified) !== digestOf(manifest) || !manifest.tools.length ||
         manifest.blockedReasons.length || execution.planId !== plan.id || execution.initiativeId !== plan.initiativeId ||
         execution.integration?.id !== manifest.integrationId) throw new Error("Studio tool manifest does not match the approved attempt");
@@ -147,6 +149,10 @@ export class StudioToolBroker {
 
 export interface StudioMcpConfig { command: string; args: string[]; env: Record<string, string> }
 
+// Keep the credential out of serialized adapter configs while allowing the launch redactor to protect it.
+const privateValues = new WeakMap<StudioMcpConfig, string[]>();
+export const studioMcpSecrets = (config: StudioMcpConfig) => privateValues.get(config) ?? [];
+
 /** Probe the real child with the standard MCP client. Catalog digests include both advertised schemas. */
 async function probe(config: StudioMcpConfig, expected: readonly ToolDefinition[]) {
   const [{ Client }, { StdioClientTransport }] = await Promise.all([
@@ -168,25 +174,45 @@ async function probe(config: StudioMcpConfig, expected: readonly ToolDefinition[
   finally { await transport.close(); }
 }
 
-/** An ACL-private local socket plus a per-attempt ticket; the request cannot supply its own binding or broker address. */
-export async function openStudioTools(binding: ToolBinding) {
-  const broker = new StudioToolBroker(binding);
-  const windows = process.platform === "win32";
-  let dir: string;
-  try { dir = mkdtempSync(join(windows ? tmpdir() : "/tmp", "ds-mcp-")); }
-  catch { throw new Error("Could not create private Studio MCP channel directory"); }
-  const socketPath = windows ? "\\\\.\\pipe\\ds-mcp-" + randomBytes(24).toString("hex") : join(dir, "broker.sock");
-  const ticket = randomBytes(32).toString("hex");
+export interface StudioChannelBroker {
+  catalog(): unknown;
+  invoke(name: unknown, args: unknown): unknown;
+  close(): void;
+}
+
+type Reply = { status: number; body: unknown };
+type Dispatch = (authorization: unknown, message: unknown) => Promise<Reply>;
+
+/** The ticket gates the exact broker in this closure. No frame can choose a different attempt or upstream. */
+function authenticate(ticket: string, broker: StudioChannelBroker): Dispatch {
   const credential = Buffer.from("Bearer " + ticket);
-  const config: StudioMcpConfig = { command: process.execPath, args: [SERVER],
-    env: { DEVSTUDIO_TOOL_SOCKET: socketPath, DEVSTUDIO_TOOL_TICKET: ticket } };
+  return async (authorization, message) => {
+    const supplied = Buffer.from(typeof authorization === "string" ? authorization : "");
+    if (supplied.length !== credential.length || !timingSafeEqual(supplied, credential)) return { status: 403, body: {} };
+    try {
+      if (object(message)) {
+        if (message.op === "list") return { status: 200, body: { tools: await broker.catalog() } };
+        if (message.op === "call") return { status: 200, body: await broker.invoke(message.name, message.args) };
+      }
+      return { status: 400, body: {} };
+    } catch { return { status: 403, body: {} }; }
+  };
+}
+
+async function nativeChannel(dispatch: Dispatch, ticket: string, legacy: boolean) {
+  const windows = process.platform === "win32";
+  const dir = mkdtempSync(join(windows ? tmpdir() : "/tmp", "ds-mcp-"));
+  const socketPath = windows ? "\\\\.\\pipe\\ds-mcp-" + randomBytes(24).toString("hex") : join(dir, "broker.sock");
   const configPath = join(dir, "mcp.json");
+  const channelPath = join(dir, "channel.json");
+  // Retain the original env contract for standalone callers without a runtime handle.
+  const config: StudioMcpConfig = legacy ? { command: process.execPath, args: [SERVER],
+    env: { DEVSTUDIO_TOOL_SOCKET: socketPath, DEVSTUDIO_TOOL_TICKET: ticket } } :
+    { command: process.execPath, args: [SERVER, channelPath], env: {} };
   const server = createServer({ requestTimeout: 5000, headersTimeout: 5000, maxHeaderSize: 2048 }, async (req, res) => {
-    const supplied = Buffer.from(req.headers.authorization ?? "");
     const reply = (code: number, data: unknown) => {
       res.writeHead(code, { "content-type": "application/json", "connection": "close" }).end(JSON.stringify(data));
     };
-    if (supplied.length !== credential.length || !timingSafeEqual(supplied, credential)) return reply(403, {});
     if (req.method !== "POST" || req.url !== "/mcp") return reply(404, {});
     try {
       const chunks: Buffer[] = [];
@@ -196,17 +222,13 @@ export async function openStudioTools(binding: ToolBinding) {
         if (bytes > MAX_FRAME + 1024) return reply(413, {});
         chunks.push(part);
       }
-      const msg: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (!object(msg)) return reply(400, {});
-      if (msg.op === "list") return reply(200, { tools: broker.catalog() });
-      if (msg.op === "call") return reply(200, broker.invoke(msg.name, msg.args));
-      return reply(400, {});
-    } catch { return reply(403, {}); }
+      const { status, body } = await dispatch(req.headers.authorization, JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      reply(status, body);
+    } catch { reply(403, {}); }
   });
   server.maxConnections = 16;
   server.setTimeout(5000, s => s.destroy());
   const close = async () => {
-    broker.close();
     server.closeAllConnections();
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     try { rmSync(dir, { recursive: true, force: true }); }
@@ -215,12 +237,92 @@ export async function openStudioTools(binding: ToolBinding) {
   try {
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
     if (!windows) chmodSync(socketPath, 0o600);
+    if (!legacy) writeFileSync(channelPath, JSON.stringify({ ticket, socketPath }), { mode: 0o600, flag: "wx" });
     writeFileSync(configPath, JSON.stringify({ mcpServers: { studio: config } }), { mode: 0o600, flag: "wx" });
-    const checked = await probe(config, binding.manifest.tools);
-    return { config, configPath, probe: checked, close };
+    return { config, configPath, probeConfig: config, close };
+  } catch (error) { await close(); throw error; }
+}
+
+/** The Unix socket and private scratch home live entirely inside this attempt's container.
+ * A dedicated exec pipe crosses Docker Desktop's VM without a shared mount or any network listener. */
+async function dockerChannel(runtimeId: string, dispatch: Dispatch, ticket: string) {
+  const check = await run("docker", ["exec", runtimeId, "sha256sum", IMAGE_SERVER], { timeoutMs: 10_000 });
+  if (check.code || check.stdout.trim() !== BRIDGE_SHA256 + "  " + IMAGE_SERVER) {
+    throw new Error("Studio MCP bridge missing or digest mismatch in the Docker image");
+  }
+  const dir = "/tmp/ds-mcp-" + randomBytes(16).toString("hex");
+  const config: StudioMcpConfig = { command: "node", args: [IMAGE_SERVER, dir + "/channel.json"], env: {} };
+  const exec = ["exec", "-i", runtimeId, config.command, IMAGE_SERVER];
+  const child = spawn("docker", [...exec, "--relay"], { stdio: ["pipe", "pipe", "ignore"] });
+  const finished = new Promise<void>(resolve => child.once("close", () => resolve()));
+  let closed = false;
+  const close = async () => {
+    closed = true;
+    child.stdin.end();
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 3000);
+    try { await finished; } finally { clearTimeout(deadline); }
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const fail = () => { closed = true; child.kill(); reject(new Error("Docker relay unavailable")); };
+      const timeout = setTimeout(fail, 10_000);
+      child.once("error", fail);
+      child.stdin.on("error", fail);
+      child.once("close", () => { clearTimeout(timeout); closed = true; reject(new Error("Docker relay closed")); });
+      let buffer = "";
+      child.stdout.setEncoding("utf8").on("data", (part: string) => {
+        buffer += part;
+        for (;;) {
+          const end = buffer.indexOf("\n");
+          if (end === -1) { if (buffer.length > 2 * MAX_FRAME) fail(); return; }
+          if (end > 2 * MAX_FRAME || closed) return fail();
+          const line = buffer.slice(0, end);
+          buffer = buffer.slice(end + 1);
+          try {
+            const frame = JSON.parse(line);
+            if (frame.ready === true) { clearTimeout(timeout); resolve(); continue; }
+            if (!Number.isSafeInteger(frame.id)) return fail();
+            void dispatch(frame.authorization, frame.message).then(reply => {
+              if (!closed) child.stdin.write(JSON.stringify({ id: frame.id, ...reply }) + "\n");
+            }).catch(fail);
+          } catch { return fail(); }
+        }
+      });
+      child.stdin.write(JSON.stringify({ dir, ticket, config }) + "\n");
+    });
+    const probeConfig = { command: "docker", args: [...exec, config.args[1]], env: {} };
+    return { config, configPath: dir + "/mcp.json", probeConfig, close };
+  } catch (error) { await close(); throw error; }
+}
+
+/** A local or pull runner starts the very same bridge; on a pull runner the broker forwards to its controller. */
+export async function openStudioToolChannel(runtime: RuntimeHandle | undefined, expected: readonly ToolDefinition[], broker: StudioChannelBroker) {
+  const ticket = randomBytes(32).toString("hex");
+  const dispatch = authenticate(ticket, broker);
+  let channel: Awaited<ReturnType<typeof nativeChannel>> | undefined;
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    broker.close();
+    await channel?.close();
+  })();
+  try {
+    if (runtime && runtime.runtime !== "docker" && runtime.runtime !== "native") throw new Error("Invalid tool runtime");
+    channel = runtime?.runtime === "docker" ? await dockerChannel(runtime.runtimeId, dispatch, ticket)
+      : await nativeChannel(dispatch, ticket, !runtime);
+    privateValues.set(channel.config, [ticket]);
+    const checked = await probe(channel.probeConfig, expected);
+    return { config: channel.config, configPath: channel.configPath, probe: checked, close };
   } catch (error) {
     await close();
-    throw new Error(error instanceof Error && error.message === "Studio MCP initialization or catalog probe failed"
-      ? error.message : "Could not open private Studio MCP channel");
+    if (error instanceof Error && (error.message === "Studio MCP initialization or catalog probe failed" ||
+        error.message === "Studio MCP bridge missing or digest mismatch in the Docker image")) throw error;
+    throw new Error("Could not open private Studio MCP channel");
   }
+}
+
+export async function openStudioTools(binding: ToolBinding, runtime?: RuntimeHandle) {
+  if (binding.manifest.runtime !== (runtime?.runtime ?? "native") || runtime && binding.lease.runtimeId !== runtime.runtimeId) {
+    throw new Error("Studio tool channel is bound to a different runtime");
+  }
+  return openStudioToolChannel(runtime, binding.manifest.tools, new StudioToolBroker(binding));
 }

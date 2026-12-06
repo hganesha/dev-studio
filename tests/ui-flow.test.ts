@@ -18,6 +18,8 @@ import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/proven
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
 import { expiryWords, groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
 import { groupChildren } from "../apps/studio-web/src/views/ChildSessions.tsx"; // wave3-B4
+import { TOOL_INTEGRATIONS } from "../apps/studio-web/src/toolWords.ts"; // wave3 merge
+import { STUDIO_TOOL_ATTACHMENTS } from "../packages/studio-tools/registry.ts"; // wave3 merge
 
 /**
  * Browser smoke test for the workflow spine: describe a task, approve the plan, let the work run, review, deliver.
@@ -74,6 +76,13 @@ test("subagents group under their parent attempt in order, and an approval says 
   assert.deepEqual(live.children.map(c => [c.id, c.label, c.state, c.events.map(e => e.eventId)]), [["a", "Alpha", "done", ["2", "4"]], ["b", "Beta", "failed", ["3", "5"]]]);
   assert.deepEqual(groupChildren([ev("6", { text: "c", child: { id: "c" } })], false).children.map(c => [c.label, c.state]), [["c", "stopped"]]);
   assert.deepEqual(groupChildren([ev("7", { text: "only the parent" })], true).children, [], "no child events: no tree to draw");
+  // wave3 merge: the Run view's list of tool integrations is chunk A's attachment table
+  assert.deepEqual([...TOOL_INTEGRATIONS].sort(), Object.keys(STUDIO_TOOL_ATTACHMENTS).sort());
+  // wave3 merge: an ACP bridge reports the subagent's lifecycle in data.subagent.state (chunk A)
+  const acp = (eventId: string, id: string, state: object) => ev(eventId, { text: "x", child: { id }, data: { subagent: { state } } });
+  assert.deepEqual(groupChildren([acp("8", "d", { state: "running" }), acp("9", "d", { state: "idle", stopReason: "completed" }),
+    acp("10", "f", { state: "idle", stopReason: "failed" }), acp("11", "x", { state: "idle", stopReason: "cancelled" }), acp("12", "r", { state: "running" })], true)
+    .children.map(c => [c.id, c.state]), [["d", "done"], ["f", "failed"], ["x", "stopped"], ["r", "working"]]);
   const now = Date.parse("2026-12-01T10:00:00.000Z");
   assert.match(expiryWords("2026-12-01T10:30:00.000Z", now), /\(in about 30 min\)\. If no one answers by then, Studio refuses it and the agent carries on without it\.$/);
   assert.match(expiryWords("2026-12-01T10:00:20.000Z", now), /in under a minute/);
@@ -610,7 +619,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(drawer.getByText("package.get_spec@1"));
     await see(drawer.getByText("Required", { exact: true }));
     await see(drawer.getByText("Optional", { exact: true }));
-    await see(drawer.getByText(/A required tool needs a native runner and fixture\.cli or claude\.cli/));
+    await see(drawer.getByText(/A required tool needs one of these agents: fixture\.cli, fixture\.acp/));
     await shot("merge-plan-tools");
     await page.keyboard.press("Escape");
 
@@ -649,7 +658,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.goto(`${base}/#/work/${task.id}/run?ex=EX-TOOLS-BLOCKED`);
     const note = page.getByRole("note").filter({ hasText: reason });
     await see(note);
-    await see(note.getByText(/Studio tools reach an agent only on a native runner for now/));
+    await see(note.getByText(/Studio could not open its tool relay on this runtime/));
     await see(page.getByText("Tools: Stopped before the first turn", { exact: true }));
     await shot("merge-run-tool-blocked");
     studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });

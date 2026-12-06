@@ -5,12 +5,15 @@ import { claudeAdapter } from "../harness-claude/index.ts";
 import { opencodeAdapter } from "../harness-opencode/index.ts";
 import { piAdapter } from "../harness-pi/index.ts";
 import { fixtureAdapter } from "../harness-fixture/index.ts";
+import { claudeAcpAdapter, piAcpAdapter, probeClaudeAcp, probePiAcp } from "../harness-acp/bridges.ts";
 import { fixtureAcpAdapter, openCodeAcpAdapter, probeFixtureAcp, probeOpenCodeAcp } from "../harness-acp/adapter.ts";
 
 /** Add an agent here only after the native ACP qualification succeeds. */
 export const ACP_VERIFIED_HARNESSES: readonly HarnessId[] = ["fixture", "opencode"];
 
 const acpConfigs = {
+  claude: { id: "claude.acp", adapter: claudeAcpAdapter, probe: probeClaudeAcp },
+  pi: { id: "pi.acp", adapter: piAcpAdapter, probe: probePiAcp },
   fixture: { id: "fixture.acp", adapter: fixtureAcpAdapter, probe: probeFixtureAcp },
   opencode: { id: "opencode.acp", adapter: openCodeAcpAdapter, probe: probeOpenCodeAcp },
 } as const;
@@ -33,7 +36,7 @@ export function resolveHarnessAdapter(registry: HarnessRegistry, harness: Harnes
   if (!id.startsWith(harness + ".")) throw new Error(`Integration ${id} does not belong to ${harness}`);
   const acp = acpConfig(harness);
   if (acp && id === acp.id) {
-    if (!ACP_VERIFIED_HARNESSES.includes(harness)) throw Error(`ACP is not verified for ${harness}`);
+    if (!ACP_VERIFIED_HARNESSES.includes(harness) && harness !== "pi") throw Error(unverified(harness));
     return acp.adapter();
   }
   switch (id) {
@@ -49,6 +52,10 @@ export function resolveHarnessAdapter(registry: HarnessRegistry, harness: Harnes
     case "claude.cli": return registry[harness];
     default: throw new Error(`Integration ${id} has no Studio adapter installed`);
   }
+}
+
+function unverified(harness: HarnessId) {
+  return `ACP is not verified for ${harness}` + (harness === "claude" ? ". Native and Docker permission parity must pass before use." : "");
 }
 
 function override(value: string | undefined, harness: HarnessId) {
@@ -77,11 +84,11 @@ export function integrationChoice(harness: HarnessId, settings: HarnessSettings 
       throw new Error(`Unknown integration ${requested} for ${harness}`);
     }
     id = requested as HarnessIntegrationId;
-    if (acp && id === acp.id && !verified) throw Error(`ACP is not verified for ${harness}`);
+    if (acp && id === acp.id && !verified && !(harness === "pi" && protocol === "acp")) throw Error(unverified(harness));
     required = true;
     reason = forced ? "Operator integration override" : "Required by harness settings";
   } else if (protocol === "acp" || (protocol === "auto" && verified && acp && probes[acp.id]?.ok)) {
-    if (!verified || !acp) throw new Error(`ACP is not verified for ${harness}`);
+    if (!acp || (!verified && harness !== "pi")) throw new Error(unverified(harness));
     id = acp.id;
     required = protocol === "acp";
     reason = required ? "Required by ACP protocol setting" : "Verified ACP agent answered initialize";

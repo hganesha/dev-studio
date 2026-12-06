@@ -5,8 +5,15 @@ import type { ToolInvocation } from "../../../packages/contracts/index.ts";
  * reasons come from `compileToolManifest` (packages/studio-tools/registry.ts); each says what stopped the tool and what to do.
  */
 
-/** Where a required Studio tool can reach the agent today: a native runner with one of these integrations. */
-export const TOOL_INTEGRATIONS = ["fixture.cli", "claude.cli"] as const;
+/**
+ * The integrations a required Studio tool can attach to, on native, Docker and pull runners alike. It mirrors
+ * `STUDIO_TOOL_ATTACHMENTS` in packages/studio-tools/registry.ts (wave 3 chunk A), which the browser bundle cannot import;
+ * tests/ui-flow.test.ts checks that the two agree.
+ */
+export const TOOL_INTEGRATIONS = ["fixture.cli", "fixture.acp", "claude.cli", "claude.acp", "codex.app-server", "codex.exec", "opencode.cli", "opencode.acp"] as const;
+
+/** How a call reached Studio, for the Tools disclosure. */
+export const RELAY_WORDS: Record<"docker" | "runner", string> = { docker: "relayed out of the Docker container", runner: "relayed through the pull runner" };
 
 export function isToolReason(reason: string) {
   return /Studio tool/.test(reason);
@@ -14,12 +21,14 @@ export function isToolReason(reason: string) {
 
 /** What a manifest block reason means for the person reading Run, and what they can do about it. */
 export function toolReasonWords(reason: string): string {
+  if (/upgrade the runner/.test(reason)) {
+    return "This pull runner is older than the tool relay. Upgrade the runner, run the step on another runner, or make a new plan that marks the tool optional.";
+  }
   if (/no relay on/.test(reason)) {
-    return "Studio tools reach an agent only on a native runner for now; Docker and pull runners get a relay in a later release. " +
-      "Run this step on a native runner, or make a new plan that marks the tool optional.";
+    return "Studio could not open its tool relay on this runtime. Try the step again, run it on another runner, or make a new plan that marks the tool optional.";
   }
   if (/cannot attach to/.test(reason)) {
-    return `Studio can attach its tools only to ${TOOL_INTEGRATIONS.join(" and ")} so far. ` +
+    return `Studio can attach its tools to ${TOOL_INTEGRATIONS.join(", ")}. ` +
       "Choose one of those for this agent in Settings → Agents, or make a new plan that marks the tool optional.";
   }
   if (/missing from the registry/.test(reason)) return "The plan grants a tool this Studio does not have. Make a new plan.";

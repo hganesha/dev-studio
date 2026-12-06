@@ -574,11 +574,12 @@ export type HarnessId = "codex" | "claude" | "opencode" | "pi" | "fixture";
 export const integrationLabels = {
   "claude.cli": "Streaming CLI (claude -p --output-format stream-json) · Agent SDK planned",
   "claude.agent-sdk": "Claude Agent SDK (planned)",
-  "claude.acp": "Claude ACP (planned)",
+  "claude.acp": "Claude Agent ACP (stdio)",
   "codex.app-server": "App Server (JSON-RPC)",
   "codex.exec": "Headless CLI (codex exec --json)",
   "opencode.cli": "Headless CLI (opencode run --format json) · OpenCode server planned",
   "opencode.acp": "OpenCode ACP (stdio JSON-RPC)",
+  "pi.acp": "Pi ACP (opt-in stdio bridge)",
   "pi.cli": "CLI (pi --mode json -p) · Pi RPC planned",
   "fixture.cli": "Fixture RPC (stdio JSONL)",
   "fixture.acp": "Scripted ACP fixture (stdio JSON-RPC)",
@@ -1077,12 +1078,13 @@ export interface ResumeRequest { execution: ExecutionRequest; checkpoint: Portab
 export interface ExecutionArtifacts { diff: string; changedFiles: string[]; log: string[] }
 
 export interface AgentEvent {
+  /** An observed provider subagent, scoped to the current session. */
+  child?: { id: string; label?: string; parentToolCallId?: string };
   type: "session.started" | "message" | "tool.started" | "tool.completed" | "approval.requested" | "interaction.requested" | "interaction.resolved" | "environment.expansion.requested" | "error" | "completed" | "raw";
   at: string;
   text?: string;
   tool?: string;
   data?: unknown;
-  child?: { id: string; label?: string; parentToolCallId?: string }; // wave3-A contract (child events), added early by B4 for the Run view
 }
 
 export interface CodingHarnessAdapter {
@@ -1172,7 +1174,7 @@ export interface ToolInvocation {
 }
 
 export interface ExecutionAttempt {
-  tools?: { manifestDigest: string; attached: { server: string; transport: "stdio"; probe: { ok: boolean; at: string; detail: string } }[];
+  tools?: { manifestDigest: string; attached: { server: string; transport: "stdio"; relay?: "docker" | "runner"; probe: { ok: boolean; at: string; detail: string } }[];
     invocations: ToolInvocation[] };
   executionId: string;
   attempt: number;
@@ -1740,7 +1742,7 @@ export const EVENT_CATALOG = [
   "environment.requirements.extracted", "environment.compiled", "environment.resolved", "environment.image.cache_hit",
   "environment.image.built", "environment.provisioned", "environment.hydrated", "environment.verified",
   "environment.lease.acquired", "environment.expansion.requested", "environment.revised", "environment.released",
-  "policy.network.consent", "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline",
+  "policy.network.consent", "runner.registered", "runner.heartbeat", "runner.draining", "runner.offline", "runner.lost",
   "agent.execution.started", "agent.tool.started", "agent.tool.completed", "agent.approval.requested", "agent.user_input.requested", "agent.interaction.resolved", "agent.interaction.responded",
   "agent.execution.interrupted", "agent.checkpoint.created", "agent.execution.completed",
   "verification.completed", "change.scope.violation", "integration.conflict.detected", "integration.completed",

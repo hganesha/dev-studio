@@ -1,5 +1,5 @@
 import { credentialVariables } from "../harness-common/credentials.ts";
-import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, type CliHarnessConfig, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentContextBundle, AgentEvent } from "../../packages/contracts/index.ts";
 
@@ -10,7 +10,7 @@ export function piTierArgs(context?: AgentContextBundle): string[] {
 }
 
 /** Native Pi adapter (HAR-05). Preferred: Pi SDK / RPC mode. Active fallback: `pi --mode json -p`. */
-export const piAdapter = () => new CliHarnessAdapter({
+export const piCliConfig: CliHarnessConfig = {
   id: "pi", binary: "pi", versionArgs: ["--version"],
   declaredSurfaces: ["skills"],
   capabilities: {
@@ -31,4 +31,5 @@ export const piAdapter = () => new CliHarnessAdapter({
     if (j.type === "agent_end") return [{ type: "message", at, text: "agent finished" }];
     return [{ type: "raw", at, text: j.type, data: j }];
   },
-});
+};
+export const piAdapter = () => new CliHarnessAdapter(piCliConfig);

@@ -18,6 +18,12 @@ export const SKILL_DISCOVERY: Partial<Record<HarnessIntegrationId, {
   /** wave2-B4: where the root and the minimum version were confirmed */
   sources?: string[];
 }>> = {
+  "claude.acp": { root: ".claude/skills", observation: "none",
+    note: "Claude Agent ACP exposes the skill kind and SKILL.md path through its AIR metadata. A command name alone is ambiguous.",
+    sources: ["https://github.com/agentclientprotocol/claude-agent-acp/blob/main/src/slash-commands.ts"] },
+  "pi.acp": { root: ".agents/skills", observation: "none",
+    note: "Pi exposes /skill:name commands. The bridge omits their source paths, so names alone cannot prove a staged skill loaded.",
+    sources: ["https://github.com/svkozak/pi-acp", "https://docs.pi.dev/latest/skills"] },
   "claude.cli": { root: ".claude/skills", observation: "tool-event",
     note: "Claude Code project skills; a normalized Read tool event on the staged SKILL.md shows the load" },
   "codex.app-server": { root: ".agents/skills", observation: "none", note: "Repository skills appear in skills/list. A completed, successful read of the approved SKILL.md can prove loading.",

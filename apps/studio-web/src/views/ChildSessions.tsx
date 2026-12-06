@@ -18,7 +18,8 @@ const childOf = (e: any): ChildRef | undefined => {
 
 /**
  * Splits an attempt's events into its own and each subagent's, children in the order they first appeared and each child's
- * events in order. A child's state comes from its own events: an error marks it failed, a final `completed` event done;
+ * events in order. A child's state comes from its own events: an error marks it failed, a final `completed` event done, and
+ * a bridge's reported lifecycle (`data.subagent.state`) completed, failed or cancelled;
  * otherwise it is working while the attempt runs and stopped once the attempt has ended.
  */
 export function groupChildren(events: any[], live: boolean): { own: any[]; children: ChildSession[] } {
@@ -34,9 +35,12 @@ export function groupChildren(events: any[], live: boolean): { own: any[]; child
     session.events.push(e);
   }
   for (const session of by.values()) {
-    const failed = session.events.some(e => e.payload?.level === "error");
-    const done = session.events.at(-1)?.payload?.kind === "completed";
-    session.state = failed ? "failed" : done ? "done" : live ? "working" : "stopped";
+    // wave3 merge: ACP bridges (chunk A) report a subagent's lifecycle in `data.subagent.state`; the latest report wins
+    const reported = [...session.events].reverse().map(e => e.payload?.data?.subagent?.state).find(st => st && typeof st.state === "string");
+    const stopped = reported?.state === "idle" ? String(reported.stopReason ?? "") : undefined;
+    const failed = session.events.some(e => e.payload?.level === "error") || stopped === "failed";
+    const done = session.events.at(-1)?.payload?.kind === "completed" || stopped === "completed";
+    session.state = failed ? "failed" : done ? "done" : stopped === "cancelled" ? "stopped" : live ? "working" : "stopped";
   }
   return { own, children: [...by.values()] };
 }

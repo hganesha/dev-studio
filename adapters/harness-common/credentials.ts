@@ -20,7 +20,7 @@ export const credentialVariables = {
  * with its own `base_url`. A harness is brokered only when every integration Studio can launch for it is listed here.
  */
 export const MODEL_BROKER_INTEGRATIONS: Partial<Record<HarnessId, readonly HarnessIntegrationId[]>> = {
-  claude: ["claude.cli"], codex: ["codex.exec", "codex.app-server"],
+  claude: ["claude.cli", "claude.acp"], codex: ["codex.exec", "codex.app-server"],
 };
 /** model-broker: the provider each brokered harness speaks to. */
 export const MODEL_BROKER_PROVIDER: Partial<Record<HarnessId, ModelProvider>> = { claude: "anthropic", codex: "openai" };
@@ -107,8 +107,8 @@ export function releaseHarnessCredentials(runtime: RuntimeHandle) {
 /** Also guard the attempt-only transport configuration, including on credential-free fixture runs. */
 export function protectLaunchValues(runtime: RuntimeHandle, values: string[]) {
   const attempt = attempts.get(runtime);
-  if (!attempt) throw new Error("Private launch values require a runtime-bound harness home");
-  attempt.privateValues = values;
+  if (!attempt && runtime.runtime !== "docker") throw new Error("Private launch values require a runtime-bound harness home");
+  attempts.set(runtime, { ...attempt, privateValues: values });
 }
 export function launchSecrets(runtime: RuntimeHandle) {
   const attempt = attempts.get(runtime);
