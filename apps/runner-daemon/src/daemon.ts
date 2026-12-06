@@ -22,6 +22,7 @@ for (let i = 0; i < argv.length; i++) if (argv[i].startsWith("--")) { const [k, 
 const tokenFile = flags["token-file"];
 const token = process.env.DEVSTUDIO_TOKEN;
 delete process.env.DEVSTUDIO_TOKEN;
+delete process.env.DEVSTUDIO_CLOUD_STORE_FILE;
 const API = runnerApi(flags.api ?? process.env.DEVSTUDIO_API ?? "http://localhost:8080/api", !!(tokenFile || token || flags.jobs));
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), "[runner-daemon]", ...a);
 
@@ -29,7 +30,7 @@ async function post(path: string, body: unknown) {
   const headers: Record<string, string> = { "content-type": "application/json" };
   const credential = tokenFile ? readRunnerToken(tokenFile) : token;
   if (credential) headers.authorization = `Bearer ${credential}`;
-  const r = await fetch(API + path, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000), redirect: "error" });
+  const r = await fetch(API + path, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(path.endsWith("/objects") ? 125_000 : 10_000), redirect: "error" });
   const j: any = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(j.error ?? `HTTP ${r.status}`), { status: r.status });
   return j;

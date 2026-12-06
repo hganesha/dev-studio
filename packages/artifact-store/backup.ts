@@ -21,20 +21,21 @@ export async function archiveWorkspace(objects: WorkspaceObjects, workspace: str
     await checkedGit(repository, "bundle", "create", path, "HEAD");
     const listed = await checkedGit(repository, "bundle", "list-heads", path, "HEAD");
     if (listed !== head + " HEAD") throw new Error("repository changed during backup");
-    const bundle = objects.put(workspace, "bundle", readFileSync(path), expiresAt);
-    const artifacts = [...new Set(uris)].map(uri => {
+    const bundle = await objects.save(workspace, "bundle", readFileSync(path), expiresAt);
+    const artifacts = [];
+    for (const uri of new Set(uris)) {
       const bytes = cas.get(uri);
       if (!bytes) throw new Error("missing artifact during backup");
-      return objects.put(workspace, "artifact", bytes, expiresAt);
-    });
+      artifacts.push(await objects.save(workspace, "artifact", bytes, expiresAt));
+    }
     const manifest: Archive = { version: 1, head, bundle, artifacts };
-    return objects.put(workspace, "backup", Buffer.from(JSON.stringify(manifest)), expiresAt);
+    return objects.save(workspace, "backup", Buffer.from(JSON.stringify(manifest)), expiresAt);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
-export function readArchive(objects: WorkspaceObjects, workspace: string, ref: WorkspaceObject): Archive {
+async function readArchive(objects: WorkspaceObjects, workspace: string, ref: WorkspaceObject): Promise<Archive> {
   if (ref.kind !== "backup") throw new Error("expected a backup manifest");
-  const data = JSON.parse(objects.get(workspace, ref).toString("utf8")) as Archive;
+  const data = JSON.parse((await objects.load(workspace, ref)).toString("utf8")) as Archive;
   if (data.version !== 1 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(data.head) || data.bundle?.kind !== "bundle" ||
       !Array.isArray(data.artifacts) || data.artifacts.some(artifact => artifact?.kind !== "artifact")) throw new Error("invalid backup manifest");
   return data;
@@ -42,12 +43,12 @@ export function readArchive(objects: WorkspaceObjects, workspace: string, ref: W
 
 /** Restore into a new directory only. A failed verification leaves no partial checkout at the destination. */
 export async function restoreWorkspace(objects: WorkspaceObjects, workspace: string, ref: WorkspaceObject, destination: string) {
-  const manifest = readArchive(objects, workspace, ref);
+  const manifest = await readArchive(objects, workspace, ref);
   const scratch = mkdtempSync(join(dirname(destination), ".restore-"));
   try {
     const bundle = join(scratch, "source.bundle");
     const repo = join(scratch, "repo");
-    writeFileSync(bundle, objects.get(workspace, manifest.bundle), { mode: 0o600 });
+    writeFileSync(bundle, await objects.load(workspace, manifest.bundle), { mode: 0o600 });
     mkdirSync(repo);
     await checkedGit(repo, "init", "-q");
     await checkedGit(repo, "bundle", "verify", bundle);
@@ -57,7 +58,7 @@ export async function restoreWorkspace(objects: WorkspaceObjects, workspace: str
     await checkedGit(repo, "fsck", "--full", "--strict");
     rmSync(bundle);
     const restored = new ArtifactStore(scratch);
-    for (const artifact of manifest.artifacts) restored.put(objects.get(workspace, artifact));
+    for (const artifact of manifest.artifacts) restored.put(await objects.load(workspace, artifact));
     mkdirSync(destination);
     try { renameSync(scratch, destination); }
     catch (error) { rmdirSync(destination); throw error; }

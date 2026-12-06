@@ -1,3 +1,4 @@
+import type { CloudStore } from "../persistence/cloud-store.ts";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +14,13 @@ export interface WorkspaceObject {
 }
 
 const kinds: ObjectKind[] = ["bundle", "patch", "checkpoint", "artifact", "backup"];
-const validWorkspace = (id: string) => /^[a-z0-9][a-z0-9-]{0,39}$/.test(id);
+const validWorkspace = (id: string) => typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(id);
+
+export function checkReference(workspace: string, ref: WorkspaceObject) {
+  if (!ref || !validWorkspace(workspace) || workspace !== ref.workspace || !kinds.includes(ref.kind) ||
+        typeof ref.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(ref.sha256) || !Number.isSafeInteger(ref.size) || ref.size < 0 ||
+        !Number.isSafeInteger(ref.expiresAt)) throw new Error("invalid or foreign workspace object");
+}
 
 export function verifyBytes(ref: WorkspaceObject, bytes: Buffer) {
   if (bytes.length !== ref.size || sha256(bytes) !== ref.sha256) throw new Error("workspace object size or digest mismatch");
@@ -22,15 +29,14 @@ export function verifyBytes(ref: WorkspaceObject, bytes: Buffer) {
 /** Immutable bytes on the controller's durable volume. The caller supplies its trusted scope separately from the reference. */
 export class WorkspaceObjects {
   readonly root: string;
-  constructor(dataDir: string, private now = Date.now) {
+  constructor(dataDir: string, private now = Date.now, private cloud?: CloudStore) {
     this.root = join(dataDir, "objects");
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
   }
 
   private path(workspace: string, ref: WorkspaceObject) {
-    if (!validWorkspace(workspace) || workspace !== ref.workspace || !kinds.includes(ref.kind) ||
-        !/^[a-f0-9]{64}$/.test(ref.sha256) || !Number.isSafeInteger(ref.size) || ref.size < 0 ||
-        !Number.isSafeInteger(ref.expiresAt)) throw new Error("invalid or foreign workspace object");
+    checkReference(workspace, ref);
+    this.cloud?.destination(workspace);
     if (ref.expiresAt <= this.now()) throw new Error("workspace object expired");
     return join(this.root, workspace, ref.kind, ref.expiresAt + "." + ref.sha256);
   }
@@ -46,6 +52,30 @@ export class WorkspaceObjects {
       renameSync(temp, path);
     } finally { rmSync(temp, { force: true }); }
     return ref;
+  }
+
+  /** Publish a reference only after both the local copy and the configured remote copy are durable. */
+  async save(workspace: string, kind: ObjectKind, bytes: Buffer, expiresAt: number) {
+    const ref = this.put(workspace, kind, bytes, expiresAt);
+    if (this.cloud) await this.cloud.copy("upload", ref, this.path(workspace, ref));
+    return ref;
+  }
+
+  async materialize(workspace: string, ref: WorkspaceObject) {
+    const path = this.path(workspace, ref);
+    if (!this.cloud || existsSync(path)) return;
+    mkdirSync(join(this.root, workspace, ref.kind), { recursive: true, mode: 0o700 });
+    const temp = path + "." + randomUUID() + ".tmp";
+    try {
+      await this.cloud.copy("download", ref, temp);
+      verifyBytes(ref, readFileSync(temp));
+      renameSync(temp, this.path(workspace, ref));
+    } finally { rmSync(temp, { force: true }); }
+  }
+
+  async load(workspace: string, ref: WorkspaceObject) {
+    await this.materialize(workspace, ref);
+    return this.get(workspace, ref);
   }
 
   get(workspace: string, ref: WorkspaceObject): Buffer {

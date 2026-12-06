@@ -109,7 +109,7 @@ test("a separate daemon fetches a large Git history and returns an oversized pat
   const runtime = docker ? "docker" : "native";
   const child = spawn(process.execPath, ["--import", "tsx", "apps/runner-daemon/src/daemon.ts", "--api", base + "/api",
     "--jobs", "--runtime", runtime, "--pool", "private", "--id", runnerId, "--token-file", tokenFile],
-    { cwd: ROOT, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...(docker && { NODE_EXTRA_CA_CERTS: cert }) }, stdio: ["ignore", "pipe", "pipe"] });
+    { cwd: ROOT, env: { PATH: process.env.PATH, HOME: process.env.HOME, DEVSTUDIO_CLOUD_STORE_FILE: "controller-only", ...(docker && { NODE_EXTRA_CA_CERTS: cert }) }, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   child.stdout.on("data", data => { output += data; });
   child.stderr.on("data", data => { output += data; });
@@ -142,6 +142,8 @@ test("a separate daemon fetches a large Git history and returns an oversized pat
   const handle = await adapter.provision(plan, repo, imageId ? { imageId } : undefined);
   try {
     await adapter.enforce(handle, { network: "restricted", allowPaths: [], denyPaths: [], privileged: false, cpu: 1, memoryGB: 1 });
+    const isolated = await runtimeCommand(handle, 'node -e "if (process.env.DEVSTUDIO_CLOUD_STORE_FILE || process.env.DEVSTUDIO_TOKEN) process.exit(1)"');
+    assert.equal(isolated.code, 0, "controller configuration or enrollment token leaked to the worker command");
     const result = await runtimeCommand(handle, 'node -e "require(\'fs\').writeFileSync(\'change.txt\', Buffer.alloc(9437184, 65))"');
     assert.equal(result.code, 0, result.stderr);
     const saved = await adapter.checkpoint(handle);

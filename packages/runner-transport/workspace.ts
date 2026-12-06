@@ -21,9 +21,9 @@ export async function exportWorkspace(path: string, storage?: { objects: Workspa
     const bytes = readFileSync(file);
     const expiresAt = Date.now() + TRANSFER_LIFETIME_MS;
     const bundle = storage && size > MAX_BUNDLE_BYTES
-      ? storage.objects.put(storage.workspace, "bundle", bytes, expiresAt) : bytes.toString("base64");
+      ? await storage.objects.save(storage.workspace, "bundle", bytes, expiresAt) : bytes.toString("base64");
     const patch = storage && Buffer.byteLength(result.stdout) > MAX_PATCH_BYTES
-      ? storage.objects.put(storage.workspace, "patch", Buffer.from(result.stdout), expiresAt) : result.stdout;
+      ? await storage.objects.save(storage.workspace, "patch", Buffer.from(result.stdout), expiresAt) : result.stdout;
     return { bundle, head, patch };
   } finally {
     rmSync(dir, { recursive: true, force: true });

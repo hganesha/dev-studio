@@ -1,4 +1,5 @@
 import { nativePlatform } from "../../../packages/common/platform.ts";
+import { CloudStore } from "../../../packages/persistence/cloud-store.ts";
 import { WorkspaceObjects } from "../../../packages/artifact-store/workspace-objects.ts";
 import { createRunnerCredentials } from "./runner-credentials.ts";
 import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
@@ -94,7 +95,9 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"), undefined, opts.database);
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
-  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
+  const cloud = CloudStore.fromEnvironment();
+  const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey ?? await cloud?.key());
+  await cloud?.bindSecrets(secrets);
   // Studio workspaces, projects and scoped settings (wave 1, B2)
   const scope = createScopeService({ store, ledger, prompts, skills: id => registry.skill(id) /* wave2-B4 */,
     harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
@@ -108,10 +111,10 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const dockerCaps: Awaited<ReturnType<typeof docker.discover>> = hosted
     ? { runtime: "docker", platform: nativePlatform(), available: false, isolation: [], reason: "Hosted controllers delegate execution to a worker." }
     : await docker.discover();
-  const objects = new WorkspaceObjects(dataDir);
+  const objects = new WorkspaceObjects(dataDir, Date.now, cloud);
   const remoteJobs = new RunnerJobs(objects, id => scope.scopesOf.execution(id)[0]);
   remoteJobs.journal = opts.database;
-  const managedPool = createManagedRuntime(dataDir, {
+  const managedPool = !hosted ? undefined : createManagedRuntime(dataDir, {
     runners: () => Object.values(store.state.runners),
     online: id => remoteJobs.available(id),
     busy: id => Object.values(store.state.executions).some(ex => ex.placement?.runnerId === id &&

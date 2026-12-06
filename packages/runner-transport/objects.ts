@@ -20,10 +20,11 @@ export type ChunkRequest =
   | { op: "read"; slot: "bundle" | "patch"; offset: number }
   | { op: "write"; offset: number; size: number; sha256: string; data: string };
 
-export function readSource(objects: WorkspaceObjects, workspace: string, source: WorkspaceTransfer, input: ChunkRequest) {
+export async function readSource(objects: WorkspaceObjects, workspace: string, source: WorkspaceTransfer, input: ChunkRequest) {
   if (input.op !== "read" || !["bundle", "patch"].includes(input.slot)) throw new Error("expected a source object request");
   const ref = source[input.slot];
   if (typeof ref === "string") throw new Error("source is inline");
+  await objects.materialize(workspace, ref);
   return { data: objects.readRange(workspace, ref, input.offset, CHUNK_BYTES).toString("base64") };
 }
 
@@ -34,6 +35,7 @@ export class PatchUpload {
   private digest?: string;
   private size?: number;
   private ref?: WorkspaceObject;
+  private saving?: Promise<WorkspaceObject>;
   constructor(private objects: WorkspaceObjects, private workspace: string, private checkpoint: boolean) {}
 
   append(input: ChunkRequest) {
@@ -58,7 +60,12 @@ export class PatchUpload {
     if (this.received === this.size && !this.ref) {
       const bytes = Buffer.concat(this.chunks);
       if (sha256(bytes) !== this.digest) throw new Error("uploaded patch digest mismatch");
-      this.ref = this.objects.put(this.workspace, this.checkpoint ? "checkpoint" : "patch", bytes, Date.now() + TRANSFER_LIFETIME_MS);
+      this.saving ??= this.objects.save(this.workspace, this.checkpoint ? "checkpoint" : "patch", bytes, Date.now() + TRANSFER_LIFETIME_MS)
+        .finally(() => { this.saving = undefined; });
+      return this.saving.then(ref => {
+        this.ref = ref;
+        return { received: this.received, ref };
+      });
     }
     return { received: this.received, ref: this.ref };
   }

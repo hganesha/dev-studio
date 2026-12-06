@@ -68,7 +68,7 @@ export interface SecretInfo { name: SecretName; label: string; scope: SecretScop
 export type SecretSource = { kind: SecretScopeKind; id: string } | { kind: "server-env"; id: string };
 
 interface Entry { iv: string; tag: string; data: string; updatedAt: string; updatedBy: string }
-interface FileShape { version: 1; entries: Record<string, Entry> }
+interface FileShape { version: 1; entries: Record<string, Entry>; revokedPins?: Record<string, string[]> }
 
 const slot = (scope: SecretScope, name: SecretName) => `${scope.kind}:${scope.id}:${name}`;
 const OWNER = /^[a-zA-Z0-9_.-]{1,128}$/;
@@ -104,6 +104,43 @@ export class SecretStore {
   readonly path: string;
   private file: FileShape;
   private key?: Buffer;
+  private readonly external = new Map<string, { info: SecretInfo; value: string; pin: string }>();
+
+  isRevoked(scope: SecretScope, name: string, pin: string) {
+    if (!scope || typeof scope.id !== "string" || !OWNER.test(scope.id) || !this.isKnown(name) ||
+        !kindAllows(this.kinds[name], scope.kind)) throw new Error("Invalid cloud secret owner or kind");
+    return this.file.revokedPins?.[slot(scope, name)]?.includes(pin);
+  }
+
+  /** Explicit migration requires the existing encrypted value to match. A revoked pin stays disabled across restarts. */
+  bindExternal(scope: SecretScope, name: string, value: string, pin: string, adoptExisting = false) {
+    if (this.isRevoked(scope, name, pin)) return;
+    const key = slot(scope, name);
+    const plain = checkSecretValue(value, this.kinds[name].format);
+    if (this.has(scope, name)) {
+      if (this.external.has(key) || !adoptExisting || this.decrypt(scope, name) !== plain) {
+        throw new Error("A secret is already bound to this owner and name");
+      }
+      delete this.file.entries[key];
+      this.flush();
+    }
+    const info = { name, label: this.kinds[name].label, scope: { kind: scope.kind, id: scope.id }, updatedAt: nowIso(), updatedBy: "cloud-provider" };
+    this.external.set(key, { info, value: plain, pin });
+  }
+
+  private forget(scope: SecretScope, name: string) {
+    const key = slot(scope, name);
+    const binding = this.external.get(key);
+    if (binding) {
+      ((this.file.revokedPins ??= {})[key] ??= []).push(binding.pin);
+      this.external.delete(key);
+    }
+    delete this.file.entries[key];
+  }
+
+  private requireWritable(scope: SecretScope, name: string) {
+    if (this.external.has(slot(scope, name))) throw new Error("This secret is managed through the controller’s cloud configuration");
+  }
 
   /** `kinds`: the named secrets this store accepts; SECRET_NAMES unless a caller (a test) adds an opted-in kind. */
   constructor(dataDir: string, readonly keyFile = defaultSecretsKeyFile(), readonly kinds: Record<string, SecretKind> = SECRET_NAMES, hostKey?: Buffer) {
@@ -127,17 +164,22 @@ export class SecretStore {
 
   /** Metadata only: which secrets are set, for which environment or runner, and when they last changed. */
   list(scope?: SecretScope): SecretInfo[] {
-    return Object.entries(this.file.entries).flatMap(([key, entry]) => {
+    const stored = Object.entries(this.file.entries).flatMap(([key, entry]) => {
       const [kind, id, name] = key.split(":") as [SecretScopeKind, string, SecretName];
       if (scope && (scope.kind !== kind || scope.id !== id) || !this.isKnown(name)) return [];
       return [{ name, label: this.kinds[name].label, scope: { kind, id }, updatedAt: entry.updatedAt, updatedBy: entry.updatedBy }];
     });
+    for (const { info } of this.external.values()) {
+      if (!scope || info.scope.kind === scope.kind && info.scope.id === scope.id) stored.push(structuredClone(info));
+    }
+    return stored;
   }
 
-  has(scope: SecretScope, name: SecretName) { return Boolean(this.file.entries[slot(scope, name)]); }
+  has(scope: SecretScope, name: SecretName) { return this.external.has(slot(scope, name)) || Boolean(this.file.entries[slot(scope, name)]); }
 
   /** Sets or replaces a value. Returns whether one was there before. */
   set(scope: SecretScope, name: SecretName, value: unknown, by: string): { replaced: boolean; info: SecretInfo } {
+    this.requireWritable(scope, name);
     if (!OWNER.test(scope.id)) throw new Error("invalid environment or runner identifier");
     if (!this.isKnown(name)) throw new Error("unknown secret");
     if (!kindAllows(this.kinds[name], scope.kind)) throw new Error(`the ${this.kinds[name].label.toLowerCase()} cannot be set for a ${scope.kind}`);
@@ -155,7 +197,7 @@ export class SecretStore {
 
   remove(scope: SecretScope, name: SecretName): boolean {
     if (!this.has(scope, name)) return false;
-    delete this.file.entries[slot(scope, name)];
+    this.forget(scope, name);
     this.flush();
     return true;
   }
@@ -163,7 +205,7 @@ export class SecretStore {
   /** Removes every secret of one environment or runner (when it is deleted). Returns the names removed. */
   removeAll(scope: SecretScope): SecretName[] {
     const gone = this.list(scope).map(s => s.name);
-    for (const name of gone) delete this.file.entries[slot(scope, name)];
+    for (const name of gone) this.forget(scope, name);
     if (gone.length) this.flush();
     return gone;
   }
@@ -192,7 +234,7 @@ export class SecretStore {
     for (const [name, kind] of Object.entries(kinds)) {
       if (kind.reach !== "runner-checks" || !kind.runnerEnv) continue;
       for (const scope of [where.environmentId && { kind: "environment" as const, id: where.environmentId }, { kind: "runner" as const, id: where.runnerId }]) {
-        if (!scope || !this.file.entries[slot(scope, name as SecretName)]) continue;
+        if (!scope || !this.has(scope, name)) continue;
         out[kind.runnerEnv] = this.decrypt(scope, name as SecretName);
         break;
       }
@@ -220,6 +262,8 @@ export class SecretStore {
   }
 
   private decrypt(scope: SecretScope, name: SecretName): string {
+    const external = this.external.get(slot(scope, name));
+    if (external) return external.value;
     const entry = this.file.entries[slot(scope, name)];
     const key = this.loadKey(false);
     if (!key) throw new Error(`the secrets key ${this.keyFile} is missing, so stored secrets cannot be read; set them again`);
