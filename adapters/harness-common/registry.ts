@@ -5,7 +5,19 @@ import { claudeAdapter } from "../harness-claude/index.ts";
 import { opencodeAdapter } from "../harness-opencode/index.ts";
 import { piAdapter } from "../harness-pi/index.ts";
 import { fixtureAdapter } from "../harness-fixture/index.ts";
-import { fixtureAcpAdapter } from "../harness-acp/adapter.ts";
+import { fixtureAcpAdapter, openCodeAcpAdapter, probeFixtureAcp, probeOpenCodeAcp } from "../harness-acp/adapter.ts";
+
+/** Add an agent here only after the native ACP qualification succeeds. */
+export const ACP_VERIFIED_HARNESSES: readonly HarnessId[] = ["fixture", "opencode"];
+
+const acpConfigs = {
+  fixture: { id: "fixture.acp", adapter: fixtureAcpAdapter, probe: probeFixtureAcp },
+  opencode: { id: "opencode.acp", adapter: openCodeAcpAdapter, probe: probeOpenCodeAcp },
+} as const;
+export function acpConfig(harness: HarnessId) {
+  return Object.hasOwn(acpConfigs, harness) ? acpConfigs[harness as keyof typeof acpConfigs] : undefined;
+}
+export function isAcpIntegration(id: HarnessIntegrationId) { return id.endsWith(".acp"); }
 
 export type RegisteredHarness = CodingHarnessAdapter & {
   authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string };
@@ -19,8 +31,12 @@ export function createHarnessRegistry(): HarnessRegistry {
 
 export function resolveHarnessAdapter(registry: HarnessRegistry, harness: HarnessId, id: HarnessIntegrationId): RegisteredHarness {
   if (!id.startsWith(harness + ".")) throw new Error(`Integration ${id} does not belong to ${harness}`);
+  const acp = acpConfig(harness);
+  if (acp && id === acp.id) {
+    if (!ACP_VERIFIED_HARNESSES.includes(harness)) throw Error(`ACP is not verified for ${harness}`);
+    return acp.adapter();
+  }
   switch (id) {
-    case "fixture.acp": return fixtureAcpAdapter();
     case "codex.app-server":
     case "codex.exec": {
       const codex = registry.codex;
@@ -51,6 +67,8 @@ export function integrationChoice(harness: HarnessId, settings: HarnessSettings 
   const protocol = override(env.DEVSTUDIO_HARNESS_PROTOCOL, harness) ?? settings?.protocol ?? "cli";
   if (!["cli", "acp", "auto"].includes(protocol)) throw new Error(`Unknown protocol ${protocol} for ${harness}`);
 
+  const acp = acpConfig(harness);
+  const verified = ACP_VERIFIED_HARNESSES.includes(harness);
   let id: HarnessIntegrationId;
   let required = false;
   let reason: string;
@@ -59,11 +77,12 @@ export function integrationChoice(harness: HarnessId, settings: HarnessSettings 
       throw new Error(`Unknown integration ${requested} for ${harness}`);
     }
     id = requested as HarnessIntegrationId;
+    if (acp && id === acp.id && !verified) throw Error(`ACP is not verified for ${harness}`);
     required = true;
     reason = forced ? "Operator integration override" : "Required by harness settings";
-  } else if (protocol === "acp" || (protocol === "auto" && harness === "fixture" && probes["fixture.acp"]?.ok)) {
-    if (harness !== "fixture") throw new Error(`ACP is not verified for ${harness}`);
-    id = "fixture.acp";
+  } else if (protocol === "acp" || (protocol === "auto" && verified && acp && probes[acp.id]?.ok)) {
+    if (!verified || !acp) throw new Error(`ACP is not verified for ${harness}`);
+    id = acp.id;
     required = protocol === "acp";
     reason = required ? "Required by ACP protocol setting" : "Verified ACP agent answered initialize";
   } else if (harness === "codex") {

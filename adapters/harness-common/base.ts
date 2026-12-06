@@ -130,14 +130,17 @@ export class CliHarnessAdapter implements CodingHarnessAdapter {
 
   protected push(s: Session, ev: AgentEvent) { s.events.push(ev); const w = s.waiters.splice(0); w.forEach((f) => f()); }
 
-  async start(req: HarnessExecutionRequest, adapter: RuntimeAdapter): Promise<SessionHandle> {
+  async start(req: HarnessExecutionRequest & { studioMcpProbe?: HarnessCapabilities["surfaces"]["mcp"]["probe"] }, adapter: RuntimeAdapter): Promise<SessionHandle> {
     const caps = await this.discover();
     if (!caps.available && !req.launch.remoteHarness && req.runtime.runtime !== "docker") throw new Error(`harness ${this.id} unavailable: ${caps.unsupportedReason}`);
     const handle: SessionHandle = { sessionId: newId("SES"), harness: this.id };
     const s: Session = { handle, runtime: req.runtime, adapter, events: [], waiters: [], done: false, status: "running", log: [], collected: false, retired: false };
     this.sessions.set(handle.sessionId, s);
     const integration = req.execution.launchDescriptor?.integrationId ?? caps.integration.active;
-    this.push(s, { type: "session.started", at: nowIso(), text: `${integration} session`, data: { integration } });
+    // Only the session's own successful attachment can change the capability reported for this run.
+    const probe = req.studioMcpProbe;
+    const mcp = probe?.ok ? { ...caps.surfaces.mcp, attached: true, probe } : caps.surfaces.mcp;
+    this.push(s, { type: "session.started", at: nowIso(), text: `${integration} session`, data: { integration, surfaces: { mcp } } });
     const p = await adapter.launch(req.runtime, req.launch, (stream, line) => {
       s.log.push(`[${stream}] ${line}`);
       const evs = stream === "stdout" ? this.cfg.normalize(line) : [{ type: "raw" as const, at: nowIso(), text: line }];

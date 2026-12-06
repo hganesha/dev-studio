@@ -1,11 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { AgentContextBundle, AgentInteractionResponse, ApprovalDecision, EnvironmentLease, HarnessCapabilities, HarnessExecutionRequest,
   LaunchSpec, RuntimeAdapter, RuntimeHandle, SessionHandle } from "../../packages/contracts/index.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import { ROOT, run } from "../../packages/common/fsutil.ts";
-import { brokerCredentials, CliHarnessAdapter, PORTABLE_RESUME_NOTE, type CliHarnessConfig } from "../harness-common/base.ts";
+import { CliHarnessAdapter, PORTABLE_RESUME_NOTE, type CliHarnessConfig } from "../harness-common/base.ts";
 import { AcpSession, handshakeInfo, initializeParams, type AcpTiming } from "./client.ts";
+import { harnessLaunchEnv } from "../harness-common/credentials.ts";
+import { openCodeCliConfig, openCodeModel } from "../harness-opencode/index.ts";
 import { canAnswer, object, permissionRules } from "./permissions.ts";
 
 interface AcpProbe { ok: boolean; at: string; detail: string; version?: string }
@@ -30,8 +33,9 @@ export class AcpHarnessAdapter extends CliHarnessAdapter {
       integration: { ...cli.capabilities.integration, active: probe.ok ? cli.capabilities.integration.preferred : null },
       limitations: [...cli.capabilities.limitations ?? [], PORTABLE_RESUME_NOTE],
       surfaces: {
-        mcp: { declared: false, attached: false }, skills: { declared: false, attached: false },
-        acp: { declared: true, attached: probe.ok, probe }, subagents: { declared: this.id === "fixture", attached: this.id === "fixture" && probe.ok },
+        mcp: { declared: cli.declaredSurfaces?.includes("mcp") ?? false, attached: false },
+        skills: { declared: cli.declaredSurfaces?.includes("skills") ?? false, attached: false },
+        acp: { declared: true, attached: probe.ok, probe }, subagents: { declared: this.id === "fixture" || !!cli.declaredSurfaces?.includes("subagents"), attached: this.id === "fixture" && probe.ok },
       },
     };
   }
@@ -41,15 +45,16 @@ export class AcpHarnessAdapter extends CliHarnessAdapter {
   }
   async preflight(_lease: EnvironmentLease, runtime: RuntimeHandle) {
     const probe = await this.acp.probe(runtime);
-    const auth = this.authStatus(runtime);
-    const checks = [{ probe: `${this.id}.acp.initialize`, ok: probe.ok, detail: probe.detail, durationMs: 0 },
-      { probe: `${this.id}.authentication`, ...auth, durationMs: 0 },
-      { probe: "workspace", ok: existsSync(runtime.workspacePath), detail: runtime.workspacePath, durationMs: 0 }];
+    const base = this.needsCredential ? (await super.preflight(_lease, runtime)).checks : [
+      { probe: "fixture.authentication", ...this.authStatus(runtime), durationMs: 0 },
+      { probe: "workspace", ok: existsSync(runtime.workspacePath), detail: runtime.workspacePath, durationMs: 0 },
+    ];
+    const checks = [...base, { probe: `${this.id}.acp.initialize`, ok: probe.ok, detail: probe.detail, durationMs: 0 }];
     return { ok: checks.every(c => c.ok), checks };
   }
   async prepare(context: AgentContextBundle, runtime: RuntimeHandle) {
     const launch = this.acp.launch(context, runtime);
-    return { ...launch, env: { ...brokerCredentials(this.cfg.credentialEnv).env, ...launch.env }, keepStdinOpen: true };
+    return { ...launch, env: { ...harnessLaunchEnv(runtime), ...launch.env }, keepStdinOpen: true };
   }
   private session(handle: SessionHandle) {
     const session = this.acpSessions.get(handle.sessionId);
@@ -121,4 +126,46 @@ export const fixtureAcpAdapter = (timing?: AcpTiming) => acpHarness({
   },
   launch: (_context, runtime) => ({ ...fixtureCommand(runtime.runtime === "docker"), env: {}, cwd: runtime.workspacePath }),
   policy: permissionRules, probe: probeFixtureAcp, timing,
+});
+
+// OpenCode v1 loads this JSON after ordinary config files. A private harness home,
+// --pure and disabled project config keep repository plugins and MCP servers out.
+const openCodeEnv = { OPENCODE_DISABLE_PROJECT_CONFIG: "true", OPENCODE_DISABLE_AUTOUPDATE: "true" };
+export async function probeOpenCodeAcp(runtime?: RuntimeHandle): Promise<AcpProbe> {
+  const at = nowIso();
+  const home = mkdtempSync(join(tmpdir(), "devstudio-acp-probe-"));
+  const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: initializeParams(false) }) + "\n";
+  try {
+    const env = { ...openCodeEnv, OPENCODE_DISABLE_MODELS_FETCH: "true", PATH: process.env.PATH, HOME: home, TMPDIR: home };
+    const probe = runtime?.runtime === "docker"
+      ? await run("docker", ["exec", "-i", "-w", "/tmp", "-e", "OPENCODE_DISABLE_PROJECT_CONFIG=true", "-e", "OPENCODE_DISABLE_MODELS_FETCH=true", runtime.runtimeId,
+          "opencode", "acp", "--pure"], { timeoutMs: 10_000, input })
+      : await run("opencode", ["acp", "--pure"], { cwd: home, env, timeoutMs: 10_000, input });
+    if (probe.code) return { ok: false, at, detail: "opencode acp --pure did not answer initialize" };
+    const response = object(JSON.parse(probe.stdout));
+    if (response.id !== 1 || response.jsonrpc !== "2.0") throw Error("Invalid ACP initialize response");
+    const info = handshakeInfo(object(response.result));
+    const version = info.agentInfo?.version;
+    if (!version) throw Error("OpenCode ACP reported no agent version");
+    return { ok: true, version, at, detail: `ACP v1 · OpenCode ${version}` };
+  } catch { return { ok: false, at, detail: "OpenCode did not return a compatible ACP v1 initialize response" }; }
+  finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+export const openCodeAcpAdapter = () => acpHarness({
+  cli: { ...openCodeCliConfig, capabilities: { ...openCodeCliConfig.capabilities, integration: { preferred: "opencode.acp", fallback: null },
+    eventTransport: "ACP v1 (stdio JSON-RPC)", permissions: "Studio policy and one-time approvals", limitations: [],
+    supports: { ...openCodeCliConfig.capabilities.supports, approvals: true, steer: true } } },
+  launch(context, runtime) {
+    const model = openCodeModel(context);
+    const config = { ...(model && { model }), permission: { "*": "ask", external_directory: "deny", webfetch: "deny", websearch: "deny", task: "deny" } };
+    return { command: "opencode", args: ["acp", "--pure"], cwd: runtime.workspacePath, env: { ...openCodeEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) } };
+  },
+  probe: probeOpenCodeAcp,
+  policy(runtime, context) {
+    const rules = permissionRules(runtime, context);
+    // OpenCode reports canonical paths. macOS often gives the runner /var rather than /private/var.
+    if (runtime.runtime === "native") rules.cwd = realpathSync(runtime.workspacePath);
+    return rules;
+  },
 });

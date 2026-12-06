@@ -1,5 +1,5 @@
 import { credentialGuard } from "../../../adapters/harness-common/credentials.ts";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,7 +8,7 @@ import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
 import { checkedGit, git, STAGE_ALL } from "../../../packages/common/fsutil.ts";
 import { digestOf } from "../../../packages/common/canonical.ts";
 import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
-import { createHarnessRegistry, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
+import { isAcpIntegration, createHarnessRegistry, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { importWorkspace, checkPatch, readRemoteReport } from "../../../packages/runner-transport/workspace.ts";
@@ -86,7 +86,7 @@ export class RunnerWorker {
         handle = await this.adapter.provision(plan, dir, options);
         if (generation !== this.generation || this.closed || Date.now() > job.deadline) throw new Error("provisioning no longer belongs to an active controller");
         this.instances.set(job.runtimeId, { dir, adapter: this.adapter, handle, baseline: source.head, lines: [], bytes: 0, enforced: false });
-        return { workdir: handle.runtime === "docker" ? "/workspace" : dir, imageId: handle.imageId, serviceImageIds: handle.serviceImageIds, bindings: handle.bindings };
+        return { workdir: handle.runtime === "docker" ? "/workspace" : realpathSync(dir), imageId: handle.imageId, serviceImageIds: handle.serviceImageIds, bindings: handle.bindings };
       } catch (error) {
         if (handle) await this.adapter.release(handle).catch(() => {});
         rmSync(dir, { recursive: true, force: true });
@@ -136,7 +136,7 @@ export class RunnerWorker {
           const harness = resolveHarnessAdapter(this.harnesses, id, mode);
           const preflight = await harness.preflight({ leaseId: "-" } as EnvironmentLease, handle);
           const auth = harness.authStatus(handle);
-          const interactive = mode === "codex.app-server" || mode === "fixture.acp";
+          const interactive = mode === "codex.app-server" || isAcpIntegration(mode);
           if (interactive && !adapter.writeInput) throw new Error(`${mode} requires a duplex runtime`);
           if (auth.ok && preflight.ok) inst.negotiation.accepted = { harness, interactive };
           return { auth, version: probe.version, preflight, integrationId: mode, interactive };

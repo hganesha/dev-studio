@@ -7,10 +7,11 @@ license: Apache-2.0
 references: [references/examples.md]
 scripts: []
 bindingPolicy: brief-fallback-allowed
-# Codex App Server review/start (native-workflow) is wave 2: it needs App Server changes in chunk A's files.
+# review/start is certified from Codex 0.173.0. Older installs keep the approved task brief.
 bindings:
   - { harness: claude, integrationId: claude.cli, kind: skill-file, invocation: discovery, requiredTools: [Read, Grep, Glob] }
   - { harness: fixture, integrationId: fixture.cli, kind: skill-file, invocation: discovery }
+  - { harness: codex, integrationId: codex.app-server, kind: native-workflow, invocation: rpc }
   - { harness: codex, integrationId: codex.app-server, kind: task-brief }
   - { harness: codex, integrationId: codex.exec, kind: task-brief }
   - { harness: opencode, integrationId: opencode.cli, kind: task-brief }

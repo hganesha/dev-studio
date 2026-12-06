@@ -1,7 +1,7 @@
 import { digestOf } from "../common/canonical.ts";
 import type { HarnessId, WorkPackage, SkillBinding, SkillBindingCandidate, SkillBindingPolicy, SkillBundle, SkillEvidence, SkillLockEntry, SkillSpec, HarnessIntegrationId } from "../contracts/index.ts";
 import { BundleError, loadBundle, snapshotFor, type LoadedBundle, type SnapshotStore } from "./bundles.ts";
-import { discoveryPath, discoveryVersionGap } from "./discovery.ts";
+import { CODEX_BINDING_VERSION, discoveryPath, discoveryVersionGap, supportsCodexBindings } from "./discovery.ts";
 
 export const BINDING_POLICIES: SkillBindingPolicy[] = ["native-required", "brief-fallback-allowed"];
 export const DEFAULT_BINDING_POLICY: SkillBindingPolicy = "brief-fallback-allowed";
@@ -40,6 +40,7 @@ export interface ResolveInput {
   runner?: { runnerId: string; remote: boolean; runtime: string };
   /** wave2-B4: the harness version discovery reported; integrations with a minimum version need it */
   harnessVersion?: string;
+  readOnlyReview?: boolean;
 }
 
 /**
@@ -62,7 +63,19 @@ export function resolveSkill(i: ResolveInput): SkillEvidence["resolution"] {
     const add = (outcome: SkillBindingCandidate["outcome"], reason: string) => candidates.push({ binding: b, outcome, reason });
     if (b.harness !== i.harness) { add("unavailable", `for ${b.harness}; this attempt runs ${i.harness}`); continue; }
     if (b.integrationId !== i.integrationId) { add("unavailable", `needs ${b.integrationId}; this attempt uses ${i.integrationId}`); continue; }
-    if (b.kind === "native-workflow") { add("unavailable", "native workflow bindings are not wired on today's transports (wave 2)"); continue; }
+    if (b.kind === "native-workflow") {
+      if (b.integrationId !== "codex.app-server" || i.entry.id !== "review.code" || b.invocation !== "rpc" || !i.readOnlyReview) {
+        add("unavailable", "review/start requires a read-only review.code work package on Codex App Server");
+      } else if (!supportsCodexBindings(i.harnessVersion)) {
+        add("unavailable", `review/start requires Codex ${CODEX_BINDING_VERSION} or newer`);
+      } else if (i.bundle.proposedBehaviour.length || native) {
+        add("unavailable", "another native binding was selected or bundle behaviour has not been approved");
+      } else {
+        native = b;
+        add("chosen", "approved review.code binding to Codex review/start");
+      }
+      continue;
+    }
     if (b.kind === "task-brief") {
       if (approvedBrief || native) add("unavailable", "not needed: another binding was chosen");
       else approvedBrief = b;

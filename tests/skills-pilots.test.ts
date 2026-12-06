@@ -70,9 +70,9 @@ test("both pilot bundles load, validate with no proposed behaviour, and bind ski
     assert.ok(skillMd.split("\n").length < 150, `${id} SKILL.md stays concise`);
     assert.deepEqual(bundle.bindings.map(b => [b.integrationId, b.kind, b.stagedPath ?? null]), [
       ["claude.cli", "skill-file", `.claude/skills/${id}`], ["fixture.cli", "skill-file", `.claude/skills/${id}`],
+      ...(skillId === "review.code" ? [["codex.app-server", "native-workflow", null]] : []),
       ["codex.app-server", "task-brief", null], ["codex.exec", "task-brief", null], ["opencode.cli", "task-brief", null], ["pi.cli", "task-brief", null],
     ]);
-    assert.ok(!bundle.bindings.some(b => b.kind === "native-workflow"), "Codex review/start is wave 2");
   }
   assert.deepEqual(loadBundle("review-code").bundle.files.map(f => f.path), ["SKILL.md", "references/examples.md"]);
 });

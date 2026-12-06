@@ -3,7 +3,7 @@ import {
   type EffectiveSetting, type ExecutionAttempt, type HarnessId, type HarnessIntegrationId, type HarnessIntegrationSettings, type HarnessSettings,
   type RunnerRegistration, type SettingLock, type SettingScope, type SteeringMode,
 } from "../../../packages/contracts/index.ts";
-import { integrationChoice } from "../../../adapters/harness-common/registry.ts";
+import { integrationChoice, ACP_VERIFIED_HARNESSES } from "../../../adapters/harness-common/registry.ts";
 
 /**
  * Wave 2, track B3: each harness's integration and protocol as a scoped setting (`harnessIntegrations`), and the steering
@@ -11,11 +11,7 @@ import { integrationChoice } from "../../../adapters/harness-common/registry.ts"
  */
 
 export const HARNESS_IDS: readonly HarnessId[] = ["codex", "claude", "opencode", "pi", "fixture"];
-/**
- * Harnesses whose ACP integration passed the parity check, so `protocol: "acp"` or `"auto"` may use it.
- * TODO(wave2-merge): read chunk A's exported ACP verified list from adapters/harness-common/registry.ts instead.
- */
-export const ACP_VERIFIED_HARNESSES: readonly HarnessId[] = ["fixture"];
+export { ACP_VERIFIED_HARNESSES };
 const PROTOCOLS = ["cli", "acp", "auto"] as const;
 
 /** The integrations that belong to a harness, in the order the shipped labels list them. */
@@ -97,7 +93,6 @@ export type IntegrationPreflight = { runnerId: string; available: boolean; probe
  * same `integrationChoice` the engine uses at dispatch, without operator environment overrides.
  */
 export function preflightChoice(harness: HarnessId, settings: HarnessSettings, runners: RunnerRegistration[]): IntegrationPreflight[] {
-  // TODO(wave2-merge): chunk A's verified list may admit more harnesses than registry.ts's fixture-only check does today.
   if (settings.protocol === "acp" && settings.integration === "auto" && !ACP_VERIFIED_HARNESSES.includes(harness)) {
     return runners.map(r => ({ runnerId: r.runnerId, available: false, probed: true, reason: `ACP is not verified for ${harness} yet. Choose CLI or Automatic.` }));
   }

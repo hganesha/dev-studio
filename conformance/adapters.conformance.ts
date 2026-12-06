@@ -92,3 +92,15 @@ test("harness:fixture@acp implements the harness contract and negotiates ACP v1"
   assert.equal(caps.supports.steer, true);
   assert.equal(caps.surfaces.mcp.attached, false);
 });
+
+test("harness:opencode@acp negotiates the installed agent without a model turn", async t => {
+  if (!(await harnesses.opencode.discover()).available) return t.skip("OpenCode executable unavailable on this runner");
+  const { openCodeAcpAdapter } = await import("../adapters/harness-acp/adapter.ts");
+  const adapter = openCodeAcpAdapter();
+  const caps = await adapter.discover();
+  assert.equal(caps.available, true, caps.unsupportedReason);
+  assert.equal(caps.integration.active, "opencode.acp");
+  assert.equal(caps.surfaces.acp.probe?.ok, true);
+  assert.equal(caps.surfaces.mcp.attached, false);
+  assert.equal(caps.supports.approvals, true);
+});

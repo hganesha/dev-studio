@@ -1,6 +1,11 @@
-import { credentialGuard } from "../../adapters/harness-common/credentials.ts";
+import { attachClaudeTools } from "../../adapters/harness-claude/index.ts"; // wave2-A
+import { compileToolManifest } from "../studio-tools/registry.ts";
+import { openStudioTools } from "../studio-tools/broker.ts";
+import { CodexSkillBindings } from "../../adapters/harness-codex/bindings.ts"; // wave2-A
+import { supportsCodexBindings } from "../skills/discovery.ts"; // wave2-A
+import { credentialGuard, launchSecrets, protectLaunchValues } from "../../adapters/harness-common/credentials.ts";
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
-import { resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
+import { isAcpIntegration, resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
 import { AGENT_CANCELLED_TURN } from "../../adapters/harness-common/base.ts";
 import { probeHarnessIntegrations } from "../runner-transport/integration-probes.ts";
 import { PullRuntimeAdapter } from "../../adapters/runtime-remote/transport.ts";
@@ -42,7 +47,7 @@ import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from "../skills/index.ts"; // wave1-B3
 
-interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
+interface Live { toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
 export interface EngineDeps {
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
@@ -137,6 +142,8 @@ export class WorkflowEngine {
     const ex: ExecutionAttempt = { executionId, attempt, workPackageId: wpId, planId, initiativeId: plan.initiativeId, harness, state: "Requested", idempotencyKey: idem, startedAt: nowIso(), steering: [], checkpointRef: opts.checkpointId, queuedSteering: prior.at(-1)?.queuedSteering?.slice(),
       dispatchOptions: { runnerId: opts.runnerId, approvals: opts.approvals, network: opts.network, ...(opts.tier && { tier: opts.tier }),
         ...(opts.brief && { briefRevision: opts.brief.revision, ...(opts.brief.variant && { briefVariant: opts.brief.variant }) }) } };
+    // wave2-A: even attempts that stop before placement have an empty manifest.
+    ex.tools = { manifestDigest: compileToolManifest(plan, wpId, executionId, null, null).digest, attached: [], invocations: [] };
     if (opts.tier && !isComplexity(opts.tier)) throw new Error(`unknown model tier ${opts.tier}`);
     this.d.store.mutate((s) => { s.idempotency[idem] = executionId; s.executions[executionId] = ex; });
     if (cur === "Planned") this.wpTo(planId, wpId, "Ready", "dependencies satisfied");
@@ -149,9 +156,15 @@ export class WorkflowEngine {
   private async fail(ex: ExecutionAttempt, plan: ExecutionPlan, error: string, wpState: WorkPackageState = "Failed") {
     const live = this.live.get(ex.executionId);
     const env = ex.environmentId ? this.d.store.state.environments[ex.environmentId] : undefined;
+    // wave2-A: an unmet required binding is a pre-turn blocker.
+    if (error.startsWith("skill binding blocked: ") || error.startsWith("Studio tool preflight failed")) {
+      this.d.store.mutate(() => { ex.blocked = { reasons: [error] }; });
+      wpState = "Blocked";
+    }
     if (live?.cancelled) wpState = "Cancelled";
     if (env && !["Released", "Failed", "Releasing", "Blocked"].includes(env.state)) { try { this.envTo(env, "Failed", error); } catch { /* */ } }
     if (env?.state === "Failed") { this.envTo(env, "Releasing"); if (live?.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined); this.envTo(env, "Released"); this.emit("environment.released", ex); }
+    await live?.toolChannel?.close(); // wave2-A
     if (live?.lease) this.d.leases.release(live.lease.leaseId);
     live?.timers.forEach(clearTimeout);
     if (!EXEC_TERMINAL.includes(ex.state)) this.exTo(ex, live?.cancelled ? "Cancelled" : "Failed", { error });
@@ -335,12 +348,19 @@ export class WorkflowEngine {
       if (!lockDigestHolds(entry)) throw new Error(`approved skill digest mismatch: ${entry.id}`);
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
-    // the runner's integration is negotiated at readiness (wave1-A); resolve against the predicted one and retarget below
+    // The executing runner can provide a different integration or binary version.
     const discovered = hasBundledSkills(wp) ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
-    const skills = discovered
+    let skills = discovered
       ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered.integration.active), this.d.artifacts) : undefined;
     if (skills) skills.harnessVersion = discovered!.version; // wave2-B4
-    if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve())) return;
+    // wave2-A: fail impossible locks before provisioning. A different protocol or worker version
+    // can still supply a binding for this harness, so resolve those after negotiation.
+    if (skills) {
+      skills.resolve();
+      const impossible = skills.evidence().filter(e => e.resolution.route === "blocked" &&
+        !e.resolution.candidates.some(c => c.binding.harness === ex.harness && c.binding.kind !== "task-brief"));
+      if (impossible.length && this.skillsBlocked(ex, plan, skills, impossible.map(e => e.resolution.blockedReason!))) return;
+    }
     const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
     wp = this.withModelTier(ex, wp, opts, pinned);
     // wave2-B2: a revoked or missing model connection stops the attempt here, before anything is provisioned
@@ -423,21 +443,20 @@ export class WorkflowEngine {
     const placedIn = environmentFor(Object.values(s.settings?.environments ?? {}), landed, poolId);
     this.d.store.mutate(() => { ex.placement = { runnerId: pp.runnerId, runtime: landed, ...(poolId && { poolId }), ...(placedIn && { environmentId: placedIn.id }) }; });
     wp = this.withModelTier(ex, wp, opts, pinned, ex.placement);
-    // wave1-B3: resolve again now that the runner is known (a staged skill cannot travel to a remote runner today)
-    if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve({ runnerId: pp.runnerId, remote: !!remote, runtime: landed }), env)) return;
-
     // 2 ── provision + hydrate
     this.envTo(env, "Provisioning");
+    // wave2-A: a missing relay is known from placement, even before an image or worker is provisioned.
+    if (landed !== "native" && wp.spec.toolGrants?.some(g => g.required !== false)) {
+      const unrelayed = compileToolManifest(plan, wp.metadata.id, ex.executionId, null, landed);
+      this.d.store.mutate(() => {
+        ex.tools!.manifestDigest = unrelayed.digest;
+        ex.blocked = { reasons: [...unrelayed.blockedReasons] };
+      });
+      await this.fail(ex, plan, unrelayed.blockedReasons.join("; "), "Blocked");
+      return;
+    }
     const ws = await this.d.workspaces.create(repo, snapshot, ex.executionId, "clone");
     this.d.store.mutate(() => { ex.workspaceId = ws.workspaceId; });
-    // wave1-B3: stage approved bundles from their digests into the harness discovery path, outside every change
-    if (skills) {
-      const staging = skills.stage(ws.path, pp.runtime);
-      await this.d.workspaces.excludeStaged(ws, staging.staged);
-      if (staging.staged.length) this.emit("skill.staged", ex, { paths: staging.staged });
-      if (this.skillsBlocked(ex, plan, skills, staging.blocked, env)) return;
-    }
-
     if (checkpoint?.currentDiff && wp.spec.output !== "report") {
       const r = await this.d.workspaces.applyPatch(ws, checkpoint.currentDiff);
       this.emit("agent.checkpoint.created", ex, { restored: opts.checkpointId, ...r });
@@ -452,39 +471,10 @@ export class WorkflowEngine {
     });
     this.emit("environment.provisioned", ex, { runtimeId: runtime.runtimeId, imageId: runtime.imageId, workspace: ws.workspaceId, strategy: ws.strategy });
     this.envTo(env, "Hydrating");
-    const policyRef = compiled.policy.id;
-    const compiledContext = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
-    const contextRef = compiledContext.ref;
-    // The brief is rendered once, here (docs/prompt-plan.md §3.4). A retry or a resume continues an earlier attempt, so it
-    // keeps that attempt's prompt revisions; a fresh dispatch takes the brief variant chosen for it, or the active revisions.
-    const continues = checkpoint ? s.executions[checkpoint.executionId] : undefined;
-    const chosen = ex.dispatchOptions?.briefRevision;
-    const pins = continues?.promptRefs ?? (chosen !== undefined ? [{ id: "dispatch.task-brief", revision: chosen }] : undefined);
-    const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins,
-      bindings: runtime.bindings, retry: this.retryNote(continues), extraNote: skills?.note() /* wave1-B3 */ });
-    const bundle = { ...compiledContext.bundle, renderedBrief };
-    const briefRef = this.d.artifacts.put(renderedBrief.text, "text/markdown").uri;
-    this.d.store.mutate(() => { ex.promptRefs = renderedBrief.promptRefs; ex.briefRef = briefRef; });
     // enforce the security boundary BEFORE any repository-controlled code or harness runs (§19)
     const enforcement = await runtimeAdapter.enforce(runtime, { network: compiled.logicalPlan!.security.network, allowPaths: [ws.path], denyPaths: [repo.path], privileged: false, cpu: pp.resources.cpu, memoryGB: pp.resources.memoryGB });
     const enfRef = this.d.artifacts.putJson(enforcement);
-    const instructionFiles: Record<string, string> = { "TASK.md": renderedBrief.text };
-    if (bundle.repositoryKnowledge) {
-      const summary = this.d.artifacts.get(bundle.repositoryKnowledge.summaryRef);
-      if (!summary) throw new Error("approved repository knowledge summary is unavailable");
-      instructionFiles["repository-knowledge.json"] = summary.toString("utf8");
-    }
-    for (const ref of bundle.dependencyArtifactRefs) {
-      const input = this.d.artifacts.get(ref);
-      if (!input) throw new Error(`approved dependency artifact is unavailable: ${ref}`);
-      instructionFiles[`dependency-${ref.split("/").at(-1)}.json`] = input.toString("utf8");
-    }
-    await runtimeAdapter.hydrate(runtime, { contextBundle: bundle, instructionFiles });
-    this.emit("environment.hydrated", ex, { contextRef, briefRef, promptRefs: renderedBrief.promptRefs, enforcement: enforcement.boundary, unsupported: enforcement.unsupported },
-      { artifactRefs: [contextRef, briefRef, enfRef.uri] });
-
-    // 3 ── readiness
-    this.envTo(env, "Verifying");
+    // wave2-A: negotiate against the executing runtime before resolving and staging approved skills.
     // wave1-A: freeze the actual version and rendered context before the worker accepts the job.
     const probes = remote ? await remote.probeIntegrations(runtime, ex.harness) :
       await probeHarnessIntegrations(this.d.harnesses, ex.harness, runtime);
@@ -508,15 +498,65 @@ export class WorkflowEngine {
     }
     if (setting) this.d.store.mutate(() => { ex.integrationSetting = setting; });
     let selected: ReturnType<typeof selectIntegration>;
-    try { selected = selectIntegration(ex.harness, settings, probes, digestOf(bundle)); }
+    try { selected = selectIntegration(ex.harness, settings, probes, ""); }
     catch (error) { throw new Error(`integration preflight failed for ${ex.harness}: ${error instanceof Error ? error.message : String(error)}`); }
-    const { descriptor, integration, available } = selected;
+    const { integration, available } = selected;
     // an operator's DEVSTUDIO_HARNESS_INTEGRATION override wins over every setting: then no scope or profile chose it
     const overridden = setting && integration.requested !== (settings?.integration ?? "auto");
     this.d.store.mutate(() => { ex.integration = integration; if (overridden) delete ex.integrationSetting; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
-    // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
-    if (skills && this.skillsBlocked(ex, plan, skills, skills.retarget(descriptor.integrationId), env)) return;
+    // wave2-A: an approved tool requiring an unavailable relay blocks before any model turn.
+    const manifest = compileToolManifest(plan, wp.metadata.id, ex.executionId, integration.id, landed);
+    this.d.store.mutate(() => { ex.tools!.manifestDigest = manifest.digest; });
+    if (manifest.blockedReasons.length) {
+      this.d.store.mutate(() => { ex.blocked = { reasons: [...manifest.blockedReasons] }; });
+      await this.fail(ex, plan, manifest.blockedReasons.join("; "), "Blocked");
+      return;
+    }
+    if (skills) {
+      skills = SkillAttempt.for(wp, ex.harness, integration.id, this.d.artifacts)!;
+      skills.harnessVersion = integration.binaryVersion;
+      if (this.skillsBlocked(ex, plan, skills, skills.resolve({ runnerId: pp.runnerId, remote: !!remote, runtime: landed }), env)) return;
+      const staging = skills.stage(ws.path, pp.runtime);
+      await this.d.workspaces.excludeStaged(ws, staging.staged);
+      if (staging.staged.length) this.emit("skill.staged", ex, { paths: staging.staged });
+      if (this.skillsBlocked(ex, plan, skills, staging.blocked, env)) return;
+    }
+
+    const policyRef = compiled.policy.id;
+    const compiledContext = compileContext({ wp, plan, profile, layout: sharedMembers?.map(m => ({ dir: m.dir, repository: m.name, access: m.access })), snapshotRef: snapshot.id, commit: snapshot.commitSha, artifacts: this.d.artifacts, policyRef, checkpointRef: opts.checkpointId, dependencyInputs, steering: ex.queuedSteering?.slice() });
+    const contextRef = compiledContext.ref;
+    // The brief is rendered once, here (docs/prompt-plan.md §3.4). A retry or a resume continues an earlier attempt, so it
+    // keeps that attempt's prompt revisions; a fresh dispatch takes the brief variant chosen for it, or the active revisions.
+    const continues = checkpoint ? s.executions[checkpoint.executionId] : undefined;
+    const chosen = ex.dispatchOptions?.briefRevision;
+    const pins = continues?.promptRefs ?? (chosen !== undefined ? [{ id: "dispatch.task-brief", revision: chosen }] : undefined);
+    const toolNote = manifest.tools.length
+      ? "\n## Studio tools\n" + manifest.tools.map(tool => `- ${tool.id}: ${tool.description}`).join("\n") + "\n" : "";
+    const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins,
+      bindings: runtime.bindings, retry: this.retryNote(continues), extraNote: [skills?.note(), toolNote].join("") || undefined });
+    const bundle = { ...compiledContext.bundle, renderedBrief };
+    // wave2-A: bind the negotiated descriptor to the final rendered context.
+    const descriptor = Object.freeze({ ...selected.descriptor, contextDigest: digestOf(bundle) });
+    const briefRef = this.d.artifacts.put(renderedBrief.text, "text/markdown").uri;
+    this.d.store.mutate(() => { ex.promptRefs = renderedBrief.promptRefs; ex.briefRef = briefRef; });
+    const instructionFiles: Record<string, string> = { "TASK.md": renderedBrief.text };
+    if (bundle.repositoryKnowledge) {
+      const summary = this.d.artifacts.get(bundle.repositoryKnowledge.summaryRef);
+      if (!summary) throw new Error("approved repository knowledge summary is unavailable");
+      instructionFiles["repository-knowledge.json"] = summary.toString("utf8");
+    }
+    for (const ref of bundle.dependencyArtifactRefs) {
+      const input = this.d.artifacts.get(ref);
+      if (!input) throw new Error(`approved dependency artifact is unavailable: ${ref}`);
+      instructionFiles[`dependency-${ref.split("/").at(-1)}.json`] = input.toString("utf8");
+    }
+    await runtimeAdapter.hydrate(runtime, { contextBundle: bundle, instructionFiles });
+    this.emit("environment.hydrated", ex, { contextRef, briefRef, promptRefs: renderedBrief.promptRefs, enforcement: enforcement.boundary, unsupported: enforcement.unsupported },
+      { artifactRefs: [contextRef, briefRef, enfRef.uri] });
+
+    // 3 ── readiness
+    this.envTo(env, "Verifying");
     const harness = live.harness = resolveHarnessAdapter(this.d.harnesses, ex.harness, descriptor.integrationId);
     const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor);
     const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);
@@ -562,11 +602,36 @@ export class WorkflowEngine {
     const launch = remote ? { command: "", args: [], env: {}, cwd: ws.path, keepStdinOpen: runnerPreflight?.interactive,
       remoteHarness: { harness: ex.harness, context: bundle, launchDescriptor: descriptor } } :
       await harness.prepare(bundle, runtime);
+    // wave2-A: the private server configuration is local launch state, outside the hydrated context.
+    if (manifest.tools.length) {
+      const channel = live.toolChannel = await openStudioTools({ manifest, plan, execution: ex, lease, leases: this.d.leases,
+        artifacts: this.d.artifacts, knownSecrets: () => launchSecrets(runtime), isActive: () => this.live.get(ex.executionId) === live && !live.cancelled &&
+          this.d.store.state.plans[plan.id] === plan && this.d.store.state.executions[ex.executionId] === ex &&
+          ["Provisioning", "Running"].includes(ex.state),
+        onInvocation: invocation => {
+          this.d.store.mutate(() => { ex.tools!.invocations.push(invocation); });
+          this.emit("agent.tool.completed", ex, { ...invocation });
+        } }).catch(() => { throw new Error("Studio tool preflight failed to establish the approved catalog"); });
+      protectLaunchValues(runtime, [channel.configPath, ...Object.values(channel.config.env), ...channel.config.args]);
+      if (integration.id === "fixture.cli") launch.args.push("--studio-mcp-config", channel.configPath);
+      else if (integration.id === "claude.cli") attachClaudeTools(launch, channel.configPath, manifest.tools);
+    }
     if (live.cancelled) throw new Error("execution cancelled before launch");
     this.envTo(env, "Running");
     const t0 = Date.now();
-    const session = await harness.start({ execution: request, context: bundle, launch, runtime }, runtimeAdapter);
+    // wave2-A: only the local ACP controller holds the session gate. Keep it out of the serialized job.
+    const acpSkills = skills && isAcpIntegration(integration.id)
+      ? skills.acpCommands(ws.path, () => this.d.store.mutate(() => { ex.skillEvidence = skills!.evidence(); })) : undefined;
+    // wave2-A: the controller drives Codex RPC, even for runner-hosted sessions.
+    const codexSkills = skills && descriptor.integrationId === "codex.app-server" && supportsCodexBindings(descriptor.expectedVersion)
+      ? new CodexSkillBindings(skills, ws.path, () => this.d.store.mutate(() => { ex.skillEvidence = skills!.evidence(); })) : undefined;
+    const startRequest = { execution: request, context: bundle, launch, runtime, acpSkills, codexSkills, studioMcpProbe: live.toolChannel?.probe };
+    const session = await harness.start(startRequest, runtimeAdapter);
     live.session = session;
+    if (live.toolChannel) this.d.store.mutate(() => {
+      ex.tools!.attached.push({ server: "studio", transport: "stdio", probe: live.toolChannel!.probe });
+    });
+
     if (bundle.steering?.length) this.d.store.mutate(() => { ex.queuedSteering = ex.queuedSteering?.slice(bundle.steering!.length); });
     this.exTo(ex, "Running", { sessionId: session.sessionId, interactive: session.interactive, pid: session.pid });
     const tierNote = ex.modelTier ? ` · ${ex.modelTier.tier} tier, model ${ex.modelTier.model ?? "default"}${ex.modelTier.effort ? `, effort ${ex.modelTier.effort}` : ""}` : "";
@@ -592,7 +657,8 @@ export class WorkflowEngine {
       // wave1-A: ACP metadata belongs to this session and carries child attribution through the ledger.
       const data = e.data as { sessionId?: string; availableCommands?: NonNullable<ExecutionAttempt["availableCommands"]>[string];
         acpUsage?: ExecutionEvidence["acpUsage"]; agentInfo?: NonNullable<ExecutionAttempt["integration"]>["agentInfo"]; protocolVersion?: number } | undefined;
-      if (descriptor.integrationId === "fixture.acp") {
+      // wave2-A: retain session metadata and command inventory for every ACP integration.
+      if (isAcpIntegration(descriptor.integrationId)) {
         if (data?.acpUsage && (e.type === "completed" || e.type === "error")) acpUsage = data.acpUsage;
         if (e.type === "session.started") this.d.store.mutate(() => {
           Object.assign(integration, { protocolVersion: data?.protocolVersion, agentInfo: data?.agentInfo });
@@ -602,7 +668,7 @@ export class WorkflowEngine {
           this.d.store.mutate(() => { ex.availableCommands = { ...ex.availableCommands, [sessionId]: availableCommands }; });
         }
       }
-      const metadata = descriptor.integrationId === "fixture.acp" || e.type === "session.started" ? { data: e.data } : {};
+      const metadata = isAcpIntegration(descriptor.integrationId) || e.type === "session.started" ? { data: e.data } : {};
       if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "approval.requested") this.emit("agent.approval.requested", ex, e, { actor });
@@ -816,6 +882,7 @@ export class WorkflowEngine {
     live.timers.forEach(clearTimeout);
     if (["Running", "Checkpointing", "Failed", "Leased", "Ready"].includes(env.state)) this.envTo(env, "Releasing");
     if (live.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
+    await live.toolChannel?.close(); // wave2-A
     if (live.lease) this.d.leases.release(live.lease.leaseId);
     if (env.state === "Releasing") this.envTo(env, "Released");
     this.emit("environment.released", ex, { workspaceRetained: ex.workspaceId });

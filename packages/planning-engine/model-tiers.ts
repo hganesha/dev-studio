@@ -18,14 +18,13 @@ export const DEFAULT_MODEL_TIERS: Record<HarnessId, Record<ComplexityLevel, Mode
 
 /**
  * What each harness's command line accepts, checked against `--help`: `claude --model --effort`, `pi --model --thinking`,
- * `codex exec --model -c model_reasoning_effort=…` (and the same config keys for `codex app-server`). OpenCode is not
- * wired, so it ignores the tier and the run records that.
+ * `codex exec --model -c model_reasoning_effort=…` (and the same config keys for `codex app-server`). OpenCode accepts a provider/model on its CLI and through the ACP launch configuration.
  */
 export const TIER_SUPPORT: Record<HarnessId, { model: boolean; efforts: readonly string[] }> = {
   claude: { model: true, efforts: ["low", "medium", "high", "xhigh", "max"] },
   pi: { model: true, efforts: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
   codex: { model: true, efforts: ["minimal", "low", "medium", "high", "xhigh"] },
-  opencode: { model: false, efforts: [] },
+  opencode: { model: true, efforts: [] },
   fixture: { model: true, efforts: ["low", "medium", "high"] },
 };
 
