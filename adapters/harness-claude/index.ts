@@ -1,5 +1,5 @@
 import { credentialVariables } from "../harness-common/credentials.ts";
-import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
+import { CliHarnessAdapter, type CliHarnessConfig, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentContextBundle, AgentEvent, RuntimeHandle, LaunchSpec, ToolDefinition } from "../../packages/contracts/index.ts";
 
@@ -52,18 +52,25 @@ export function claudeTierArgs(context?: AgentContextBundle): string[] {
 }
 
 /** Claude exposes MCP punctuation as underscores in its tool permission identifiers. */
+export function claudeStudioToolNames(tools: readonly ToolDefinition[]) {
+  return tools.map(tool => {
+    if (!/^[a-zA-Z0-9_.-]+$/.test(tool.mcpName)) throw Error("Invalid Studio tool name for Claude permissions");
+    return "mcp__studio__" + tool.mcpName.replaceAll(".", "_");
+  });
+}
+
 export function attachClaudeTools(launch: LaunchSpec, configPath: string, tools: readonly ToolDefinition[]) {
   const config = launch.args.indexOf("--mcp-config", 2);
   if (config < 0 || !launch.args.includes("--strict-mcp-config")) throw new Error("Claude requires strict MCP configuration");
   launch.args[config + 1] = configPath;
   const index = launch.args.indexOf("--allowedTools", 2);
-  const names = tools.map(tool => "mcp__studio__" + tool.mcpName.replaceAll(".", "_"));
+  const names = claudeStudioToolNames(tools);
   if (index >= 0) launch.args.splice(index + 1, 0, ...names);
   else launch.args.push("--allowedTools", ...names);
 }
 
 /** Claude Code adapter (HAR-03). Runs the streaming CLI (stream-json). */
-export const claudeAdapter = () => new CliHarnessAdapter({
+export const claudeCliConfig: CliHarnessConfig = {
   id: "claude", binary: "claude", versionArgs: ["--version"],
   declaredSurfaces: ["mcp", "skills", "subagents"],
   capabilities: {
@@ -85,4 +92,5 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     if (j.type === "result") return [{ type: j.is_error ? "error" : "message", at, text: `result: ${j.subtype} (${j.num_turns ?? "?"} turns)`, data: { cost: j.total_cost_usd } }];
     return [{ type: "raw", at, text: j.type, data: j }];
   },
-});
+};
+export const claudeAdapter = () => new CliHarnessAdapter(claudeCliConfig);

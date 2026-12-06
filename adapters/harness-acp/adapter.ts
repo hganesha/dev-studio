@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { fixtureSource } from "../harness-fixture/source.ts";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentContextBundle, AgentInteractionResponse, ApprovalDecision, EnvironmentLease, HarnessCapabilities, HarnessExecutionRequest,
@@ -95,7 +96,7 @@ export const acpHarness = (config: AcpHarnessConfig) => new AcpHarnessAdapter(co
 const script = resolve(ROOT, "adapters/harness-fixture/acp-agent.mjs");
 function fixtureCommand(docker: boolean) {
   // node runs inside the container. The fixture source is part of the Studio installation.
-  return docker ? { command: "node", args: ["--input-type=module", "-e", readFileSync(script, "utf8")] } : { command: process.execPath, args: [script] };
+  return docker ? { command: "node", args: ["--input-type=module", "-e", fixtureSource(script)] } : { command: process.execPath, args: [script] };
 }
 
 export async function probeFixtureAcp(runtime?: RuntimeHandle): Promise<AcpProbe> {

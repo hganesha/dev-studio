@@ -46,9 +46,17 @@ export function toolGrant(id: keyof typeof TOOL_REGISTRY) {
   return { id, version, schemaDigest, required: true };
 }
 
+// Admission also requires a live transport for non-native placements.
+const placements: readonly RuntimeKind[] = Object.freeze(["native", "docker", "remote"]);
+export const STUDIO_TOOL_ATTACHMENTS: Readonly<Partial<Record<HarnessIntegrationId, readonly RuntimeKind[]>>> = Object.freeze({
+  "fixture.cli": placements, "fixture.acp": placements, "claude.cli": placements, "claude.acp": placements,
+  "codex.app-server": placements, "codex.exec": placements,
+  "opencode.cli": placements, "opencode.acp": placements,
+});
+
 /** Only explicitly granted operations on the immutable approved plan can enter a manifest. */
 export function compileToolManifest(plan: ExecutionPlan, wpId: string, executionId: string, integrationId: HarnessIntegrationId | null,
-    runtime: RuntimeKind | null): ToolManifest {
+    runtime: RuntimeKind | null, relay?: "docker" | "runner" | "upgrade"): ToolManifest {
   const wp = plan.packages.find(w => w.metadata.id === wpId);
   if (!wp) throw new Error("unknown work package for tool manifest");
   const grants = wp.spec.toolGrants ?? [];
@@ -64,8 +72,9 @@ export function compileToolManifest(plan: ExecutionPlan, wpId: string, execution
       if (!def) reason = `Required Studio tool ${String(grant.id).slice(0, 80)} is missing from the registry`;
       else if (grant.version !== def.version || grant.schemaDigest !== undefined && grant.schemaDigest !== def.schemaDigest) {
         reason = `Studio tool version or schema mismatch for ${def.id}`;
-      } else if (runtime !== "native") reason = `Required Studio tool ${def.id} has no relay on the ${runtime ?? "chosen"} runtime`;
-      else if (integrationId !== "fixture.cli" && integrationId !== "claude.cli") reason = `Required Studio tool ${def.id} cannot attach to ${integrationId ?? "this integration"}`;
+      } else if (runtime === "remote" && relay === "upgrade") reason = `Required Studio tool ${def.id} has no relay on the remote runtime; upgrade the runner to use Studio tools`;
+      else if (!runtime || runtime === "docker" && relay !== "docker" || runtime === "remote" && relay !== "runner") reason = `Required Studio tool ${def.id} has no relay on the ${runtime ?? "chosen"} runtime`;
+      else if (!integrationId || !STUDIO_TOOL_ATTACHMENTS[integrationId]?.includes(runtime)) reason = `Required Studio tool ${def.id} cannot attach to ${integrationId ?? "this integration"}`;
       if (reason) {
         if (grant.required !== false && !blockedReasons.includes(reason)) blockedReasons.push(reason);
       } else if (def && !tools.includes(def)) tools.push(def);

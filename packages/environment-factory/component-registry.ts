@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import YAML from "yaml";
+import { bridgeInstall } from "../studio-tools/bridge-image.ts";
 import { ROOT, DATA_DIR, readJson, writeJsonAtomic } from "../common/fsutil.ts";
 import { digestOf, sha256, nowIso } from "../common/canonical.ts";
 import { parseVersion } from "../common/semver.ts";
@@ -91,7 +92,10 @@ export class ComponentRegistry {
   recipeFor(c: EnvironmentComponent, version: string) {
     const b = c.spec.bindings;
     return {
-      docker: b.docker ? { ...b.docker, image: b.docker.image && renderTemplate(b.docker.image, version), run: (b.docker.run ?? []).map((r) => renderTemplate(r, version)) } : undefined,
+      docker: b.docker ? { ...b.docker, image: b.docker.image && renderTemplate(b.docker.image, version), run: [
+        ...(b.docker.run ?? []).map((r) => renderTemplate(r, version)),
+        ...(b.docker.layer === "harness" ? bridgeInstall : []),
+      ] } : undefined,
       native: b.native, service: b.service ? { ...b.service, image: renderTemplate(b.service.image, version) } : undefined,
     };
   }

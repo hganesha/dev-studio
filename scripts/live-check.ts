@@ -26,16 +26,22 @@ import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 
-const { values } = parseArgs({ options: { harness: { type: "string" }, protocol: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" },
+const { values } = parseArgs({ options: { harness: { type: "string" }, protocol: { type: "string" }, runtime: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" },
   "prompt-variant": { type: "string" }, "prompts-from": { type: "string" } } });
 const harness = values.harness as "claude" | "pi" | "codex" | "opencode" | undefined;
-if (!harness || !["claude", "pi", "codex", "opencode"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex|opencode> [--protocol cli|acp|auto] [--run] [--keep] [--timeout-min N] [--prompt-variant name [--prompts-from dataDir]]"); process.exit(2); }
+if (!harness || !["claude", "pi", "codex", "opencode"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex|opencode> [--protocol cli|acp|auto] [--runtime native|docker] [--run] [--keep] [--timeout-min N] [--prompt-variant name [--prompts-from dataDir]]"); process.exit(2); }
 
 const protocol = values.protocol;
 if (protocol) {
   if (!["cli", "acp", "auto"].includes(protocol)) throw Error("protocol must be cli, acp or auto");
   process.env.DEVSTUDIO_HARNESS_PROTOCOL = harness + ":" + protocol;
 }
+if (harness === "claude" && protocol === "acp") {
+  const { checkClaudeAcp } = await import("./claude-acp-check.ts");
+  await checkClaudeAcp(values.runtime ?? "native", values.run, Number(values["timeout-min"]));
+  process.exit(0);
+}
+if (values.runtime) throw Error("--runtime is only supported for Claude ACP qualification");
 if (harness === "opencode") {
   // OpenCode runs coding packages. The model planner deliberately has no OpenCode adapter.
   const { createHarnessRegistry, selectIntegration } = await import("../adapters/harness-common/registry.ts");

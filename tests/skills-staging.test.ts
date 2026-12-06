@@ -231,11 +231,11 @@ test("a negotiated integration that does not discover the staged copy falls back
   const claude = SkillAttempt.for(wp, "claude", "claude.cli", store)!;
   claude.resolve();
   claude.stage(mkdtempSync(join(root, "ws-")), "native");
-  assert.deepEqual(claude.retarget("claude.acp"), []);
+  assert.deepEqual(claude.retarget("claude.agent-sdk"), []);
   const fallback = claude.evidence()[0];
   assert.equal(fallback.resolution.route, "task-brief");
-  assert.equal(fallback.resolution.binding?.integrationId, "claude.acp");
-  assert.match(fallback.resolution.fallbackReason!, /negotiated claude\.acp, which does not discover skills staged for claude\.cli/);
+  assert.equal(fallback.resolution.binding?.integrationId, "claude.agent-sdk");
+  assert.match(fallback.resolution.fallbackReason!, /negotiated claude\.agent-sdk, which does not discover skills staged for claude\.cli/);
   assert.equal(fallback.invocation.requestedVia, "approved procedure in the task brief");
 
   // native is required: the step is blocked before the harness starts
@@ -243,8 +243,8 @@ test("a negotiated integration that does not discover the staged copy falls back
   const strict = SkillAttempt.for(required, "claude", "claude.cli", store)!;
   strict.resolve();
   strict.stage(mkdtempSync(join(root, "ws-")), "native");
-  const blocked = strict.retarget("claude.acp");
+  const blocked = strict.retarget("claude.agent-sdk");
   assert.equal(blocked.length, 1);
-  assert.match(blocked[0], /resolved for claude\.cli, but the runner negotiated claude\.acp/);
+  assert.match(blocked[0], /resolved for claude\.cli, but the runner negotiated claude\.agent-sdk/);
   assert.equal(strict.evidence()[0].resolution.route, "blocked");
 });

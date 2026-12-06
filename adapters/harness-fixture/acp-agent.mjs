@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Scripted ACP v1 peer. initialize is independent of a workspace so inventory can probe it.
+import { callStudioTools } from "./mcp-client.mjs";
 import { createInterface } from "node:readline";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
@@ -153,9 +154,14 @@ async function receive(msg) {
     if (params.protocolVersion !== 1 || caps.fs?.readTextFile || caps.fs?.writeTextFile || caps.terminal || caps.elicitation || !caps.plan) throw new Error("unexpected client capabilities");
     childrenSupported = !!caps.subagents;
     initialized = true;
-    result = { protocolVersion: 1, agentInfo: { name: "devstudio-fixture", version: "1.0.0" }, agentCapabilities: { sessionCapabilities: { close: {} } }, authMethods: [] };
+    result = { protocolVersion: 1, agentInfo: { name: "devstudio-fixture", version: "1.0.0" }, agentCapabilities: { mcpCapabilities: {}, sessionCapabilities: { close: {} } }, authMethods: [] };
   } else if (method === "session/new") {
-    if (!initialized || realpathSync(params.cwd) !== realpathSync(process.cwd()) || !Array.isArray(params.mcpServers) || params.mcpServers.length) throw new Error("invalid fixture workspace");
+    if (!initialized || realpathSync(params.cwd) !== realpathSync(process.cwd()) || !Array.isArray(params.mcpServers) || params.mcpServers.length > 1) throw new Error("invalid fixture workspace");
+    if (params.mcpServers.length) {
+      const server = params.mcpServers[0];
+      if (server.name !== "studio" || server.type || !Array.isArray(server.env)) throw new Error("unexpected MCP server");
+      await callStudioTools({ command: server.command, args: server.args, env: Object.fromEntries(server.env.map(v => [v.name, v.value])) });
+    }
     if (existsSync(".devstudio/context.json")) advertiseSkills();
     result = { sessionId: root };
   } else if (method === "session/prompt" && params.sessionId === root) {
