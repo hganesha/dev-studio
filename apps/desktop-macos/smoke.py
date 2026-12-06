@@ -78,11 +78,12 @@ class FinderLaunch:
                 "--args", "--local", "--no-browser", "--profile", self.profile]
         if self.repository:
             args += ["--repository", self.repository]
+        record = self.profile / ".controller-ready.json"
+        previous = record.read_bytes() if record.is_file() else None
         run(*args)
         try:
             self.pid = wait(self.find_pid, "the LaunchServices process")
-            record = self.profile / ".controller-ready.json"
-            wait(record.is_file, "D0 readiness")
+            wait(lambda: record.is_file() and record.read_bytes() != previous, "new D0 readiness")
             self.api = json.loads(record.read_text())["receipt"]["api"]
             # The process handle used by the AppKit supervisor must belong to this test launch.
             children = run("pgrep", "-P", str(self.pid)).split()
@@ -92,6 +93,15 @@ class FinderLaunch:
         except Exception:
             self.stop()
             raise
+
+    def interrupt_fixture(self):
+        # Only crash the two processes started by this disposable test launch.
+        assert self.find_pid() == self.pid
+        assert str(self.controller_pid) in run("pgrep", "-P", str(self.pid)).split()
+        os.kill(self.pid, signal.SIGKILL)
+        os.kill(self.controller_pid, signal.SIGKILL)
+        wait(lambda: self.find_pid() is None, "the interrupted launcher to exit")
+        self.pid = self.controller_pid = None
 
     def stop(self):
         if self.pid and self.find_pid() == self.pid:
@@ -104,7 +114,7 @@ class FinderLaunch:
                 pass
             else:
                 raise RuntimeError("The owned controller process survived launcher shutdown")
-        if (self.profile / ".controller-ready.json").exists():
+        if self.pid and (self.profile / ".controller-ready.json").exists():
             raise RuntimeError("Controller ownership survived launcher shutdown")
 
     def __exit__(self, *unused):
@@ -157,11 +167,17 @@ def smoke(initial, upgrade):
             if os.environ.get("DEVSTUDIO_RELEASE_JOURNEY") == "1":
                 qa_profile = base / "journey"
                 try:
-                    with FinderLaunch(app, qa_profile):
+                    with FinderLaunch(app, qa_profile) as installed:
                         root = Path(__file__).resolve().parents[2]
-                        subprocess.run(["node", "--import", "tsx", "scripts/desktop-journey.ts",
-                                        app / "Contents/Resources/studio", app / "Contents/Helpers/node", qa_profile],
-                                       cwd=root, check=True, timeout=360)
+                        def exercise(script, *args):
+                            subprocess.run(["node", "--import", "tsx", "scripts/" + script + ".ts",
+                                            app / "Contents/Resources/studio", app / "Contents/Helpers/node", qa_profile, *args],
+                                           cwd=root, check=True, timeout=360)
+                        exercise("desktop-journey")
+                        exercise("desktop-recovery", "cancel")
+                        installed.interrupt_fixture()
+                    with FinderLaunch(app, qa_profile):
+                        exercise("desktop-recovery", "resume")
                 finally:
                     subprocess.run(["security", "delete-generic-password", "-s", "com.devstudio.desktop.profile-key",
                                     "-a", str(qa_profile)], capture_output=True)
