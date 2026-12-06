@@ -2,7 +2,7 @@ import { DATA, waitFor } from "./helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomBytes } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -137,7 +137,9 @@ test("a separate daemon fetches a large Git history and returns an oversized pat
     resources: { cpu: 1, memoryGB: 1, diskGB: 1, profile: "standard-implementation" },
   };
   const adapter = studio.runtimes.remote as PullRuntimeAdapter;
-  const handle = await adapter.provision(plan, repo, docker ? { imageId: "node:22-bookworm-slim" } : undefined);
+  const imageId = docker ? execFileSync("docker", ["image", "inspect", "--format", "{{.Id}}", "node:22-bookworm-slim"],
+    { encoding: "utf8" }).trim() : undefined;
+  const handle = await adapter.provision(plan, repo, imageId ? { imageId } : undefined);
   try {
     await adapter.enforce(handle, { network: "restricted", allowPaths: [], denyPaths: [], privileged: false, cpu: 1, memoryGB: 1 });
     const result = await runtimeCommand(handle, 'node -e "require(\'fs\').writeFileSync(\'change.txt\', Buffer.alloc(9437184, 65))"');
