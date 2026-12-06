@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, verify, type KeyObject } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID, verify, type KeyObject } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,22 +10,28 @@ import type { Platform } from "../apps/control-plane/src/platform.ts";
 /** A signed-in admin, as the routes pass it. */
 export const ALICE = { id: "alice", role: "admin" };
 export const WEBHOOK_VALUE = "whsec_fixture_value_not_for_a_live_forge_0123";
+/** wave2-B1: what a new installation grants: delivery, plus read access to Actions, Checks and Commit statuses for CI. */
+export const FULL_PERMISSIONS = { metadata: "read", contents: "write", pull_requests: "write", actions: "read", checks: "read", statuses: "read" } as const;
+/** An installation connected before CI visibility: delivery only. */
+export const DELIVERY_ONLY = { metadata: "read", contents: "write", pull_requests: "write" } as const;
+/** The signed address GitHub redirects a job log download to (fixture). */
+export const LOG_HOST = "https://pipelines.actions.githubusercontent.com";
 
 /**
  * A Studio connected to the fixture GitHub: App 4242 with installation 77 on `acme` (widgets 101, other 102) and, elsewhere,
  * installation 78 on `intruder` (201). `open()` starts another controller on the same data directory (a restart).
  */
-export async function connectedStudio(dir: string) {
+export async function connectedStudio(dir: string, opts: { permissions?: Record<string, string>; legacyPolling?: boolean } = {}) {
   const fx = await createGitHubFixture(join(dir, "gh"));
   await fx.addRepo(101, "acme", "widgets");
   await fx.addRepo(102, "acme", "other");
   await fx.addRepo(201, "intruder", "elsewhere");
-  fx.install(77, "acme", [101, 102]);
+  fx.install(77, "acme", [101, 102], opts.permissions);
   fx.install(78, "intruder", [201]);
   const keyFile = join(mkdtempSync(join(tmpdir(), "devstudio-key-")), "secrets.key");
   const { createPlatform } = await import("../apps/control-plane/src/platform.ts");
   const open = () => createPlatform({ dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile,
-    github: { fetcher: fx.fetcher, git: fx.git, now: () => fx.clock.now } });
+    github: { fetcher: fx.fetcher, git: fx.git, now: () => fx.clock.now, legacyPolling: opts.legacyPolling } });
   const p = await open();
   const connection = await p.github.register({ appId: fx.app.id, slug: fx.app.slug, expectedOwner: "acme", privateKey: fx.key.pem, webhookSecret: WEBHOOK_VALUE }, ALICE);
   await p.github.addInstallation(connection.id, 77, ALICE);
@@ -67,7 +73,7 @@ export async function runFixtureTask(p: Platform, repositoryId: string, title = 
  */
 
 export interface FixtureRepo { id: number; owner: string; name: string; defaultBranch: string; bare: string; private?: boolean }
-export interface FixturePull { number: number; node_id: string; repoId: number; head: string; base: string; title: string; body: string; state: "open" | "closed"; draft: boolean }
+export interface FixturePull { number: number; node_id: string; repoId: number; head: string; base: string; title: string; body: string; state: "open" | "closed"; draft: boolean; updatedAt?: string; merged?: boolean }
 interface Minted { installationId: number; repoIds: number[]; permissions: Record<string, string>; expiresAt: number }
 
 export function rsaKey() {
@@ -93,6 +99,12 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const pushes: { repoId: number; args: string[] }[] = [];
   const faults: { afterPush?: boolean; lostPushReply?: boolean; failPush?: boolean; afterCreatePull?: boolean } = {};
   let nextPull = 1;
+  // wave2-B1: what GitHub reports about CI and reviews, by repository (fixture state; webhooks are built from the same objects)
+  const ci = { checkRuns: [] as any[], suites: [] as any[], statuses: [] as any[], workflowRuns: [] as any[], reviews: [] as any[], rules: new Map<string, any[]>(),
+    logs: new Map<number, string>(), logDownloads: [] as { url: string; authorization: string | null }[] };
+  const pats = new Map<string, { repoIds: number[]; permissions: Record<string, string> }>();
+  let nextId = 5000;
+  const stamp = () => new Date(clock.now).toISOString();
 
   async function addRepo(id: number, owner: string, name: string, files: Record<string, string> = { "readme.txt": "baseline" }, defaultBranch = "main") {
     const seed = join(root, "seed", String(id));
@@ -144,6 +156,12 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
 
   function tokenFor(header: string | null, repoId: number | undefined, permission: [string, "read" | "write"]) {
     const token = header?.replace(/^Bearer /, "") ?? "";
+    const pat = pats.get(token);
+    if (pat) {
+      if (repoId !== undefined && !pat.repoIds.includes(repoId)) return "repository not in token scope";
+      const level = pat.permissions[permission[0]];
+      return !level || (permission[1] === "write" && level === "read") ? `token lacks ${permission[0]}:${permission[1]}` : undefined;
+    }
     const minted = tokens.get(token);
     if (!minted || minted.expiresAt <= clock.now) return "expired or unknown token";
     const installation = installations.get(minted.installationId);
@@ -157,14 +175,23 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const json = (body: unknown, status = 200) => Response.json(body, { status });
   const repoByPath = (owner: string, name: string) => [...repos.values()].find(r => r.owner.toLowerCase() === owner.toLowerCase() && r.name.toLowerCase() === name.toLowerCase());
   const pullView = async (pull: FixturePull) => ({ number: pull.number, node_id: pull.node_id, state: pull.state, draft: pull.draft, body: pull.body, title: pull.title,
+    updated_at: pull.updatedAt ?? stamp(), merged: !!pull.merged,
     html_url: `https://github.com/${repos.get(pull.repoId)!.owner}/${repos.get(pull.repoId)!.name}/pull/${pull.number}`,
     head: { ref: pull.head, sha: await refOf(pull.repoId, pull.head), repo: { id: pull.repoId } }, base: { ref: pull.base } });
 
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
+    if (url.origin === LOG_HOST) {
+      // the signed log address: Studio must not send the installation credential here
+      const authorization = new Headers(init?.headers).get("authorization");
+      ci.logDownloads.push({ url: url.href, authorization });
+      assert.equal(authorization, null, "the installation credential is never forwarded to the signed log address");
+      const log = ci.logs.get(Number(url.pathname.split("/").at(-1)));
+      return log === undefined ? json({}, 404) : new Response(log, { status: 200 });
+    }
     assert.equal(url.origin, "https://api.github.com", "the App path talks only to the connection's API host");
-    assert.equal(init?.redirect, "error");
+    assert.equal(init?.redirect, /\/actions\/jobs\/\d+\/logs$/.test(url.pathname) ? "manual" : "error");
     const auth = new Headers(init?.headers).get("authorization");
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     const path = url.pathname;
@@ -238,7 +265,55 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
       const pull = pulls.find(p => p.repoId === repo.id && p.number === Number(m![3]));
       if (!pull) return json({}, 404);
       if (method === "GET") return json(await pullView(pull));
-      if (method === "PATCH") { if (body.state) pull.state = body.state; return json(await pullView(pull)); }
+      if (method === "PATCH") { if (body.state) pull.state = body.state; pull.updatedAt = stamp(); return json(await pullView(pull)); }
+    }
+    // wave2-B1: a repository by owner and name, then checks, statuses, workflow runs, job logs, reviews and branch rules
+    m = path.match(/^\/repos\/([^/]+)\/([^/]+)$/);
+    if (m && method === "GET") {
+      const r = repoByPath(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+      const refused = r ? tokenFor(auth, r.id, ["metadata", "read"]) : "not found";
+      if (!r || refused) return json({ message: refused }, 404);
+      return json({ id: r.id, name: r.name, owner: { login: r.owner }, default_branch: r.defaultBranch, private: r.private });
+    }
+    m = path.match(/^\/repos\/([^/]+)\/([^/]+)\/(.+)$/);
+    const ciRepo = m && repoByPath(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+    if (m && ciRepo && method === "GET") {
+      const rest = m[3];
+      const need = (permission: string) => tokenFor(auth, ciRepo.id, [permission, "read"]);
+      let k = rest.match(/^commits\/([0-9a-f]{40})\/(check-runs|check-suites|statuses)$/);
+      if (k) {
+        const refused = need(k[2] === "statuses" ? "statuses" : "checks");
+        if (refused) return json({ message: refused }, 403);
+        const of = (list: any[]) => list.filter(x => x.repoId === ciRepo.id && x.head_sha === k![1]).map(({ repoId, ...x }) => x);
+        if (k[2] === "check-runs") { const runs = of(ci.checkRuns); return json({ total_count: runs.length, check_runs: runs }); }
+        if (k[2] === "check-suites") { const suites = of(ci.suites); return json({ total_count: suites.length, check_suites: suites }); }
+        return json(of(ci.statuses).sort((a, b) => b.updated_at.localeCompare(a.updated_at)).map(({ head_sha, ...x }) => x));
+      }
+      if (rest === "actions/runs") {
+        const refused = need("actions");
+        if (refused) return json({ message: refused }, 403);
+        const runs = ci.workflowRuns.filter(r => r.repoId === ciRepo.id && (!url.searchParams.get("head_sha") || r.head_sha === url.searchParams.get("head_sha"))).map(({ repoId, ...x }) => x);
+        return json({ total_count: runs.length, workflow_runs: runs });
+      }
+      k = rest.match(/^actions\/jobs\/(\d+)\/logs$/);
+      if (k) {
+        const refused = need("actions");
+        if (refused) return json({ message: refused }, 403);
+        if (!ci.logs.has(Number(k[1]))) return json({ message: "Not Found" }, 404);
+        return new Response(null, { status: 302, headers: { location: `${LOG_HOST}/logs/${k[1]}` } });
+      }
+      k = rest.match(/^pulls\/(\d+)\/reviews$/);
+      if (k) {
+        const refused = need("pull_requests");
+        if (refused) return json({ message: refused }, 403);
+        return json(ci.reviews.filter(r => r.repoId === ciRepo.id && r.pull === Number(k![1])).map(({ repoId, pull, ...x }) => x));
+      }
+      k = rest.match(/^rules\/branches\/(.+)$/);
+      if (k) {
+        const refused = need("metadata");
+        if (refused) return json({ message: refused }, 403);
+        return json(ci.rules.get(`${ciRepo.id}:${decodeURIComponent(k[1])}`) ?? []);
+      }
     }
     return json({ message: "Not Found" }, 404);
   };
@@ -277,12 +352,100 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
     return result;
   };
 
-  function install(id: number, account: string, repoIds: number[], permissions: Record<string, string> = { metadata: "read", contents: "write", pull_requests: "write" }) {
+  function install(id: number, account: string, repoIds: number[], permissions: Record<string, string> = { ...FULL_PERMISSIONS }) {
     installations.set(id, { id, account, permissions, repoIds: new Set(repoIds) });
   }
 
+  // ───────── wave2-B1: CI on GitHub, and the webhooks that describe it ─────────
+
+  const repoPayload = (repoId: number) => { const r = repos.get(repoId)!; return { id: r.id, name: r.name, full_name: `${r.owner}/${r.name}`, owner: { login: r.owner } }; };
+  const installationOf = (repoId: number) => [...installations.values()].find(i => i.repoIds.has(repoId))?.id;
+  const site = (repoId: number) => `https://github.com/${repos.get(repoId)!.owner}/${repos.get(repoId)!.name}`;
+
+  /** Record (or update) a check run on GitHub and return the `check_run` webhook payload that describes it as it is now. */
+  function checkRun(repoId: number, run: { head_sha: string; name: string; status?: string; conclusion?: string | null; id?: number; app?: string; branch?: string;
+    output?: { title?: string; summary?: string } }) {
+    const existing = run.id ? ci.checkRuns.find(r => r.id === run.id) : undefined;
+    const id = run.id ?? nextId++;
+    const done = (run.status ?? "completed") === "completed";
+    const value = { ...existing, id, repoId, head_sha: run.head_sha, name: run.name, status: run.status ?? "completed",
+      conclusion: done ? run.conclusion ?? "success" : null, app: { slug: run.app ?? "github-actions", name: run.app ?? "GitHub Actions" },
+      started_at: existing?.started_at ?? stamp(), completed_at: done ? stamp() : null,
+      html_url: `${site(repoId)}/runs/${id}`, output: run.output ?? { title: null, summary: null },
+      check_suite: { head_branch: run.branch ?? null }, pull_requests: [] };
+    if (existing) Object.assign(existing, value); else ci.checkRuns.push(value);
+    const { repoId: _, ...wire } = value;
+    return { action: done ? "completed" : value.status === "queued" ? "created" : "in_progress", check_run: structuredClone(wire),
+      repository: repoPayload(repoId), installation: { id: installationOf(repoId) } };
+  }
+  function checkSuite(repoId: number, suite: { head_sha: string; status?: string; conclusion?: string | null; app?: string; branch?: string }) {
+    const value = { id: nextId++, repoId, head_sha: suite.head_sha, status: suite.status ?? "queued", conclusion: suite.conclusion ?? null, head_branch: suite.branch ?? null,
+      app: { slug: suite.app ?? "github-actions", name: suite.app ?? "GitHub Actions" }, created_at: stamp(), updated_at: stamp(), pull_requests: [] };
+    ci.suites.push(value);
+    const { repoId: _, ...wire } = value;
+    return { action: suite.status === "completed" ? "completed" : "requested", check_suite: structuredClone(wire), repository: repoPayload(repoId), installation: { id: installationOf(repoId) } };
+  }
+  function status(repoId: number, st: { sha: string; context: string; state: "pending" | "success" | "failure" | "error"; description?: string; branch?: string }) {
+    const value = { id: nextId++, repoId, head_sha: st.sha, sha: st.sha, context: st.context, state: st.state, description: st.description ?? null,
+      target_url: `https://ci.example.test/${st.context}`, created_at: stamp(), updated_at: stamp() };
+    ci.statuses.push(value);
+    const { repoId: _, head_sha, ...wire } = value;
+    return { ...wire, branches: st.branch ? [{ name: st.branch }] : [], repository: repoPayload(repoId), installation: { id: installationOf(repoId) } };
+  }
+  function workflowRun(repoId: number, run: { head_sha: string; name: string; status?: string; conclusion?: string | null; id?: number; attempt?: number; branch?: string }) {
+    const existing = run.id ? ci.workflowRuns.find(r => r.id === run.id) : undefined;
+    const id = run.id ?? nextId++;
+    const done = (run.status ?? "completed") === "completed";
+    const value = { ...existing, id, repoId, head_sha: run.head_sha, name: run.name, status: run.status ?? "completed",
+      conclusion: done ? run.conclusion ?? "success" : null, run_number: existing?.run_number ?? nextId++, run_attempt: run.attempt ?? existing?.run_attempt ?? 1,
+      head_branch: run.branch ?? null, created_at: existing?.created_at ?? stamp(), updated_at: stamp(), run_started_at: existing?.run_started_at ?? stamp(),
+      html_url: `${site(repoId)}/actions/runs/${id}`, pull_requests: [] };
+    if (existing) Object.assign(existing, value); else ci.workflowRuns.push(value);
+    const { repoId: _, ...wire } = value;
+    return { action: done ? "completed" : "in_progress", workflow_run: structuredClone(wire), repository: repoPayload(repoId), installation: { id: installationOf(repoId) } };
+  }
+  function review(repoId: number, number: number, rv: { user: string; state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED"; commit_id: string }) {
+    const value = { id: nextId++, repoId, pull: number, user: { login: rv.user }, state: rv.state, commit_id: rv.commit_id, submitted_at: stamp(),
+      html_url: `${site(repoId)}/pull/${number}#review` };
+    ci.reviews.push(value);
+    const { repoId: _, pull, ...wire } = value;
+    return wire;
+  }
+  /** The `pull_request` (or, with a review, `pull_request_review`) payload for a fixture pull request as it is now. */
+  async function pullPayload(number: number, action = "synchronize", reviewWire?: object) {
+    const pull = pulls.find(p => p.number === number)!;
+    return { action, number, pull_request: await pullView(pull), repository: repoPayload(pull.repoId), installation: { id: installationOf(pull.repoId) }, ...(reviewWire && { review: reviewWire }) };
+  }
+
+  /** A webhook delivery as GitHub sends it: headers and the raw body, signed with the secret (another secret makes a bad signature). */
+  function webhook(event: string, payload: object, opts: { secret?: string; deliveryId?: string; body?: Buffer } = {}) {
+    const body = opts.body ?? Buffer.from(JSON.stringify(payload));
+    const signature = `sha256=${createHmac("sha256", opts.secret ?? WEBHOOK_VALUE).update(body).digest("hex")}`;
+    return { headers: { "x-github-event": event, "x-github-delivery": opts.deliveryId ?? randomUUID(), "x-hub-signature-256": signature,
+      "x-github-hook-installation-target-type": "integration", "x-github-hook-installation-target-id": String(app.id), "content-type": "application/json" } as Record<string, string>, body };
+  }
+
   return { clock, app, key, repos, installations, pulls, tokens, issued, mintRequests, calls, pushes, faults, fetcher, git: gitRunner,
-    addRepo, commitOnGitHub, refOf, install,
+    addRepo, commitOnGitHub, refOf, install, ci, checkRun, checkSuite, status, workflowRun, review, pullPayload, webhook,
+    /** a personal access token (legacy token delivery) GitHub accepts for these repositories */
+    pat(token: string, repoIds: number[], permissions: Record<string, string>) { pats.set(token, { repoIds, permissions }); },
+    uninstall(id: number) { installations.delete(id); },
+    /** someone changed the pull request on GitHub (a push to its branch, a title edit): its `updated_at` moves on */
+    touchPull(number: number) { const pull = pulls.find(p => p.number === number)!; clock.now += 1000; pull.updatedAt = stamp(); return pull; },
     rotateKey() { const next = rsaKey(); app.keys = [next.publicKey]; return next.pem; } };
 }
 export type GitHubFixture = Awaited<ReturnType<typeof createGitHubFixture>>;
+
+/**
+ * wave2-B1: a task delivered as a draft pull request through the App: repository 101 (acme/widgets) imported, one fixture step
+ * run, and the change published. Returns the draft's number, branch and the validated head GitHub has.
+ */
+export async function deliveredDraft(p: Platform, connectionId: string, title = "Deliver a draft") {
+  const [binding] = await p.github.importRepositories({ connectionId, installationId: 77, githubRepositoryIds: [101] }, ALICE);
+  const { initiative, execution } = await runFixtureTask(p, binding.repositoryId, title);
+  const batch = p.integration.enqueue(initiative.id, [execution.changeSetId!]);
+  await p.integration.process(batch.id, "pull-request");
+  assert.equal(batch.state, "published");
+  const delivery = Object.values(p.store.state.deliveries).find(d => d.batchId === batch.id)!;
+  return { binding, initiative, batch, delivery, head: batch.validatedHead!, branch: `devstudio/delivery/${initiative.id.toLowerCase()}`, number: delivery.pullRequest!.number! };
+}
