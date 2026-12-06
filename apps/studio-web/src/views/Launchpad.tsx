@@ -23,6 +23,7 @@ function InheritedSummary({ settings }: { settings?: Record<ScopedSettingKey, Ef
   const words: Record<string, (value: any) => string> = {
     decompose: v => v ? "break into steps" : "plan as one step", planningVariant: v => `planning prompt “${v}”`, briefVariant: v => `brief wording “${v}”`,
     rkp: v => v ? "study the existing code first" : "do not study the code", modelTiers: () => "its own model tiers",
+    skillProfile: v => `skills ${v.map((e: { skill: string }) => e.skill).join(" → ")}`, // wave2-B4
   };
   const items = (Object.keys(words) as ScopedSettingKey[]).filter(key => settings[key] && settings[key].source !== "seed" && settings[key].value !== null)
     .map(key => `${words[key](settings[key].value)} (${settings[key].lock ? "policy locked by " : "from "}${SOURCE_WORDS[settings[key].lock?.scope ?? settings[key].source] ?? settings[key].source})`);

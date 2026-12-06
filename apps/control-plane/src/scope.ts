@@ -2,7 +2,9 @@ import {
   DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID, SCOPED_SETTING_KEYS,
   type ComplexityLevel, type EffectiveSetting, type EngineeringEvent, type HarnessId, type Initiative, type ModelTierTable, type Project,
   type ScopedDefaults, type ScopedSettingKey, type ScopedSettingsRecord, type SettingLock, type SettingScope, type StudioWorkspace,
+  type SkillSpec,
 } from "../../../packages/contracts/index.ts";
+import { validateSkillProfile } from "../../../packages/skills/profile.ts"; // wave2-B4
 import type { OperationalStore } from "../../../packages/persistence/store.ts";
 import type { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
 import type { PromptStore } from "../../../packages/prompts/index.ts";
@@ -56,7 +58,9 @@ function mergeTiers(layers: (ModelTierTable | undefined)[]): ModelTierTable {
 
 export function createScopeService(d: { store: OperationalStore; ledger: EventLedger; prompts: PromptStore;
     /** wave2-B3: the YAML `harnessSettings` of each harness, the seed of `harnessIntegrations` */
-    harnessSeed?: () => HarnessIntegrationSettings }) {
+    harnessSeed?: () => HarnessIntegrationSettings;
+    /** wave2-B4: the skill registry, which a skill profile is checked against */
+    skills?: (id: string) => SkillSpec | undefined }) {
   const S = () => d.store.state;
 
   // ───────── records ─────────
@@ -312,6 +316,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       case "rkp": try { return raw === null ? null : validateRkpOptions(raw) ?? null; } catch (e: any) { throw new ScopeError(e.message, 400); }
       case "decompose": if (typeof raw !== "boolean") throw new ScopeError("decompose is true or false", 400); return raw;
       case "harnessIntegrations": try { return validateHarnessIntegrations(raw); } catch (e: any) { throw new ScopeError(e.message, 400); } // wave2-B3
+      case "skillProfile": // wave2-B4
+        try { return validateSkillProfile(raw, id => d.skills?.(id)); } catch (e: any) { throw new ScopeError(e.message, 400); }
     }
   }
   /** The locks of every scope broader than `scope` for this record, by key. */
@@ -346,6 +352,10 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       throw new ScopeError(`settings are ${SCOPED_SETTING_KEYS.join(", ")}`, 400);
     }
     if ((Object.keys(lock).length || unlock.length) && !LOCKING_SCOPES.has(scope)) throw new ScopeError("only the installation, a workspace or a project can lock a setting", 400);
+    // wave2-B4: a skill profile belongs to the code it describes, so only a project or a repository sets one
+    if (Object.prototype.hasOwnProperty.call(set, "skillProfile") && scope !== "project" && scope !== "repository") {
+      throw new ScopeError("A skill profile is set on a project or on a repository", 400);
+    }
     const locked = broaderLocks(scope, id);
     for (const key of [...Object.keys(set), ...clear] as ScopedSettingKey[]) {
       const found = locked[key];

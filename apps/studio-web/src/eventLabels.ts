@@ -10,6 +10,7 @@ const LABELS: Record<string, string> = {
   "plan.package.publishing": "Package publishing set up",
   "plan.package.complexity": "Step model tier changed",
   "plan.package.skill_policy": "Skill binding policy changed",
+  "plan.package.skill_profile": "Profile skills changed", // wave2-B4
   "settings.model_tiers.updated": "Model tiers changed",
   "settings.environment.saved": "Environment saved",
   "settings.environment.deleted": "Environment removed",

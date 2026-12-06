@@ -1,0 +1,19 @@
+# Studio manifest for the database.schema.design pilot bundle (docs/workchunk-w2b-connections-and-ci.md B4; catalog §6).
+# Written for Studio; it does not copy an upstream skill. SKILL.md and the files under references are the bundle; this
+# manifest is covered by the bundle digest but is not staged.
+skill: database.schema.design
+origin: studio-authored
+sourceRevision: devstudio/wave2-b4
+license: Apache-2.0
+references: [references/invariant-checks.md]
+scripts: []
+bindingPolicy: brief-fallback-allowed
+# First native route: OpenCode (catalog §6), which discovers .opencode/skills from 1.0.219 (packages/skills/discovery.ts).
+# Other harnesses read the procedure from the task brief until their skill loading is qualified for this bundle.
+bindings:
+  - { harness: opencode, integrationId: opencode.cli, kind: skill-file, invocation: discovery, requiredTools: [skill] }
+  - { harness: fixture, integrationId: fixture.cli, kind: skill-file, invocation: discovery }
+  - { harness: claude, integrationId: claude.cli, kind: task-brief }
+  - { harness: codex, integrationId: codex.app-server, kind: task-brief }
+  - { harness: codex, integrationId: codex.exec, kind: task-brief }
+  - { harness: pi, integrationId: pi.cli, kind: task-brief }

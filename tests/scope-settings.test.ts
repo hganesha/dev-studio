@@ -350,3 +350,47 @@ test("a project's harness integration applies to its next attempt, another proje
     await app.close();
   }
 });
+
+// wave2-B4: the skillProfile key (docs/workchunk-w2b-connections-and-ci.md B4)
+test("a skill profile is set on a project or a repository, checked against the skill registry, and a project lock holds it for the project's repositories", async () => {
+  const studio = await createPlatform({ dataDir: join(DATA, "skill-profile"), reconcile: false });
+  const [repo] = await studio.bootstrapFixtures(["node-service"]);
+  const { app, call } = await serve(studio);
+  try {
+    assert.equal((await call("POST", "/api/projects", { id: "shop", name: "Shop", repositoryIds: [repo.id] })).status, 201);
+    // only a project or a repository sets a profile
+    const workspace = (await call("GET", "/api/scopes/workspace/default/settings")).body;
+    const atWorkspace = await call("PUT", "/api/scopes/workspace/default/settings", { revision: workspace.revision, set: { skillProfile: ["ui.design"] } });
+    assert.deepEqual([atWorkspace.status, atWorkspace.body.error], [400, "A skill profile is set on a project or on a repository"]);
+    const installation = (await call("GET", "/api/scopes/installation/installation/settings")).body;
+    assert.equal((await call("PUT", "/api/scopes/installation/installation/settings", { revision: installation.revision, set: { skillProfile: ["ui.design"] } })).status, 400);
+    // values are checked against the registry
+    for (const [value, message] of [[["no.such.skill"], /not a registered skill/], [["workflow.feature"], /workflow skill/],
+      [[{ skill: "testing.integration", bindingPolicy: "native-required" }], /has no bundle/]] as const) {
+      const refused = await call("PUT", "/api/scopes/project/shop/settings", { revision: 0, set: { skillProfile: value } });
+      assert.equal(refused.status, 400);
+      assert.match(refused.body.error, message);
+    }
+    const saved = await call("PUT", "/api/scopes/project/shop/settings", { revision: 0, set: { skillProfile: ["database.schema.design", { skill: "testing.browser", bindingPolicy: "native-required" }] } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.deepEqual(saved.body.defaults.skillProfile, [{ skill: "database.schema.design" }, { skill: "testing.browser", bindingPolicy: "native-required" }]);
+    // a repository overrides the project's profile, and effective settings say where each comes from
+    assert.equal((await call("PUT", `/api/scopes/repository/${repo.id}/settings`, { revision: 0, set: { skillProfile: ["ui.design"] } })).status, 200);
+    const forRepo = (await call("GET", `/api/effective-settings?projectId=shop&repositoryId=${repo.id}`)).body.settings.skillProfile;
+    assert.deepEqual([forRepo.value, forRepo.source, forRepo.inherited.source], [[{ skill: "ui.design" }], "repository", "project"]);
+    const forProject = (await call("GET", "/api/effective-settings?projectId=shop")).body.settings.skillProfile;
+    assert.deepEqual([forProject.value.map((e: any) => e.skill), forProject.source], [["database.schema.design", "testing.browser"], "project"]);
+    assert.equal((await call("GET", "/api/effective-settings?projectId=default")).body.settings.skillProfile.source, "seed");
+    // the project locks its profile: the repository can no longer change it, and planning uses the project's
+    const project = (await call("GET", "/api/scopes/project/shop/settings")).body;
+    assert.equal((await call("PUT", "/api/scopes/project/shop/settings", { revision: project.revision, lock: { skillProfile: "Every service uses the database skills" } })).status, 200);
+    const repoRecord = (await call("GET", `/api/scopes/repository/${repo.id}/settings`)).body;
+    const blocked = await call("PUT", `/api/scopes/repository/${repo.id}/settings`, { revision: repoRecord.revision, set: { skillProfile: [] } });
+    assert.deepEqual([blocked.status, blocked.body.code], [423, "policy-locked"]);
+    const plan = await studio.planInitiative((await studio.createInitiative("Change", "Change it", [repo.id], "feature", { test: "npm test" }, undefined, undefined, undefined, undefined, "shop")).id);
+    assert.deepEqual(plan.packages[0].spec.profileSkills!.map(o => [o.skill, o.source, o.sourceId]), [["database.schema.design", "project", "shop"], ["testing.browser", "project", "shop"]]);
+    assert.equal(plan.packages[0].spec.skillLock!.find(e => e.id === "testing.browser")!.bindingPolicy, "native-required");
+  } finally {
+    await app.close();
+  }
+});
