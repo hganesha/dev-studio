@@ -154,6 +154,17 @@ def smoke(initial, upgrade):
             ciphertext = (profile / "secrets.json").read_bytes()
             assert marker.encode() not in ciphertext
             after = install(upgrade, app, mount)
+            if os.environ.get("DEVSTUDIO_RELEASE_JOURNEY") == "1":
+                qa_profile = base / "journey"
+                try:
+                    with FinderLaunch(app, qa_profile):
+                        root = Path(__file__).resolve().parents[2]
+                        subprocess.run(["node", "--import", "tsx", "scripts/desktop-journey.ts",
+                                        app / "Contents/Resources/studio", app / "Contents/Helpers/node", qa_profile],
+                                       cwd=root, check=True, timeout=360)
+                finally:
+                    subprocess.run(["security", "delete-generic-password", "-s", "com.devstudio.desktop.profile-key",
+                                    "-a", str(qa_profile)], capture_output=True)
             assert before != after, "Supply a different bundle version for the upgrade."
             with FinderLaunch(app, profile, auth=auth) as local:
                 repos = request(local.api, "/repositories", token)
