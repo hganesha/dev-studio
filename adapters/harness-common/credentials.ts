@@ -2,7 +2,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdt
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import os, { homedir, release, tmpdir } from "node:os";
-import type { HarnessId, RuntimeHandle } from "../../packages/contracts/index.ts";
+import type { HarnessId, HarnessIntegrationId, ModelProvider, RuntimeHandle } from "../../packages/contracts/index.ts";
 import { run } from "../../packages/common/fsutil.ts";
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
 import { scrubSecrets } from "../../packages/persistence/secrets.ts";
@@ -13,6 +13,28 @@ export const credentialVariables = {
   pi: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
   opencode: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
 };
+
+/**
+ * model-broker: the integrations that take a provider base URL, so Studio's model proxy can sign their requests with a model
+ * connection's key: Claude Code reads `ANTHROPIC_BASE_URL`, and Codex (exec and App Server) takes a `model_providers` entry
+ * with its own `base_url`. A harness is brokered only when every integration Studio can launch for it is listed here.
+ */
+export const MODEL_BROKER_INTEGRATIONS: Partial<Record<HarnessId, readonly HarnessIntegrationId[]>> = {
+  claude: ["claude.cli"], codex: ["codex.exec", "codex.app-server"],
+};
+/** model-broker: the provider each brokered harness speaks to. */
+export const MODEL_BROKER_PROVIDER: Partial<Record<HarnessId, ModelProvider>> = { claude: "anthropic", codex: "openai" };
+/** model-broker: what a brokered harness sends as its key. The proxy drops it and adds the connection's key. */
+export const MODEL_BROKER_PLACEHOLDER = "studio-model-proxy";
+
+/** model-broker: a run whose model requests Studio's proxy signs carries a placeholder, never a key of the runner's own. */
+function brokerCredential(cfg: Sources, broker: NonNullable<RuntimeHandle["modelBroker"]>, label: string): Choice {
+  if (MODEL_BROKER_PROVIDER[cfg.id] !== broker.provider) return absent(`${label}: Studio's model proxy signs ${broker.provider} requests, which ${cfg.id} does not make`);
+  const detail = `${label}: model requests signed by Studio's model proxy with connection ${broker.connectionId}`;
+  // Codex reads the base URL from its launch arguments (codexBrokerArgs); the variable is the provider's `env_key`
+  if (cfg.id === "codex") return { ok: true, detail, env: { OPENAI_API_KEY: MODEL_BROKER_PLACEHOLDER }, secrets: [] };
+  return { ok: true, detail, env: { ANTHROPIC_BASE_URL: broker.baseUrl, ANTHROPIC_API_KEY: MODEL_BROKER_PLACEHOLDER }, secrets: [] };
+}
 
 function isDistro(env: NodeJS.ProcessEnv) {
   return Boolean(env.WSL_DISTRO_NAME) || (process.platform === "linux" && /microsoft/i.test(release()));
@@ -124,6 +146,7 @@ export function selectCredential(cfg: Sources, runtime?: RuntimeHandle, env = pr
   const kind = runtime?.executionRuntime ?? runtime?.runtime ?? "native";
   const label = `${cfg.id} on ${kind}`;
   if (runtime?.runtime === "remote") return absent(`${label}: query credentials on the executing runner`);
+  if (runtime?.modelBroker) return brokerCredential(cfg, runtime.modelBroker, label); // model-broker
   if (option === undefined && kind === "native") {
     try { option = readLocalSelection(userHome, cfg.id); }
     catch { return absent(`${label}: invalid credential selection file at ~/${selectionFile}`); }

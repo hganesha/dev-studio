@@ -23,6 +23,8 @@ export function bindRuntime(a: {
   runnerInventory: RunnerRegistration[]; requireLive?: boolean; imageIndex?: ImageIndex; preferRuntime?: RuntimeKind; requiredRuntime?: RuntimeKind;
   /** wave2-B2: the bound model connection's hosts, which replace the harness's fixed endpoints */
   modelHosts?: string[];
+  /** model-broker: the runners where Studio's model proxy signs requests with the bound connection's key */
+  modelBroker?: { connectionId: string; runnerIds: string[] };
 }): PhysicalRuntimePlan {
   const { logicalPlan: plan, lock, graph, registry } = a;
   const { imageKey, dependencyCacheKey } = cacheKeys(lock);
@@ -38,11 +40,14 @@ export function bindRuntime(a: {
   const requiredServices = services.filter(service => !service.node.optional);
   const serviceSpecs = requiredServices.flatMap(({ node, recipe }) => recipe?.healthcheck ? [{ componentId: node.componentId, ...recipe }] : []);
   const modelHosts = plan.security.network === "approved-model-endpoints"
-    // wave2-B2: a connection's hosts, plus the harness's own endpoints. No integration can be pointed at the connection's base
-    // URL yet, so the harness still calls its provider with the runner's key; without its endpoints every turn would be refused.
-    // TODO(model-broker): once the proxy broker signs requests for an integration, use only the connection's hosts for it.
+    // wave2-B2: a connection's hosts, plus the harness's own endpoints: where the run keeps the runner's key (an integration
+    // that cannot take a base URL, or a runner Studio's proxy does not sign for), the harness still calls its own provider.
     ? [...new Set([...(a.modelHosts ?? []), ...(MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? [])])]
     : [];
+  // model-broker: where Studio's proxy signs requests with the connection's key, the harness calls the proxy's broker route and
+  // the proxy reaches the connection's hosts only.
+  const brokeredOn = (runnerId: string, runtime: RuntimeKind) => runtime === "docker" && !!modelHosts.length && !!a.modelHosts?.length &&
+    !!a.modelBroker?.runnerIds.includes(runnerId);
   const candidates: PhysicalRuntimePlan["candidates"] = [];
   for (const r of a.runnerInventory) {
     for (const runtime of r.runtimes) {
@@ -112,7 +117,8 @@ export function bindRuntime(a: {
     reuseStrategy: runtime === "native" ? "native-toolchain" : cacheStatus === "hit" ? "exact-image" : devcontainer ? "repository-environment" : "component-composition",
     resources: plan.resources,
     serviceSpecs,
-    modelHosts: runtime === "docker" && modelHosts.length ? modelHosts : undefined,
+    modelHosts: runtime === "docker" && modelHosts.length ? best && brokeredOn(best.runnerId, runtime) ? [...new Set(a.modelHosts)] : modelHosts : undefined,
+    ...(best && brokeredOn(best.runnerId, runtime) && { modelBroker: { connectionId: a.modelBroker!.connectionId } }), // model-broker
     candidates,
     artifacts: materializeArtifacts(graph, lock, plan, registry, imageKey),
     estimatedProvisioningSeconds: !runner ? 0 : runtime === "native" ? 2 : cacheStatus === "hit" ? (runner.provisioningSeconds ?? 10) + 5 : (runner.provisioningSeconds ?? 10) + 240,

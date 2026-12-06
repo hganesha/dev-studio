@@ -5,10 +5,24 @@ import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { RuntimeAdapter, ProvisionOptions, RuntimeCapabilities, PhysicalRuntimePlan, RuntimeHandle, ExecutionPolicy, EnforcementReport, HydrationBundle, HydrationResult, LaunchSpec, ProcessHandle, RuntimeStatus, CheckpointRef } from "../../packages/contracts/index.ts";
 import { provisionServices, removeRuntimeResources, runWithContainerEnv, verifyServiceNetwork } from "./services.ts";
-import { provisionModelProxy, verifyModelProxy } from "./egress.ts";
+import { provisionModelProxy, verifyModelProxy, type BrokeredModelRoute } from "./egress.ts";
 import { newId } from "../../packages/common/canonical.ts";
 import { run } from "../../packages/common/fsutil.ts";
 import type { ArtifactStore } from "../../packages/artifact-store/cas.ts";
+
+/**
+ * model-broker: the proxy route for a run the physical plan brokers. The provider's key header and the connection's origin come
+ * from the grant; the grant must name the plan's connection, so a plan never runs with another connection's key.
+ */
+export function modelBrokerRoute(plan: PhysicalRuntimePlan, options?: ProvisionOptions): BrokeredModelRoute | undefined {
+  const grant = options?.modelBroker;
+  // a provision without model access (a verification tree for the same plan) starts no proxy, so it needs no route
+  if (!options?.modelAccess) { if (grant) throw new Error("invalid model broker grant"); return undefined; }
+  if (!plan.modelBroker && !grant) return undefined;
+  if (!plan.modelBroker || !grant || grant.connectionId !== plan.modelBroker.connectionId) throw new Error("the model broker grant does not match the approved runtime plan");
+  if (!/^[a-z0-9-]{1,64}$/.test(grant.connectionId)) throw new Error("invalid model broker grant");
+  return { id: grant.connectionId, origin: grant.origin, header: grant.provider === "anthropic" ? "x-api-key" : "authorization", key: grant.key };
+}
 
 /**
  * Docker runtime adapter (RUN-03). Hard boundary: non-root user, all capabilities dropped,
@@ -65,12 +79,17 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     if (network.code) throw new Error(`network creation failed: ${network.stderr}`);
     try {
       const services = await provisionServices(plan.serviceSpecs ?? [], runtimeId, net, options?.serviceImageIds);
-      const modelProxy = options?.modelAccess ? await provisionModelProxy(runtimeId, net, plan.modelHosts ?? []) : undefined;
+      const broker = modelBrokerRoute(plan, options); // model-broker
+      const modelProxy = options?.modelAccess ? await provisionModelProxy(runtimeId, net, plan.modelHosts ?? [], broker ? [broker] : []) : undefined;
       if (modelProxy) {
         services.env.HTTPS_PROXY = modelProxy.url;
         services.env.HTTP_PROXY = modelProxy.url;
-        services.env.NO_PROXY = ["localhost", "127.0.0.1", ...services.bindings.map(binding => binding.endpoint.split(":")[0])].join(",");
+        // model-broker: the harness calls the broker route directly; through HTTP_PROXY it would arrive in absolute form and be refused
+        services.env.NO_PROXY = ["localhost", "127.0.0.1", ...services.bindings.map(binding => binding.endpoint.split(":")[0]), ...(broker ? [modelProxy.proxy] : [])].join(",");
       }
+      const modelBroker = broker && modelProxy?.brokered[broker.id]
+        ? { connectionId: options!.modelBroker!.connectionId, provider: options!.modelBroker!.provider, baseUrl: modelProxy.brokered[broker.id] } : undefined;
+      if (broker && !modelBroker) throw new Error("the model proxy has no route for the bound model connection");
       const r = await runWithContainerEnv(["-d", "--name", runtimeId, "--network", net, "--user", `${uid}:${gid}`,
         "--env", "CI=1", "--env", "HOME=/workspace/.devstudio/home", "--env", "TMPDIR=/workspace/.devstudio/tmp", "--env", "GIT_ALLOW_PROTOCOL=",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--pids-limit", "2048",
@@ -80,7 +99,8 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
       await verifyServiceNetwork(runtimeId, services.bindings);
       if (modelProxy) await verifyModelProxy(runtimeId, modelProxy.proxy);
       return { runtimeId, runtime: "docker", workspacePath, readOnlySource, imageId,
-        serviceImageIds: services.images, bindings: services.bindings, env: { DEVSTUDIO_NETWORK: net, ...(modelProxy ? { DEVSTUDIO_MODEL_PROXY: modelProxy.url } : {}) } };
+        serviceImageIds: services.images, bindings: services.bindings, env: { DEVSTUDIO_NETWORK: net, ...(modelProxy ? { DEVSTUDIO_MODEL_PROXY: modelProxy.url } : {}) },
+        ...(modelBroker && { modelBroker }) };
     } catch (error) {
       await removeRuntimeResources(runtimeId);
       throw error;
@@ -91,7 +111,8 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     const i = await run("docker", ["inspect", rt.runtimeId, "--format", "{{.HostConfig.Privileged}} {{.HostConfig.CapDrop}} {{.Config.User}}"]);
     const [priv] = i.stdout.trim().split(" ");
     if (i.code || priv !== "false") throw new Error("container unexpectedly privileged — refusing to continue");
-    return { enforced: ["non-root user", "capabilities dropped", "no-new-privileges", rt.env.DEVSTUDIO_MODEL_PROXY ? "internal network with allowlisted HTTPS model proxy" : "internal network", `cpu ${policy.cpu} / mem ${policy.memoryGB}g`, "no docker socket", rt.readOnlySource ? "read-only workspace with writable report directory" : "single workspace mount"], unsupported: [], boundary: "container" };
+    return { enforced: ["non-root user", "capabilities dropped", "no-new-privileges", rt.env.DEVSTUDIO_MODEL_PROXY ? "internal network with allowlisted HTTPS model proxy" : "internal network",
+      ...(rt.modelBroker ? [`model requests signed by Studio's model proxy with connection ${rt.modelBroker.connectionId}`] : []), `cpu ${policy.cpu} / mem ${policy.memoryGB}g`, "no docker socket", rt.readOnlySource ? "read-only workspace with writable report directory" : "single workspace mount"], unsupported: [], boundary: "container" };
   }
   async hydrate(rt: RuntimeHandle, bundle: HydrationBundle): Promise<HydrationResult> {
     const files = { "context.json": JSON.stringify(bundle.contextBundle), ...bundle.instructionFiles };

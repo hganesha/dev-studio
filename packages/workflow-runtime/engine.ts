@@ -3,7 +3,7 @@ import { compileToolManifest } from "../studio-tools/registry.ts";
 import { openStudioTools } from "../studio-tools/broker.ts";
 import { CodexSkillBindings } from "../../adapters/harness-codex/bindings.ts"; // wave2-A
 import { supportsCodexBindings } from "../skills/discovery.ts"; // wave2-A
-import { credentialGuard, launchSecrets, protectLaunchValues } from "../../adapters/harness-common/credentials.ts";
+import { credentialGuard, launchSecrets, MODEL_BROKER_INTEGRATIONS, protectLaunchValues } from "../../adapters/harness-common/credentials.ts";
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
 import { isAcpIntegration, resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
 import { AGENT_CANCELLED_TURN } from "../../adapters/harness-common/base.ts";
@@ -33,7 +33,7 @@ import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
 import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
-import type { HarnessIntegrationId, HarnessSettings, PlanExecutionProfile, ReadinessResult, SettingScope, SteeringMode } from "../contracts/index.ts"; // wave2-B2, wave2-B3
+import type { HarnessIntegrationId, HarnessSettings, ModelBrokerGrant, PlanExecutionProfile, ReadinessResult, SettingScope, SteeringMode } from "../contracts/index.ts"; // wave2-B2, wave2-B3, model-broker
 import { withProfileTiers } from "../planning-engine/model-tiers.ts"; // wave2-B2
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
@@ -66,7 +66,9 @@ export interface EngineDeps {
   // wave2-B2: whether a plan's pinned execution profile can run now (its model connection), the hosts its Docker egress may
   // reach, and the preflight line that says whose key signs its model requests (apps/control-plane/src/model-connections.ts)
   modelRoute?: { check(pinned: PlanExecutionProfile): { hosts?: string[]; blocked?: string };
-    preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId): ReadinessResult };
+    preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered?: boolean): ReadinessResult;
+    /** model-broker: the connection's route and key for Studio's model proxy; handed to the Docker runtime in memory only */
+    broker?(pinned: PlanExecutionProfile): ModelBrokerGrant | undefined };
 }
 
 /**
@@ -401,6 +403,15 @@ export class WorkflowEngine {
     live.envRequest = { ...this.envRequestFor(wp, ex.harness, opts, snapshot.commitSha), ...(plan.executionTarget && { platform: plan.executionTarget.platform, requiredRuntime: plan.executionTarget.runtime }), environmentId, profile };
     if (ex.harness === "fixture" && !opts.network && !wp.spec.execution.network) live.envRequest.network = "approved-registry";
     if (route && route.hosts) live.envRequest.modelHosts = route.hosts; // wave2-B2: Docker egress follows the bound connection
+    // model-broker: when every integration this harness can launch takes a provider base URL (and the profile names none that
+    // cannot), Studio's model proxy signs the run's requests with the connection's key on a local Docker runner
+    const brokerable = MODEL_BROKER_INTEGRATIONS[ex.harness];
+    const namedIntegration = plan.executionProfile?.integration;
+    if (route && route.hosts && plan.executionProfile?.connectionId && brokerable && this.d.modelRoute?.broker &&
+        (!namedIntegration || namedIntegration === "auto" || brokerable.includes(namedIntegration))) {
+      live.envRequest.modelBroker = { connectionId: plan.executionProfile.connectionId,
+        runnerIds: this.d.runnerInventory().map(r => r.runnerId).filter(id => this.d.isLocalRunner(id)) };
+    }
     // A non-default network profile is a policy exception. Record who asked for it and where, so it is auditable.
     if (opts.network && opts.network !== this.d.factory.policy.defaultNetwork) {
       this.emit("policy.network.consent", ex, { network: opts.network, defaultNetwork: this.d.factory.policy.defaultNetwork, runnerId: opts.runnerId ?? null });
@@ -462,7 +473,10 @@ export class WorkflowEngine {
       this.emit("agent.checkpoint.created", ex, { restored: opts.checkpointId, ...r });
       if (!r.ok) throw new Error(`checkpoint restore failed: ${r.detail}`);
     }
-    const runtime = await runtimeAdapter.provision(pp, ws.path, { readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length });
+    // model-broker: the connection's key goes from the model connection service to the local Docker runtime, nowhere else
+    const modelBroker = pp.modelBroker && !offHost && plan.executionProfile ? this.d.modelRoute?.broker?.(plan.executionProfile) : undefined;
+    if (pp.modelBroker && !modelBroker) throw new Error("model connection blocked: Studio's model proxy cannot sign requests for this run's connection");
+    const runtime = await runtimeAdapter.provision(pp, ws.path, { readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length, ...(modelBroker && { modelBroker }) });
     live.runtime = runtime;
     this.d.store.mutate(() => {
       env.runtimeId = runtime.runtimeId;
@@ -505,6 +519,10 @@ export class WorkflowEngine {
     const overridden = setting && integration.requested !== (settings?.integration ?? "auto");
     this.d.store.mutate(() => { ex.integration = integration; if (overridden) delete ex.integrationSetting; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
+    // model-broker: a brokered runtime reaches the connection's hosts only, so its integration must take the proxy's base URL
+    if (runtime.modelBroker && !MODEL_BROKER_INTEGRATIONS[ex.harness]?.includes(integration.id)) {
+      throw new Error(`integration preflight failed for ${integration.id}: it cannot be pointed at Studio's model proxy, which signs this run's model requests`);
+    }
     // wave2-A: an approved tool requiring an unavailable relay blocks before any model turn.
     const manifest = compileToolManifest(plan, wp.metadata.id, ex.executionId, integration.id, landed);
     this.d.store.mutate(() => { ex.tools!.manifestDigest = manifest.digest; });
@@ -568,7 +586,7 @@ export class WorkflowEngine {
     if (plan.executionProfile?.connectionId && this.d.modelRoute) {
       const again = this.d.modelRoute.check(plan.executionProfile);
       if (again.blocked) throw new Error(`model connection blocked: ${again.blocked}`);
-      allChecks.push(this.d.modelRoute.preflight(plan.executionProfile, pp.runtime, descriptor.integrationId));
+      allChecks.push(this.d.modelRoute.preflight(plan.executionProfile, pp.runtime, descriptor.integrationId, !!runtime.modelBroker));
     }
     const readinessRef = this.d.artifacts.putJson(allChecks);
     this.d.store.mutate(() => { env.readiness = allChecks; });
@@ -579,7 +597,7 @@ export class WorkflowEngine {
 
     // 4 ── lease
     const lease = this.d.leases.acquire({ executionId: ex.executionId, resourceKey: packageKey(plan.id, wp.metadata.id), environmentDigest: compiled.lock!.environmentDigest, environmentRevision: env.revision, runnerId: pp.runnerId, runtimeId: runtime.runtimeId, workspaceId: ws.workspaceId, readinessEvidenceRef: readinessRef.uri, resourceBindings: runtime.bindings,
-      credentialBindings: auth.ok && ex.harness !== "fixture" ? [{ name: `${ex.harness}-model-credential`, broker: "harness-authentication-manager", scope: `execution:${ex.executionId}`, expiresAt: new Date(Date.now() + 3600_000).toISOString(), redacted: true }] : [] });
+      credentialBindings: auth.ok && ex.harness !== "fixture" ? [{ name: `${ex.harness}-model-credential`, broker: runtime.modelBroker ? "studio-model-proxy" : "harness-authentication-manager", scope: `execution:${ex.executionId}`, expiresAt: new Date(Date.now() + 3600_000).toISOString(), redacted: true }] : [] });
     live.lease = lease;
     this.d.store.mutate(() => { ex.leaseId = lease.leaseId; });
     this.envTo(env, "Leased");

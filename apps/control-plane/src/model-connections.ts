@@ -1,6 +1,6 @@
 import {
   DEFAULT_STUDIO_WORKSPACE_ID, integrationLabels, MODEL_PROVIDERS,
-  type ExecutionProfile, type HarnessId, type HarnessIntegrationId, type ModelConnection, type ModelProvider, type ModelTierTable,
+  type ExecutionProfile, type HarnessId, type HarnessIntegrationId, type ModelBrokerGrant, type ModelConnection, type ModelProvider, type ModelTierTable,
   type PlanExecutionProfile, type ReadinessResult,
 } from "../../../packages/contracts/index.ts";
 import type { OperationalStore } from "../../../packages/persistence/store.ts";
@@ -9,6 +9,7 @@ import { checkSecretValue, scrubSecrets, type SecretStore } from "../../../packa
 import { validateTierLayer } from "../../../packages/planning-engine/model-tiers.ts";
 import { newId, nowIso } from "../../../packages/common/canonical.ts";
 import { ScopeError, type ScopeService } from "./scope.ts";
+import { MODEL_BROKER_INTEGRATIONS } from "../../../adapters/harness-common/credentials.ts"; // model-broker
 
 /**
  * Model connections and execution profiles (wave2-B2; docs/runtime-expansion-plan.md "Configuration and persistence" and
@@ -263,22 +264,43 @@ export function createModelConnectionService(d: { store: OperationalStore; ledge
   }
 
   /**
-   * The preflight line for a run bound to a connection: where its model traffic may go, and whose key signs it. Studio's
-   * model proxy can sign requests itself only when the harness integration can be pointed at the proxy; none of today's
-   * integrations can, so the run uses the key configured on its runner and this says so.
-   * TODO(model-broker): when an integration can take a provider base URL (none can after wave 2), pass the connection's key to
-   * provisionModelProxy's `brokers` and report "signed by Studio's model proxy" here.
+   * model-broker: the route Studio's model proxy signs a bound run's requests with: the connection's base URL (or the provider's
+   * API) and its key. Only the engine asks, for a run whose physical plan is brokered, and hands it to the Docker runtime in
+   * memory; it is never recorded, emitted or rendered. Undefined when the connection cannot carry a run now.
    */
-  function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId): ReadinessResult {
+  function broker(pinned: PlanExecutionProfile): ModelBrokerGrant | undefined {
+    const { connection: bound, blocked } = route(pinned);
+    if (!bound || blocked) return undefined;
+    const key = d.secrets.read(keyScope(bound.id), MODEL_KEY);
+    if (!key) return undefined;
+    return { connectionId: bound.id, provider: bound.provider, origin: bound.baseUrl ?? PROVIDERS[bound.provider].baseUrl, key };
+  }
+
+  /**
+   * The preflight line for a run bound to a connection: where its model traffic may go, and whose key signs it. model-broker:
+   * on a brokered run Studio's model proxy signs every request with the connection's key and egress is the connection's hosts
+   * only; elsewhere (an integration that cannot take a base URL, or a run that is not on a local Docker runner) the run keeps
+   * the key configured on its runner, and the line says so.
+   */
+  function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered = false): ReadinessResult {
     const bound = route(pinned).connection;
-    const egress = runtime === "docker" ? `Docker egress limited to ${bound?.hosts.join(", ")} and ${pinned.harness}'s own model endpoints` : `no egress limit on ${runtime} runs`;
+    const name = bound?.name ?? pinned.connectionId;
+    const hosts = bound?.hosts.join(", ");
+    if (brokered) {
+      return { probe: "model connection", ok: true, blocking: false, durationMs: 0,
+        detail: `${name} · Docker egress limited to ${hosts}. Studio's model proxy signs this run's model requests with this connection's key; ${integrationId} never holds it.` };
+    }
+    const egress = runtime === "docker" ? `Docker egress limited to ${hosts} and ${pinned.harness}'s own model endpoints` : `no egress limit on ${runtime} runs`;
     const runnerKey = RUNNER_KEY[pinned.harness] ? ` (${RUNNER_KEY[pinned.harness]})` : "";
+    const why = MODEL_BROKER_INTEGRATIONS[pinned.harness]?.includes(integrationId)
+      ? `Studio's model proxy signs requests for ${integrationId} on local Docker runs only`
+      : `${integrationId} cannot be pointed at Studio's model proxy`;
     return { probe: "model connection", ok: true, blocking: false, unsupported: true, durationMs: 0,
-      detail: `${bound?.name ?? pinned.connectionId} · ${egress}. Studio's model proxy cannot sign requests for ${integrationId} yet, so this run uses the key configured on its runner${runnerKey}, not this connection's key.` };
+      detail: `${name} · ${egress}. ${why}, so this run uses the key configured on its runner${runnerKey}, not this connection's key.` };
   }
 
   return { list, connection: (id: string) => view(connection(id)), create, replaceKey, probe, revoke,
-    profiles, profile, createProfile, updateProfile, deleteProfile, planProfile, route, preflight };
+    profiles, profile, createProfile, updateProfile, deleteProfile, planProfile, route, broker, preflight };
 }
 
 export type ModelConnectionService = ReturnType<typeof createModelConnectionService>;
