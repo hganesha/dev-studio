@@ -7,6 +7,7 @@ import type { ExecutionPlan, PromptRef, RepositoryKnowledgeRef, WorkPackage } fr
 import type { InitiativeSummary, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { PlanRevisions } from "./PromptVariants";
 import { StepSkills } from "./StepSkills";
+import { StepTools } from "./ToolEvidence"; // wave 2 merge: chunk A's tool grants
 import { PlanProfile } from "./ExecutionProfiles"; // wave2-B2
 
 export interface Overrides { network?: string; runnerId?: string; harness?: string; briefVariant?: string }
@@ -137,6 +138,7 @@ function StepDrawer({ pkg, wp, plan, planId, overrides, summaryId, reload, go, c
       </>}
       {wp && <TierSection wp={wp} plan={plan} planId={planId} reload={reload} />}
       {wp && <StepSkills wp={wp} plan={plan} planId={planId} reload={reload} />}
+      {wp && <StepTools wp={wp} />}
       {wp && <PublishSection planId={planId} pkgId={pkg.id} reload={reload} />}
       {waitsFor.length > 0 && <p className="muted">Waits for: {waitsFor.join(", ")}</p>}
       {ready && !ready.ready && pkg.state === "Planned" && <div className="warnbox">{ready.reasons.map((r: string) => <div key={r}>{r}</div>)}</div>}

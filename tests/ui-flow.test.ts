@@ -12,6 +12,7 @@ import { build } from "vite";
 import { createPlatform } from "../apps/control-plane/src/platform.ts";
 import { registerRoutes } from "../apps/control-plane/src/routes.ts";
 import { packageKey } from "../packages/persistence/store.ts";
+import { compileToolManifest, toolGrant } from "../packages/studio-tools/registry.ts";
 import { dispatchable, ELIGIBILITY_LABEL, previewReadiness, runnerCounts, runnerEligibility, smallestWorkload } from "../apps/studio-web/src/runnerReadiness.ts";
 import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
@@ -538,6 +539,65 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(dialog.getByText(/From the project skill profile, step 1 of 1/));
     assert.equal(await dialog.getByText("database.migration@1.1.0").count(), 0, "the dropped skill leaves the step");
     await page.keyboard.press("Escape");
+  });
+
+  // wave 2 merge: chunk A's Studio tools in the Plan drawer, Run and Review, and the words for a tool that stopped an attempt
+  await t.test("tools: the Plan drawer lists a step's Studio tools, Run and Review show each call, and a blocked tool says what to do", async () => {
+    const task = await studio.createInitiative("Read the spec through Studio tools", "Write notes.txt", [ini.repositoryIds[0]], "feature", { test: "true" });
+    const plan = await studio.planInitiative(task.id);
+    const wp = plan.packages[0];
+    wp.spec.toolGrants = [toolGrant("package.get_spec"), { ...toolGrant("contract.get_schema"), required: false }];
+    wp.spec.scope = { writable: ["notes.txt"], protected: [] };
+    wp.spec.execution = { ...wp.spec.execution, preferredHarness: "fixture", fallbackHarnesses: [], maxAttempts: 1, fixture: { stepDelayMs: 5, edits: [{ path: "notes.txt", content: "ok\n" }] } };
+    await page.goto(`${base}/#/work/${task.id}/plan`);
+    await page.getByRole("button", { name: /^Open details for / }).first().click();
+    const drawer = page.getByRole("region", { name: "Studio tools" });
+    await see(drawer.getByText("package.get_spec@1"));
+    await see(drawer.getByText("Required", { exact: true }));
+    await see(drawer.getByText("Optional", { exact: true }));
+    await see(drawer.getByText(/A required tool needs a native runner and fixture\.cli or claude\.cli/));
+    await shot("merge-plan-tools");
+    await page.keyboard.press("Escape");
+
+    // a native fixture run attaches Studio's server and calls both tools
+    studio.approvePlan(plan.id);
+    const ex = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture", runnerId: studio.local.runnerId });
+    const deadline = Date.now() + 60_000;
+    while (!["Succeeded", "Failed", "Cancelled"].includes(ex.state)) { assert.ok(Date.now() < deadline, "the run finishes"); await new Promise(r => setTimeout(r, 100)); }
+    assert.equal(ex.state, "Succeeded", ex.error);
+    assert.equal(ex.tools?.invocations.length, 2);
+    await page.goto(`${base}/#/work/${task.id}/run?ex=${ex.executionId}`);
+    const summary = page.getByText("Tools: Attached · 2 calls, 2 succeeded", { exact: true });
+    await see(summary);
+    await summary.click();
+    const calls = page.getByRole("table", { name: "Tool calls" });
+    // the app's shared badge says "Done" for a call that succeeded
+    await see(calls.getByRole("row").filter({ hasText: "package.get_spec@1" }).getByText("Done", { exact: true }));
+    await see(calls.getByRole("row").filter({ hasText: "contract.get_schema@1" }).getByText("Done", { exact: true }));
+    await see(page.getByText(/MCP initialize and tools\/list matched the approved catalog/));
+    await see(page.getByText("Probe passed", { exact: true }));
+    await shot("merge-run-tools");
+    await page.goto(`${base}/#/work/${task.id}/review`);
+    const step = page.locator("details.step-change").filter({ hasText: "attempt 1" }).first();
+    await see(step);
+    if (!await step.evaluate((d: HTMLDetailsElement) => d.open)) await step.locator("summary").first().click();
+    await see(step.getByText("Tools: Attached · 2 calls, 2 succeeded", { exact: true }));
+
+    // the same step placed where Studio cannot relay a required tool: the reason names the tool and says what to do
+    const reason = compileToolManifest(studio.store.state.plans[plan.id], wp.metadata.id, "EX-TOOLS-BLOCKED", null, "docker").blockedReasons[0];
+    assert.equal(reason, "Required Studio tool package.get_spec has no relay on the docker runtime");
+    studio.store.mutate(s => {
+      s.executions["EX-TOOLS-BLOCKED"] = { executionId: "EX-TOOLS-BLOCKED", attempt: 2, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture",
+        state: "Failed", error: reason, blocked: { reasons: [reason] }, tools: { manifestDigest: "sha256:" + "0".repeat(64), attached: [], invocations: [] },
+        idempotencyKey: "EX-TOOLS-BLOCKED", startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), steering: [] } as any;
+    });
+    await page.goto(`${base}/#/work/${task.id}/run?ex=EX-TOOLS-BLOCKED`);
+    const note = page.getByRole("note").filter({ hasText: reason });
+    await see(note);
+    await see(note.getByText(/Studio tools reach an agent only on a native runner for now/));
+    await see(page.getByText("Tools: Stopped before the first turn", { exact: true }));
+    await shot("merge-run-tool-blocked");
+    studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
   });
 
   // ── wave2-B5: the four eligibility words and three attention links. A seeded runner daemon on the dedicated-VM runtime (which no

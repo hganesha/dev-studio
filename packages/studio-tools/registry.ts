@@ -60,11 +60,12 @@ export function compileToolManifest(plan: ExecutionPlan, wpId: string, execution
     for (const grant of grants) {
       const def = Object.hasOwn(TOOL_REGISTRY, grant.id) ? TOOL_REGISTRY[grant.id as ToolDefinition["id"]] : undefined;
       let reason: string | undefined;
-      if (!def) reason = "Required Studio tool is missing from the registry";
+      // each reason names its tool, so preflight and the Run view can say which one (wave 2 merge)
+      if (!def) reason = `Required Studio tool ${String(grant.id).slice(0, 80)} is missing from the registry`;
       else if (grant.version !== def.version || grant.schemaDigest !== undefined && grant.schemaDigest !== def.schemaDigest) {
         reason = `Studio tool version or schema mismatch for ${def.id}`;
-      } else if (runtime !== "native") reason = "Required Studio tool has no relay on this runtime";
-      else if (integrationId !== "fixture.cli" && integrationId !== "claude.cli") reason = "Required Studio tool cannot attach to this integration";
+      } else if (runtime !== "native") reason = `Required Studio tool ${def.id} has no relay on the ${runtime ?? "chosen"} runtime`;
+      else if (integrationId !== "fixture.cli" && integrationId !== "claude.cli") reason = `Required Studio tool ${def.id} cannot attach to ${integrationId ?? "this integration"}`;
       if (reason) {
         if (grant.required !== false && !blockedReasons.includes(reason)) blockedReasons.push(reason);
       } else if (def && !tools.includes(def)) tools.push(def);

@@ -5,6 +5,7 @@ import { useAction, useApi, useEventStream } from "../hooks";
 import { ago, Badge, Btn, Card, CheckMark, checkLabel, Disclosure, Empty, humanState, KV, Loading, short, time } from "../ui";
 import { ActivityFeed, Timeline } from "./timeline";
 import { SkillEvidence } from "./SkillEvidence";
+import { ToolEvidence } from "./ToolEvidence"; // wave 2 merge: chunk A's tool evidence
 import { Steering } from "./Steering"; // wave2-B3
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
@@ -199,7 +200,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
             <div className="stack" style={{ gap: 8 }}>{checks.map((c: any) => <div key={c.name}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b><div className="dim">{c.detail}</div></div>)}</div>
             <p className="dim" style={{ marginTop: 10 }}>The agent's own claims never decide anything. Only these platform checks do.</p>
           </Card>}
-          {!!ex.tools?.attached?.length && <p className="dim">Studio tools attached · {ex.tools.invocations.length} calls · {ex.tools.invocations.filter((call: { outcome: string }) => call.outcome === "succeeded").length} succeeded</p>}
+          <ToolEvidence attempt={ex} />
           <SkillEvidence evidence={ex.skillEvidence} />
           {ex.state === "Succeeded" && detail.evidence?.preview && <BuildPreview key={ex.executionId} executionId={ex.executionId} preview={detail.evidence.preview} />}
 
