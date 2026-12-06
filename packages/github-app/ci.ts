@@ -200,6 +200,8 @@ export function createGitHubCi(d: GitHubCiDeps) {
   function studioHead(host: string, githubRepositoryId: number, sha: string, branches: string[] = []) {
     if (branches.some(b => b.startsWith(DELIVERY_PREFIX))) return true;
     if (Object.values(s().githubPullRequests).some(p => p.host === host && p.githubRepositoryId === githubRepositoryId && p.heads.some(h => h.sha === sha))) return true;
+    // wave3-B1: a Studio merge's merge-group commit (while queued) and its merge commit (post-merge CI) are tracked too
+    if (Object.values(s().githubMerges ?? {}).some(op => op.githubRepositoryId === githubRepositoryId && (op.mergeCommitSha === sha || op.queue?.mergeGroupSha === sha))) return true;
     return Object.values(s().deliveries).some(dl => dl.pullRequest && dl.ref?.endsWith(`@${sha}`)) ||
       Object.values(s().batches).some(b => b.validatedHead === sha || b.acceptedHead === sha);
   }

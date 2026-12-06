@@ -1405,6 +1405,118 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    get:
+      tags: [GitHub App]
+      operationId: getMergePanel
+      summary: Read the ready panel for a task's delivered pull requests
+      description: wave3-B1. What Studio last read from GitHub about each pull request's merge requirements, and what was sent.
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergePanel'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [GitHub App]
+      operationId: authorizeMerge
+      summary: Authorize and submit one merge, or join the merge queue
+      description: wave3-B1. Bound to the facts the approver saw. Studio reads GitHub again; a change or an outstanding requirement answers 409 with the reasons and the new facts, and nothing is sent.
+      x-studio-roles: [approver, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MergeAuthorizationRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge/recheck:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    post:
+      tags: [GitHub App]
+      operationId: recheckMerge
+      summary: Read merge readiness from GitHub now and settle anything already sent
+      x-studio-roles: [operator, approver, admin]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deliveryId: {type: string}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeRecheckResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge/ready-for-review:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    post:
+      tags: [GitHub App]
+      operationId: markReadyForReview
+      summary: Mark a Studio draft pull request ready for review
+      x-studio-roles: [approver, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deliveryId: {type: string}
+                headSha: {type: string}
+              required: [deliveryId, headSha]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/initiatives/{id}/plan:
     parameters:
       - name: id
@@ -3934,6 +4046,126 @@ components:
             dismissed: {type: number}
           required: [approved, changesRequested, commented, dismissed]
       required: [state, total, passed, failed, pending, waiting, other, failing, waitingOn, checks, requested, reviews]
+    MergePanel:
+      description: wave3-B1. The ready panel per delivered pull request, from what Studio last read on GitHub (no GitHub call).
+      type: object
+      properties:
+        canAct: {type: boolean, description: Whether the caller may mark ready or merge (an approver or admin, or no sign-in).}
+        note: {type: string}
+        pullRequests:
+          type: array
+          items: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [canAct, pullRequests]
+    MergePanelEntry:
+      type: object
+      properties:
+        deliveryId: {type: string}
+        repository: {type: string}
+        number: {type: number}
+        url: {type: string}
+        supported: {type: boolean}
+        note: {type: string}
+        deliveredHead: {type: string}
+        head: {type: string}
+        pullState: {type: string, enum: [open, closed, merged]}
+        draft: {type: boolean}
+        facts: {$ref: '#/components/schemas/GitHubMergeability'}
+        stale:
+          type: array
+          items: {type: string}
+        permissions:
+          type: object
+          properties:
+            merge: {type: boolean}
+            readyForReview: {type: boolean}
+            detail: {type: string}
+          required: [merge, readyForReview]
+        merge: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        readyForReview: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        unused: {type: object, additionalProperties: true}
+        postMerge: {type: object, additionalProperties: true}
+        mergeGroup: {type: object, additionalProperties: true}
+      required: [deliveryId, repository, number, supported, pullState, draft, permissions]
+    GitHubMergeability:
+      type: object
+      properties:
+        pullRequestNodeId: {type: string}
+        headSha: {type: string}
+        baseBranch: {type: string}
+        baseSha: {type: string}
+        mergeable: {type: [boolean, 'null']}
+        mergeableState: {type: string}
+        mode: {type: string, enum: [direct, queue]}
+        methods:
+          type: array
+          items: {type: string, enum: [merge, squash, rebase]}
+        requirements:
+          type: array
+          items:
+            type: object
+            properties:
+              key: {type: string}
+              kind: {type: string, enum: [open, ready-for-review, mergeable, check, review, rule, permission]}
+              label: {type: string}
+              met: {type: boolean}
+              detail: {type: string}
+            required: [key, kind, label, met]
+        ready: {type: boolean}
+        policyRevision: {type: string}
+        checkedAt: {type: string}
+        changed:
+          type: array
+          items: {type: string}
+      required: [pullRequestNodeId, headSha, baseBranch, baseSha, mergeable, mergeableState, mode, methods, requirements, ready, policyRevision, checkedAt]
+    GitHubMergeOperation:
+      type: object
+      properties:
+        key: {type: string}
+        kind: {type: string, enum: [merge, ready-for-review]}
+        state: {type: string, enum: [requested, queued, rejected, merged, done]}
+        headSha: {type: string}
+        method: {type: string}
+        mode: {type: string}
+        mergeCommitSha: {type: string}
+        queue: {type: object, additionalProperties: true}
+        actor: {type: string}
+        detail: {type: string}
+      required: [key, kind, state, headSha, actor]
+      additionalProperties: true
+    MergeAuthorizationRequest:
+      description: The facts the approver saw. Studio reads GitHub again and sends only if they still hold and every requirement is met.
+      type: object
+      properties:
+        deliveryId: {type: string}
+        headSha: {type: string}
+        baseBranch: {type: string}
+        baseSha: {type: string}
+        method: {type: string, enum: [merge, squash, rebase]}
+        mode: {type: string, enum: [direct, queue]}
+        policyRevision: {type: string}
+        pullRequestNodeId: {type: string}
+      required: [deliveryId, headSha, baseBranch, baseSha, method, mode, policyRevision]
+    MergeActionResponse:
+      type: object
+      properties:
+        operation: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        entry: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [operation]
+    MergeRecheckResponse:
+      type: object
+      properties:
+        notes:
+          type: array
+          items:
+            type: object
+            properties:
+              deliveryId: {type: string}
+              note: {type: string}
+            required: [deliveryId, note]
+        pullRequests:
+          type: array
+          items: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [notes, pullRequests]
     CiTimelineEntry:
       type: object
       properties:

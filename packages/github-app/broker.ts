@@ -50,7 +50,9 @@ export class CredentialBroker {
     if (scope.operation !== "inventory" && !repositoryIds.length) throw new GitHubAccessError("a repository-scoped GitHub operation needs a repository");
     if (repositoryIds.some(id => !Number.isSafeInteger(id) || id < 1)) throw new GitHubAccessError("invalid GitHub repository ID", 400);
     const permissions = OPERATION_PERMISSIONS[scope.operation];
-    const key = JSON.stringify([app.host, app.appId, app.keyGeneration, scope.installationId, repositoryIds, permissions]);
+    // wave3-B1: a merge or ready-for-review credential is its own, never one minted for a push or a draft with the same grant
+    const own = scope.operation === "merge" || scope.operation === "ready-for-review" ? [scope.operation] : [];
+    const key = JSON.stringify([app.host, app.appId, app.keyGeneration, scope.installationId, repositoryIds, permissions, ...own]);
     const hit = this.cache.get(key);
     if (hit && hit.expiresAt - this.now() > REFRESH_MARGIN_MS) return hit.token;
     let mint = this.pending.get(key);
@@ -108,6 +110,16 @@ export class CredentialBroker {
   async asInstallation(scope: TokenScope, path: string, init: { method?: string; body?: object } = {}) {
     const app = this.credentials(scope.connectionId);
     return this.request(`${app.apiBase}${path}`, { ...init, bearer: await this.token(scope) });
+  }
+
+  /**
+   * wave3-B1: one GraphQL request with an installation token for this scope. GitHub.com serves GraphQL at `/graphql` on the API
+   * host; GitHub Enterprise Server at `/api/graphql` beside `/api/v3`.
+   */
+  async graphql(scope: TokenScope, query: string, variables: Record<string, unknown>) {
+    const app = this.credentials(scope.connectionId);
+    const url = app.apiBase.endsWith("/api/v3") ? `${app.apiBase.slice(0, -3)}graphql` : `${app.apiBase}/graphql`;
+    return this.request(url, { method: "POST", bearer: await this.token(scope), body: { query, variables } });
   }
 
   /**

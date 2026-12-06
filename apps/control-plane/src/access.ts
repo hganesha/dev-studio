@@ -85,6 +85,7 @@ const operatorPosts = new Set([
   "/api/prompts/:id/trial",
   "/api/initiatives/:id/execution-profile", // wave2-B2: a task's own profile, like its other options
   "/api/initiatives/:id/github-ci/refresh", // wave2-B1: read a delivered draft's CI from GitHub now
+  "/api/initiatives/:id/merge/recheck", // wave3-B1: read a pull request's readiness from GitHub now (a read; it merges nothing)
 ]);
 const approverPosts = new Set([
   "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/packages/:pkg/skills/:skill/binding-policy",
@@ -93,6 +94,7 @@ const approverPosts = new Set([
   "/api/integration/enqueue", "/api/delivery/:id/publish",
   "/api/executions/:id/interactions/:requestId/approval",
   "/api/prompts/:id/revisions", "/api/prompts/:id/activate", "/api/prompts/:id/export",
+  "/api/initiatives/:id/merge", "/api/initiatives/:id/merge/ready-for-review", // wave3-B1: an approver authorizes each merge
 ]);
 /** PUT routes an approver may call (any other PUT needs an admin). */
 const approverPuts = new Set(["/api/prompts/:id/variants/:name"]);

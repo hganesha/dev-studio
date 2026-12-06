@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { Platform } from "./platform.ts";
 import { scrubSecrets } from "../../../packages/persistence/secrets.ts";
+import { MergeRefusal } from "../../../packages/github-app/merge.ts"; // wave3-B1
 
 /**
  * GitHub App connections, installations, repository import and the outbound write journal (wave1-B5). When sign-in is
@@ -42,6 +43,19 @@ export async function registerGitHubRoutes(app: FastifyInstance, p: Platform) {
     return { results, timeline: p.githubCi.timeline(req.params.id) };
   }));
   app.get("/api/github/bindings/:id/detail", wrap(async (req) => p.githubCi.bindingDetail(req.params.id)));
+  // wave3-B1: governed merge. The panel reads what Studio holds; Recheck, Mark ready and Merge read GitHub at that moment.
+  // A refusal (409) carries the reasons and the pull request's new facts, so the panel can show what changed.
+  const merging = (fn: (req: any) => any) => async (req: any, reply: FastifyReply) => {
+    try { return await fn(req); }
+    catch (e: any) {
+      if (e instanceof MergeRefusal) return reply.code(409).send({ error: e.message, reasons: e.reasons, ...(e.entry && { pullRequest: e.entry }) });
+      return fail(reply, e);
+    }
+  };
+  app.get("/api/initiatives/:id/merge", wrap(async (req) => p.githubMerge.panel(initiative(req.params.id), req.studioIdentity)));
+  app.post("/api/initiatives/:id/merge/recheck", merging(async (req) => p.githubMerge.recheck(initiative(req.params.id), typeof req.body?.deliveryId === "string" ? req.body.deliveryId : undefined)));
+  app.post("/api/initiatives/:id/merge/ready-for-review", merging(async (req) => p.githubMerge.markReady(initiative(req.params.id), req.body ?? {}, req.studioIdentity)));
+  app.post("/api/initiatives/:id/merge", merging(async (req) => p.githubMerge.merge(initiative(req.params.id), req.body ?? {}, req.studioIdentity)));
   // the inbox, newest first: what arrived and what Studio did with it (normalized facts only; never a payload)
   app.get("/api/github/webhook-deliveries", wrap(async () => Object.values(p.store.state.githubWebhookInbox)
     .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt)).slice(0, 200)

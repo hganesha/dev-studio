@@ -876,3 +876,123 @@ test("a delivered draft's GitHub timeline, its failing CI in attention, and the 
   await see(page.getByText("Polling only when asked"));
   assert.deepEqual(problems, [], "the browser reported no script errors");
 });
+
+// wave3-B1 (GitHub Phase 5, Calm Slice 5): the ready panel on Deliver, in both themes: a blocked requirement, a stale head, a
+// moved base that leaves an authorization unused, and a merge by an approver
+test("the ready panel shows each requirement, blocks merging until GitHub's are met, says what changed, and merges once", { timeout: 300_000 }, async t => {
+  const { mergeHeadline } = await import("../apps/studio-web/src/views/MergePanel.tsx");
+  const unread = { deliveryId: "D", repository: "acme/widgets", number: 1, supported: true, pullState: "open", draft: false, permissions: { merge: true, readyForReview: true } } as any;
+  assert.equal(mergeHeadline(unread).badge, "Not checked yet");
+  assert.equal(mergeHeadline({ ...unread, merge: { state: "queued", queue: { position: 2 } } }).text, "In the merge queue at position 2. GitHub merges it once the merge group's checks pass.");
+  assert.equal(mergeHeadline({ ...unread, merge: { state: "requested" } }).badge, "Submitted", "submitted, queued and merged are told apart");
+
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); }
+  catch (e: any) { return t.skip(`Chromium could not start here: ${String(e.message).split("\n")[0]}`); }
+  const out = mkdtempSync(join(tmpdir(), "devstudio-web-merge-"));
+  t.after(async () => { await browser.close(); rmSync(out, { recursive: true, force: true }); });
+  await build({ configFile: join(root, "apps/studio-web/vite.config.ts"), logLevel: "silent", build: { outDir: out, emptyOutDir: true } });
+
+  const { connectedStudio, deliveredDraft, PRODUCER_IDS } = await import("./github-fixture.ts");
+  const { fx, p, connection } = await connectedStudio(join(DATA, "ui-merge"));
+  const { initiative, head, branch, number } = await deliveredDraft(p, connection.id, "Merge from Deliver");
+  fx.ci.rules.set("101:main", [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "test", integration_id: PRODUCER_IDS["github-actions"] }] } },
+    { type: "pull_request", parameters: { required_approving_review_count: 1 } }]);
+  fx.checkRun(101, { head_sha: head, name: "test", conclusion: "success", branch });
+
+  const app = Fastify({ forceCloseConnections: true });
+  await registerRoutes(app, p);
+  await app.register(fastifyStatic, { root: out, prefix: "/" });
+  app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(() => app.close());
+  const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" })).newPage();
+  const problems: string[] = [];
+  page.on("pageerror", (e: Error) => problems.push(e.message));
+  const see = (locator: any, timeout = 15_000) => locator.waitFor({ state: "visible", timeout });
+  const shots = process.env.DEVSTUDIO_SHOTS;
+  if (shots) mkdirSync(shots, { recursive: true });
+
+  await page.goto(`${base}/#/work/${initiative.id}/deliver`);
+  const panel = page.getByLabel(`Merge acme/widgets #${number}`);
+  await see(panel);
+  await see(panel.getByText("Not checked yet", { exact: true }));
+  const mergeButton = panel.getByRole("button", { name: "Merge", exact: true });
+  assert.equal(await mergeButton.isDisabled(), true, "nothing can merge before Studio reads GitHub");
+
+  // a draft: marking it ready is its own action; the review the rules require is still outstanding, so Merge stays off
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready for review, not a draft"));
+  await panel.getByRole("button", { name: "Mark ready for review" }).click();
+  await panel.getByRole("button", { name: "Mark ready for review" }).waitFor({ state: "detached", timeout: 15_000 });
+  await see(panel.getByText("Not ready", { exact: true }));
+  const review = panel.getByRole("listitem").filter({ hasText: "1 approving review on this commit" });
+  await see(review);
+  assert.match(await review.textContent(), /outstanding/);
+  assert.equal(await mergeButton.isDisabled(), true, "a blocked requirement keeps Merge off");
+  for (const words of ["Reviewed head", "Target", "Method"]) await see(panel.getByText(words, { exact: true }));
+  await see(panel.getByLabel("Merge method"));
+
+  // both themes, at two widths: the panel reads and nothing overflows
+  const fits = async (label: string) => {
+    for (const theme of THEMES) for (const width of [1024, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((th: string) => { document.documentElement.dataset.theme = th; }, theme);
+      await see(panel);
+      const m = await page.evaluate(() => {
+        const main = document.querySelector(".main") as HTMLElement;
+        const bad = document.querySelector(".warnbox, .check-bad") as HTMLElement | null;
+        return { page: document.documentElement.scrollWidth - window.innerWidth, main: main.scrollWidth - main.clientWidth,
+          color: bad ? getComputedStyle(bad).color : "", background: getComputedStyle(document.body).backgroundColor };
+      });
+      const where = `${label} at ${width}px (${theme})`;
+      assert.ok(m.page <= 0 && m.main <= 0, `the merge panel overflows: ${where}`);
+      assert.ok(m.color && m.color !== m.background, `an outstanding requirement is visible: ${where}`);
+      if (shots) await page.screenshot({ path: join(shots, `merge-${label}-${theme}-${width}.png`), fullPage: true });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  };
+  await fits("blocked");
+
+  // a reviewer approves, then someone pushes: the webhook makes the panel say what changed, and Merge waits for Recheck
+  fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: head });
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready", { exact: true }));
+  const enabled = () => page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent === "Merge" && !b.hasAttribute("disabled")), undefined, { timeout: 15_000 });
+  await enabled();
+  const moved = await fx.commitOnGitHub(101, branch, "late.txt", "pushed after review");
+  fx.checkRun(101, { head_sha: moved, name: "test", conclusion: "success", branch });
+  fx.clock.now += 1000;
+  fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: moved });
+  fx.touchPull(number);
+  p.githubCi.receive(fx.webhook("pull_request", await fx.pullPayload(number, "synchronize")));
+  await p.githubCi.drain();
+  await see(panel.getByText(new RegExp(`The head moved from ${head.slice(0, 8)} to ${moved.slice(0, 8)}`)), 20_000);
+  await see(panel.getByText("Out of date", { exact: true }));
+  assert.equal(await mergeButton.isDisabled(), true, "a stale head keeps Merge off until Recheck");
+  await fits("stale");
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready", { exact: true }));
+  await see(panel.getByText(moved.slice(0, 10), { exact: false }).first());
+  await enabled();
+
+  // the base moves after the approver looked: Merge sends nothing, and the panel says why, with GitHub's new facts
+  const mainNow = await fx.commitOnGitHub(101, "main", "other.txt", "someone else's change");
+  await mergeButton.click();
+  await see(panel.getByText(/was not sent, because GitHub changed/));
+  await see(panel.getByText(new RegExp(`main moved from \\w+ to ${mainNow.slice(0, 8)}`)).first());
+  assert.equal(fx.merges.length, 0);
+
+  // with the new facts in front of them, the approver merges; GitHub's merge commit is shown
+  await enabled();
+  await mergeButton.click();
+  await see(panel.getByText("Merged", { exact: true }), 20_000);
+  const pull = fx.pulls.find(x => x.number === number)!;
+  await see(panel.getByText(new RegExp(`^Merged as ${pull.mergeCommitSha!.slice(0, 8)}`)));
+  assert.deepEqual(fx.merges.map(x => x.sha), [moved]);
+  assert.equal(await panel.getByRole("button", { name: "Merge", exact: true }).count(), 0, "nothing more to send");
+  assert.deepEqual(problems, [], "the browser reported no script errors");
+});

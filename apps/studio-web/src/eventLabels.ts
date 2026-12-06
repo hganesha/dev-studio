@@ -29,6 +29,17 @@ const LABELS: Record<string, string> = {
   "github.source.fetched": "Source fetched from GitHub",
   "github.operation.blocked": "GitHub delivery stopped",
   "github.webhook.rejected": "GitHub event refused (bad signature)", // wave2-B1
+  // wave3-B1: governed merge
+  "github.merge.authorized": "Merge authorized",
+  "github.merge.stale": "Merge not sent: GitHub changed",
+  "github.merge.refused": "Merge not sent",
+  "github.merge.requested": "Merge sent to GitHub",
+  "github.merge.queued": "Joined the merge queue",
+  "github.merge.rejected": "GitHub did not merge",
+  "github.merge.merged": "Merged on GitHub",
+  "github.pull-request.ready.requested": "Asked GitHub to mark ready for review",
+  "github.pull-request.ready": "Marked ready for review",
+  "github.pull-request.ready.rejected": "GitHub did not mark it ready for review",
   "contract.approved": "Contract approved",
   "environment.requirements.extracted": "Workspace needs worked out",
   "environment.compiled": "Workspace recipe prepared",

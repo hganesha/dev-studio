@@ -26,6 +26,7 @@ import { GitHubPublisher } from "../../../packages/integration-engine/github.ts"
 import { DesktopGitHubPublisher, PersonalGitHub } from "../../../packages/integration-engine/personal-github.ts";
 import { createGitHubService, GitHubAppPublisher, RoutingPublisher, type GitRunner } from "../../../packages/github-app/index.ts";
 import { createGitHubCi } from "../../../packages/github-app/ci.ts"; // wave2-B1
+import { createGitHubMerge } from "../../../packages/github-app/merge.ts"; // wave3-B1
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -194,6 +195,10 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     legacyToken: () => process.env.DEVSTUDIO_GITHUB_TOKEN, legacyPolling: opts.github?.legacyPolling ?? process.env.DEVSTUDIO_GITHUB_TOKEN_CI_POLLING === "1" });
   void githubCi.drain(); // deliveries stored before a restart and not yet processed
   githubCi.start(opts.github?.ciPollMs ?? 0);
+  // wave3-B1: governed merge and queue. Anything sent before a restart whose outcome was not settled is read back from GitHub.
+  const githubMerge = createGitHubMerge({ store, ledger, svc: github });
+  const mergesReconciled = githubMerge.reconcileAll().catch(() => 0);
+  githubMerge.start(opts.github?.ciPollMs ?? 0);
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, pullRequests, undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
@@ -744,7 +749,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
   return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
-    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); }, githubSettings, selectGitHub, githubCi,
+    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
+    githubMerge, mergesReconciled, // wave3-B1
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
