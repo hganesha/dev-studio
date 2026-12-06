@@ -4,9 +4,11 @@ import { once } from "node:events";
 import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { googleInstanceProof } from "../adapters/cloud-gcp/google.ts";
 import { ROOT } from "../packages/common/fsutil.ts";
 
 async function instanceProof(provider: string, origin: string, nonce: string): Promise<string> {
+  if (provider === "gcp") return googleInstanceProof(origin, nonce);
   if (provider === "azure") {
     const url = "http://169.254.169.254/metadata/attested/document?api-version=2021-02-01&nonce=" + nonce;
     const response = await fetch(url, { headers: { Metadata: "true" }, signal: AbortSignal.timeout(5000), redirect: "error" });

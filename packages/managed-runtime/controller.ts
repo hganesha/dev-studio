@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CloudBuild, type CloudBuildConfig } from "../../adapters/cloud-gcp/build.ts";
+import { GcePool, type GceConfig } from "../../adapters/cloud-gcp/pool.ts";
 import { AcrBuilder, type AcrConfig } from "../../adapters/cloud-azure/build.ts";
 import { AzureScaleSet, type VmssConfig } from "../../adapters/cloud-azure/pool.ts";
 import type { ManagedImage, PhysicalRuntimePlan } from "../contracts/index.ts";
@@ -7,13 +9,10 @@ import { assertImage, Builds, buildRequest, pinnedImage } from "./builds.ts";
 import type { ImageBuilder, PoolDriver, PoolPolicy } from "./contracts.ts";
 import { WorkerPool, type PoolState } from "./pool.ts";
 
-interface ManagedConfig {
-  provider: "azure";
-  policy: PoolPolicy;
-  build: AcrConfig;
-  pool: VmssConfig;
-  pins: Record<string, string>;
-}
+type ManagedConfig = { policy: PoolPolicy; pins: Record<string, string> } & (
+  | { provider: "azure"; build: AcrConfig; pool: VmssConfig }
+  | { provider: "gcp"; build: CloudBuildConfig; pool: GceConfig }
+);
 
 /** Replace the symbolic base and sidecar images with the deployment's approved mirror digests.
  * Only a generated single-stage toolchain recipe is accepted. ACR quick builds use a plain RUN. */
@@ -63,7 +62,14 @@ export function createManagedRuntime(dataDir: string, state: PoolState) {
     throw new Error("managed deployment requires hosted mode, controller authentication and HTTPS");
   }
   const config: ManagedConfig = JSON.parse(readFileSync(file, "utf8"));
-  if (config.provider !== "azure" || !config.pins || !Object.keys(config.pins).length) throw new Error("invalid managed deployment configuration");
+  if (!config.pins || !Object.keys(config.pins).length) throw new Error("missing managed image pins");
+  if (config.provider === "gcp") {
+    if (config.build.project !== config.pool.project || config.policy.platform.architecture !== "amd64" ||
+        config.build.buildAccount === config.pool.workerAccount) throw Error("GCP needs separate same-project build and worker roles on Linux amd64");
+    return new ManagedRuntime(config.policy, new GcePool(config.pool, process.env.DEVSTUDIO_PUBLIC_ORIGIN), state, config.pins,
+      new CloudBuild(config.build), join(dataDir, "managed-builds", "gcp", config.build.project, config.build.region, config.build.repository));
+  }
+  if (config.provider !== "azure") throw new Error("invalid managed deployment configuration");
   return new ManagedRuntime(config.policy, new AzureScaleSet(config.pool), state, config.pins,
     new AcrBuilder(config.build), join(dataDir, "managed-builds", config.build.registry));
 }
