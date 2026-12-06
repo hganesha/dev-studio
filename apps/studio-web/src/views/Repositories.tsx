@@ -80,6 +80,7 @@ function KnowledgeReports({ repositoryId, initial }: { repositoryId: string; ini
 
 export function Repositories({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
   const [repos, err, reload] = useApi<any[]>("/repositories");
+  const [overview] = useApi<{ edition: string }>("/overview");
   const [bindings] = useApi<RepositoryBinding[]>("/github/bindings");
   const [selId, setSelId] = useState<string | null>(q.id ?? null);
   const [profile, setProfile] = useState<any>(null);
@@ -101,10 +102,11 @@ export function Repositories({ q, go }: { q: Record<string, string>; go: (to: st
               cols={[{ k: "name", h: "Name", r: (r) => <><b>{r.name}</b><div className="sub">{r.profile?.summary ?? r.kind}</div></> },
                 { k: "c", h: "", r: (r) => r.profile?.conflicts ? <Badge tone="attention">{plural(r.profile.conflicts, "conflict")}</Badge> : <span className="dim nowrap">{plural(r.profile?.facts ?? 0, "dependency", "dependencies")}</span> }]} />
           </Card>
-          <Card title="Register a repository">
+          {overview?.edition === "local-developer" && <Card title="Register a repository">
             <Field label="Absolute path on this machine"><input value={path} onChange={(e) => setPath(e.target.value)} placeholder="/home/me/src/my-service" /></Field>
             <Btn kind="primary" disabled={!path} busy={busy === "Register"} onClick={() => run("Register", () => api("/repositories/register", { path }), (r: any) => { reload(); setSelId(r.id); setPath(""); })}>Register & scan</Btn>
-          </Card>
+          </Card>}
+          {overview?.edition === "hosted" && <a href="#/work">Import from GitHub in Work</a>}
         </div>
         <div className="stack">
           {!repo ? <Empty>Select a repository.</Empty> : !profile ? <Card><Empty>Scanning…</Empty></Card> : <>

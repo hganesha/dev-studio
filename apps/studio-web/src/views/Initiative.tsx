@@ -47,7 +47,8 @@ function RunSettings({ stage, value, onChange, ov, pinned }: { pinned?: string; 
       hint="A named variant of the task brief from Settings → Prompts, for the steps started from here." value={value.briefVariant} onChange={briefVariant => set({ briefVariant })} />}
     {(stage === "review" || stage === "deliver") && <Field label="Deliver as">
       <select aria-label="Delivery method" value={value.strategy ?? ""} onChange={e => set({ strategy: e.target.value || undefined })}>
-        <option value="">Repository default</option><option value="local-commit">Local commit</option><option value="patch-bundle">Patch file</option><option value="pull-request">GitHub draft pull request</option>
+        <option value="">{ov?.edition === "hosted" ? "Patch file (default)" : "Repository default"}</option>
+        {ov?.edition !== "hosted" && <option value="local-commit">Local commit</option>}<option value="patch-bundle">Patch file</option><option value="pull-request">GitHub draft pull request</option>
       </select>
     </Field>}
   </Popover>;

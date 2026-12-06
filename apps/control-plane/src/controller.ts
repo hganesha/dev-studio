@@ -1,5 +1,5 @@
 import { databaseProfile, PostgresPersistence } from "../../../packages/persistence/postgres.ts";
-import Fastify from "fastify";
+import Fastify, { LogController } from "fastify";
 import fastifyStatic from "@fastify/static";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -11,10 +11,11 @@ import { STARTUP_VERSION, type ControllerReady, type LocalSession } from "../../
 import { createPlatform } from "./platform.ts";
 import { registerRoutes } from "./routes.ts";
 import { installAccess, installLoopbackAccess, loadAccessConfig } from "./access.ts";
+import { installSignIn, loadOidc } from "./hosted-sign-in.ts";
 import { claimProfile } from "./profile-lock.ts";
 import { webhookIngress } from "./github-webhook-ingress.ts";
 
-interface StartupOptions { onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; desktop?: boolean; secretsKey?: Buffer }
+interface StartupOptions { onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; hosted?: boolean; desktop?: boolean; secretsKey?: Buffer }
 
 async function closeListener(server: Server) {
   if (!server.listening) return;
@@ -24,7 +25,7 @@ async function closeListener(server: Server) {
   await closed;
 }
 
-export async function startController({ host, port, dataDir, desktop = false, secretsKey, onDatabaseLoss }: StartupOptions): Promise<LocalSession> {
+export async function startController({ host, port, dataDir, hosted = false, desktop = false, secretsKey, onDatabaseLoss }: StartupOptions): Promise<LocalSession> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Choose a port between 0 and 65535.");
   if (desktop && host !== "127.0.0.1") throw new Error("Desktop startup requires IPv4 loopback.");
   const access = loadAccessConfig(host);
@@ -33,6 +34,11 @@ export async function startController({ host, port, dataDir, desktop = false, se
   if (!databaseFile && databaseProfile(dataDir)) throw Error("This profile requires DEVSTUDIO_POSTGRES_FILE.");
   let database: PostgresPersistence | undefined;
   let ownershipTimer: NodeJS.Timeout | undefined;
+  if (hosted && (desktop || !access?.origin?.startsWith("https://"))) {
+    throw new Error("Hosted mode requires DEVSTUDIO_AUTH_FILE, an HTTPS DEVSTUDIO_PUBLIC_ORIGIN and server startup.");
+  }
+  const client = hosted ? await loadOidc() : undefined;
+  if (!client && access?.credentials.some(c => c.oidcSubject)) throw new Error("OIDC grants require a configured hosted OIDC client.");
   let accepting = false;
   let platform: Awaited<ReturnType<typeof createPlatform>> | undefined;
   // wave2-B1: GitHub's signed webhooks arrive on their own narrow ingress, in front of the Studio API and its access checks
@@ -41,6 +47,7 @@ export async function startController({ host, port, dataDir, desktop = false, se
   // During initialization, even a guessed URL cannot dispatch work.
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? "warn" },
+    logController: new LogController({ disableRequestLogging: hosted }),
     serverFactory: handler => createServer((req, res) => {
       if (accepting && (!database || database.healthy)) { if (!githubWebhooks(req, res)) handler(req, res); }
       else res.writeHead(503, { "retry-after": "1" }).end("Studio is starting or stopping.");
@@ -69,10 +76,11 @@ export async function startController({ host, port, dataDir, desktop = false, se
     if (databaseFile) database = new PostgresPersistence(dataDir, databaseFile);
     const studio = platform = await createPlatform({
       database, workspaceLimitsFile: !desktop && access ? process.env.DEVSTUDIO_WORKSPACE_LIMITS_FILE : undefined,
-      dataDir, secretsKey, desktopTargets: desktop, desktopGitHub: !access,
+      dataDir, secretsKey, hosted, desktopTargets: desktop, desktopGitHub: !access,
       // wave2-B1: without a public address no webhook arrives, so open drafts' CI is polled through the App (0 turns it off)
       github: { ciPollMs: Math.max(0, Number(process.env.DEVSTUDIO_GITHUB_CI_POLL_SECONDS ?? 60)) * 1000 },
     });
+    if (access && client) installSignIn(app, access, client);
     if (access) installAccess(app, access, ({ identity, ...operation }) =>
       studio.ledger.emitEvent({ eventType: "control-plane.operation", initiativeId: "-",
         actor: { type: identity.role === "runner" ? "system" : "human", identity: identity.id },
@@ -91,7 +99,7 @@ export async function startController({ host, port, dataDir, desktop = false, se
       version: STARTUP_VERSION, instanceId: randomUUID(), status: "ready",
       access: access ? "authenticated" : "loopback",
       backend: { os: studio.local.platform.os, arch: studio.local.platform.architecture },
-      capabilities: { web: hasWeb, native: true, docker: studio.dockerCaps.available,
+      capabilities: { web: hasWeb, native: !hosted, docker: studio.dockerCaps.available,
         harnesses: studio.local.installedComponents.filter(c => c.componentId.startsWith("harness.")).map(c => c.componentId.slice(8)) },
     };
     app.get("/api/startup", async (_req, reply) => reply.header("cache-control", "no-store").send(ready));
@@ -120,7 +128,7 @@ export async function startController({ host, port, dataDir, desktop = false, se
       }, 5000).unref();
     }
     accepting = true;
-    owner.publish(receipt, hasWeb && (host === "127.0.0.1" || host === "::1" || host === "localhost"));
+    owner.publish(receipt, !hosted && hasWeb && (host === "127.0.0.1" || host === "::1" || host === "localhost"));
 
     let closing: Promise<void> | undefined;
     function shutdown() {

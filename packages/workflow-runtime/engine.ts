@@ -55,6 +55,7 @@ interface Live { closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<
 export interface EngineDeps {
   admitExecution?: (initiativeId: string) => void;
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
+  hosted?: boolean;
   harnesses: HarnessRegistry; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
   verifyTree: VerifyTree;
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
@@ -128,6 +129,11 @@ export class WorkflowEngine {
     const wp = plan.packages.find((p) => p.metadata.id === wpId);
     if (!wp) throw new Error(`unknown work package ${wpId}`);
     if (plan.approvedDigest && approvedPlanDigest(plan) !== plan.approvedDigest) throw new Error("approved plan content changed");
+    if (this.d.hosted && (!plan.executionTarget || plan.executionTarget.runtime !== "docker" ||
+      !this.d.runnerInventory().some(r => r.runnerId === plan.executionTarget!.runnerId && r.jobTransport === "pull-v1" &&
+        r.runtimes.includes("docker") && r.status === "ready" && !r.executionUnavailable))) {
+      throw new Error("Hosted execution requires an approved online Docker worker.");
+    }
     if (plan.executionTarget) {
       if (opts.runnerId && opts.runnerId !== plan.executionTarget.runnerId) throw new Error("Dispatch runner differs from approved target");
       opts = { ...opts, runnerId: plan.executionTarget.runnerId };
@@ -363,10 +369,10 @@ export class WorkflowEngine {
     }
     // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
     // The executing runner can provide a different integration or binary version.
-    const discovered = hasBundledSkills(wp) ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
-    let skills = discovered
-      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered.integration.active), this.d.artifacts) : undefined;
-    if (skills) skills.harnessVersion = discovered!.version; // wave2-B4
+    const discovered = hasBundledSkills(wp) && !this.d.hosted ? await live.harness.discover() : undefined; // wave2-B4: its version gates skill discovery
+    let skills = hasBundledSkills(wp)
+      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, discovered?.integration.active), this.d.artifacts) : undefined;
+    if (skills) skills.harnessVersion = discovered?.version; // wave2-B4
     // wave2-A: fail impossible locks before provisioning. A different protocol or worker version
     // can still supply a binding for this harness, so resolve those after negotiation.
     if (skills) {
@@ -958,7 +964,7 @@ export class WorkflowEngine {
     const live = this.live.get(executionId);
     if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
     if (typeof instruction !== "string" || !instruction.trim() || instruction.length > 8_000) throw new Error("enter an instruction of 1 to 8000 characters");
-    const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (await live.harness.discover()).supports.steer);
+    const canSteer = !!live?.session && ex.state === "Running" && (live.session.interactive ?? (!this.d.hosted && (await live.harness.discover()).supports.steer));
     if (canSteer) {
       if (!live.session!.interactive && live.runtimeAdapter instanceof PullRuntimeAdapter) await live.runtimeAdapter.steer(live.runtime!, instruction);
       else await live.harness.steer(live.session!, instruction, interrupt);

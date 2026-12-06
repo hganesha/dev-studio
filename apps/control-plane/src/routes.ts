@@ -54,6 +54,26 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
+  if (p.hosted) {
+    const localOnly = new Set(["/api/local-folders/browse", "/api/repositories/register", "/api/demo/bootstrap", "/api/demo/preview",
+      "/api/prompts/:id/export", "/api/plans/:id/packages/:pkg/publishing"]);
+    app.addHook("preHandler", async (request, reply) => {
+      if (request.method === "GET" || request.method === "HEAD") return;
+      const route = request.routeOptions.url ?? "";
+      if (localOnly.has(route)) return reply.code(403).send({ error: "This action requires a local controller. Import repositories through a GitHub App." });
+      if (route === "/api/runners/register") {
+        const worker = request.body as RunnerRegistration;
+        if (request.studioIdentity?.role !== "runner" || worker?.jobTransport !== "pull-v1" || worker.platform?.os !== "linux" ||
+            !Array.isArray(worker.runtimes) || worker.runtimes.length !== 1 || worker.runtimes[0] !== "docker") {
+          return reply.code(403).send({ error: "Enroll a Linux Docker worker with its assigned runner credential." });
+        }
+      }
+      if (route === "/api/integration/enqueue" || route === "/api/delivery/:id/publish") {
+        const body = request.body as { strategy?: string } | undefined;
+        if (body?.strategy === "local-commit") return reply.code(403).send({ error: "Choose a patch or GitHub App draft in hosted mode." });
+      }
+    });
+  }
   registerCredentialRoutes(app, p, localController);
   await registerEnvironmentRoutes(app, p);
   await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
@@ -64,10 +84,11 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
 
   // ── overview ──
-  app.get("/api/overview", wrap(async () => {
+  app.get("/api/overview", wrap(async req => {
     const s = S();
     return {
-      edition: "local-developer", apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
+      edition: p.hosted ? "hosted" : "local-developer",
+      ...(p.hosted && { browserSession: !!req.studioBrowserSession, readyWorkers: p.runnerInventory().filter(r => r.status === "ready" && !r.executionUnavailable).length }), apiVersion: API_VERSION, meta: s.meta, reconciled: p.reconciled,
       counts: { repositories: Object.keys(s.repositories).length, initiatives: Object.keys(s.initiatives).length, executions: Object.keys(s.executions).length, activeExecutions: p.engine.activeCount(), environments: Object.keys(s.environments).length, events: p.ledger.size, components: p.registry.list().length },
       harnesses: await p.harnessAvailability(), docker: p.dockerCaps, localRunner: p.local, registryRevision: p.registry.revision, supervisor: p.supervisor.name, network: p.factory.networkReadiness(),
     };
@@ -235,6 +256,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
 
   // ── integration & delivery ──
   app.post("/api/integration/enqueue", wrap(async (req) => {
+    if (p.hosted && req.body && req.body.strategy === undefined) req.body.strategy = "patch-bundle";
     const ini = req.body.initiativeId as string;
     const planId = req.body.planId ?? S().initiatives[ini]?.planId;
     const plan = S().plans[planId];

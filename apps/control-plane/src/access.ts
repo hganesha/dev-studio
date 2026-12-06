@@ -10,11 +10,15 @@ type Role = typeof roles[number];
  * `projects`, when given, narrows that further to those projects. An admin sees every workspace.
  */
 export interface Identity { id: string; role: Role; runnerId?: string; workspaces?: string[]; projects?: string[] }
-interface Credential { identity: Identity; digest: Buffer }
-export interface AccessConfig { origin?: string; credentials: Credential[] }
+interface Credential { identity: Identity; digest?: Buffer; oidcSubject?: string }
+export interface AccessConfig {
+  origin?: string;
+  credentials: Credential[];
+  sessions?: { handles(request: FastifyRequest): boolean; authenticate(request: FastifyRequest): Identity | undefined };
+}
 
 declare module "fastify" {
-  interface FastifyRequest { studioIdentity?: Identity }
+  interface FastifyRequest { studioIdentity?: Identity; studioBrowserSession?: boolean }
 }
 
 const hash = (value: string) => createHash("sha256").update(value).digest();
@@ -40,20 +44,23 @@ export function loadAccessConfig(host: string, env: NodeJS.ProcessEnv = process.
 
 export function parseCredentials(config: unknown, origin?: string): AccessConfig {
   if (!Array.isArray(config) || !config.length) throw new Error("auth configuration requires an array of identities");
-  const ids = new Set<string>(), tokens = new Set<string>(), runners = new Set<string>();
+  const ids = new Set<string>(), tokens = new Set<string>(), subjects = new Set<string>(), runners = new Set<string>();
   const credentials = config.map(value => {
-    const { id, role, runnerId, token, workspaces, projects } = value ?? {};
+    const { id, role, runnerId, token, oidcSubject, workspaces, projects } = value ?? {};
     const scopeList = (list: unknown) => list === undefined || Array.isArray(list) && list.length > 0 && list.length <= 256 &&
       list.every(entry => typeof entry === "string" && /^(?:\*|[a-zA-Z0-9_.-]{1,64})$/.test(entry));
     if (typeof id !== "string" || !/^[a-zA-Z0-9_.@-]{1,128}$/.test(id) || ids.has(id) || !scopeList(workspaces) || !scopeList(projects) ||
-        typeof token !== "string" || !/^[a-zA-Z0-9._~+/-]{32,256}$/.test(token) || tokens.has(token) || !roles.includes(role) ||
+        !roles.includes(role) || (oidcSubject === undefined && token === undefined) ||
+        (token !== undefined && (typeof token !== "string" || !/^[a-zA-Z0-9._~+/-]{32,256}$/.test(token) || tokens.has(token))) ||
+        (oidcSubject !== undefined && (role === "runner" || typeof oidcSubject !== "string" || !oidcSubject || oidcSubject.length > 255 || subjects.has(oidcSubject))) ||
         (role === "runner" ? typeof runnerId !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(runnerId) || runners.has(runnerId) : runnerId !== undefined)) {
       throw new Error("invalid or duplicate control-plane identity, token, role or runner assignment");
     }
     ids.add(id);
-    tokens.add(token);
+    if (token) tokens.add(token);
+    if (oidcSubject) subjects.add(oidcSubject);
     if (runnerId) runners.add(runnerId);
-    return { identity: { id, role: role as Role, runnerId, ...(workspaces && { workspaces }), ...(projects && { projects }) }, digest: hash(token) };
+    return { identity: { id, role: role as Role, runnerId, ...(workspaces && { workspaces }), ...(projects && { projects }) }, ...(token && { digest: hash(token) }), ...(oidcSubject && { oidcSubject }) };
   });
   return { credentials, origin };
 }
@@ -70,7 +77,7 @@ function authenticate(authorization: string | undefined, credentials: Credential
     token = input.slice(separator + 1);
   } else if (scheme.toLowerCase() !== "bearer") return;
   const digest = hash(token);
-  return credentials.find(credential => timingSafeEqual(digest, credential.digest) &&
+  return credentials.find(credential => credential.digest && timingSafeEqual(digest, credential.digest) &&
     (id === undefined || id === credential.identity.id))?.identity;
 }
 
@@ -148,7 +155,12 @@ export function installAccess(app: FastifyInstance, config: AccessConfig,
   audit?: (entry: { identity: Identity; route: string; method: string; status: number }) => void) {
   app.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "private, no-store").header("X-Content-Type-Options", "nosniff");
-    const identity = authenticate(request.headers.authorization, config.credentials);
+    if (config.sessions?.handles(request)) return;
+    const identity = authenticate(request.headers.authorization, config.credentials) ?? config.sessions?.authenticate(request);
+    if (!identity && config.sessions) {
+      if (request.method === "GET" && request.url === "/" && !request.headers.authorization) return reply.redirect("/auth/login");
+      return reply.code(401).send({ error: "Sign in to Studio at /auth/login." });
+    }
     if (!identity) return reply.header("WWW-Authenticate", 'Basic realm="Dev Studio", charset="UTF-8"').code(401).send({ error: "authentication required" });
     request.studioIdentity = identity;
     const origin = config.origin ?? `${request.protocol}://${request.host}`;
@@ -157,6 +169,7 @@ export function installAccess(app: FastifyInstance, config: AccessConfig,
     }
   });
   app.addHook("preHandler", async (request, reply) => {
+    if (config.sessions?.handles(request)) return;
     if (!request.studioIdentity || !authorized(request, request.studioIdentity)) return reply.code(403).send({ error: "operation forbidden for this identity" });
   });
   app.addHook("onResponse", async (request, reply) => {

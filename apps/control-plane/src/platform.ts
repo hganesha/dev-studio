@@ -1,3 +1,4 @@
+import { nativePlatform } from "../../../packages/common/platform.ts";
 import { createRunnerCredentials } from "./runner-credentials.ts";
 import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
 import { validateChecks } from "../../../packages/verification-engine/workflows.ts";
@@ -65,7 +66,7 @@ export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
 export async function createPlatform(opts: { workspaceLimitsFile?: string; database?: PostgresPersistence;
-  desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
+  hosted?: boolean; desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
   /** the key that encrypts environment and runner secrets; outside the data directory (DEVSTUDIO_SECRETS_KEY_FILE by default) */
@@ -80,6 +81,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
     ciPollMs?: number; legacyPolling?: boolean };
   /** wave2-B2: the model providers' APIs for connection probes; tests pass a fixture fetcher (no live provider calls) */
   modelFetcher?: typeof fetch } = {}) {
+  const hosted = opts.hosted === true;
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir, opts.database);
@@ -101,16 +103,27 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
-  const dockerCaps = await docker.discover();
+  const dockerCaps: Awaited<ReturnType<typeof docker.discover>> = hosted
+    ? { runtime: "docker", platform: nativePlatform(), available: false, isolation: [], reason: "Hosted controllers delegate execution to a worker." }
+    : await docker.discover();
   const remoteJobs = new RunnerJobs();
   remoteJobs.journal = opts.database;
-  const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { native: new NativeRuntimeAdapter(artifacts), "vmss-docker": new RemoteRuntimeAdapter("vmss-docker"), "dedicated-vm": new RemoteRuntimeAdapter("dedicated-vm"), remote: new PullRuntimeAdapter(remoteJobs, artifacts,
+  const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { remote: new PullRuntimeAdapter(remoteJobs, artifacts,
     // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
-    ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })), kubernetes: new RemoteRuntimeAdapter("kubernetes") };
-  runtimes.docker = docker;
+    ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })) };
+  if (!hosted) {
+    runtimes.native = new NativeRuntimeAdapter(artifacts);
+    runtimes.docker = docker;
+    for (const kind of ["vmss-docker", "dedicated-vm", "kubernetes"] as const) runtimes[kind] = new RemoteRuntimeAdapter(kind);
+  }
 
   // runner daemon registration (in-process for the local edition) + declared enterprise pools
-  const local = await discoverLocalRunner(registry);
+  // Keep controller metadata for the startup and overview contracts, never add it to hosted capacity.
+  const local: RunnerRegistration = hosted ? {
+    runnerId: "hosted-controller", poolId: "local", status: "offline", platform: nativePlatform(),
+    runtimes: [], installedComponents: [], cachedImages: [], hardwareCapabilities: [], securityProfiles: [], networkProfiles: [],
+    capacity: { cpu: 0, memoryGB: 0, diskGB: 0 }, executionUnavailable: "Controller only",
+  } : await discoverLocalRunner(registry);
   const dockerId = local.runnerId + "-docker";
   async function discoverDockerRunner(caps: typeof dockerCaps): Promise<RunnerRegistration | undefined> {
     if (!caps.available) return;
@@ -122,9 +135,10 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
       networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"] };
   }
   const localDocker = await discoverDockerRunner(dockerCaps);
-  const localIds = new Set([local.runnerId, dockerId]);
+  const localIds = new Set(hosted ? [] : [local.runnerId, dockerId]);
   let refreshing: Promise<void> | undefined;
   function refreshDocker() {
+    if (hosted) return Promise.resolve();
     return refreshing ??= (async () => {
       const caps = await docker.discover();
       Object.assign(dockerCaps, caps);
@@ -139,15 +153,23 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   }
   store.mutate((s) => {
     for (const id of Object.keys(s.runners)) if (s.runners[id].declaredOnly || s.runners[id].poolId === "local") delete s.runners[id];
+    if (hosted) {
+      for (const runner of Object.values(s.runners)) runner.status = "offline";
+      return;
+    }
     s.runners[local.runnerId] = local;
     if (localDocker) s.runners[localDocker.runnerId] = localDocker;
     for (const r of declaredRunners()) s.runners[r.runnerId] = r;
   });
-  ledger.emitEvent({ eventType: "runner.registered", initiativeId: "-", runnerId: local.runnerId, payload: { platform: local.platform, runtimes: local.runtimes, components: local.installedComponents.length } });
+  if (!hosted) ledger.emitEvent({ eventType: "runner.registered", initiativeId: "-", runnerId: local.runnerId, payload: { platform: local.platform, runtimes: local.runtimes, components: local.installedComponents.length } });
   const runnerInventory = (): RunnerRegistration[] => {
     // explicit reservations from active leases (§21), not OS utilization
     const active = Object.values(store.state.leases).filter((l) => l.status === "active");
-    return Object.values(store.state.runners).map((r) => {
+    const workers = Object.values(store.state.runners);
+    // The hosted pilot qualifies only enrolled Linux Docker workers. Never honor an extra runtime from an old registration.
+    const eligible = hosted ? workers.filter(r => r.jobTransport === "pull-v1" && r.platform.os === "linux" && r.runtimes.includes("docker"))
+      .map(r => ({ ...r, runtimes: ["docker" as const] })) : workers;
+    return eligible.map((r) => {
       const mine = active.filter(l => l.runnerId === r.runnerId).flatMap(l => {
         const plan = store.state.environments[store.state.executions[l.executionId]?.environmentId ?? ""]?.compiled?.physicalPlan;
         if (!plan) return [];
@@ -172,10 +194,13 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const supervisor = new HeuristicSupervisor(registry);
   // wave3-B3: each task's plannerRoute picks the installed harness (opts.planProposer in tests) or a model connection's API
   const credentials = createRunnerCredentials({ store, ledger, models, scope, secrets, localId: local.runnerId, inventory: runnerInventory, jobs: remoteJobs });
-  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: opts.planProposer ?? new HarnessPlanProposer(credentials.localChoice), fetcher: opts.modelFetcher });
+  const planningHarness: PlanProposer = hosted
+    ? { async propose() { throw new Error("Hosted planning requires a model API connection or single-step planning."); } }
+    : opts.planProposer ?? new HarnessPlanProposer(credentials.localChoice);
+  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: planningHarness, fetcher: opts.modelFetcher });
   const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
-  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+  const engine = new WorkflowEngine({ hosted, verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     admitExecution: opts.workspaceLimitsFile ? workspaceAdmission(opts.workspaceLimitsFile, store.state, scope.workspaceOfTask) : undefined,
     prepareCredential: credentials.prepare,
     scopedTiers: id => scope.tierTableFor(id),
@@ -204,11 +229,12 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
     projectWorkspace: id => store.state.projects[id]?.studioWorkspaceId, workspaceExists: id => !!store.state.studioWorkspaces[id],
     fetcher: opts.github?.fetcher, git: opts.github?.git, now: opts.github?.now });
   const tokenPublisher = new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN, opts.github?.fetcher, opts.github?.git);
-  const pullRequests = new RoutingPublisher(new GitHubAppPublisher(github, store, ledger, dataDir),
+  const appPublisher = new GitHubAppPublisher(github, store, ledger, dataDir);
+  const pullRequests = hosted ? appPublisher : new RoutingPublisher(appPublisher,
     new DesktopGitHubPublisher(githubSelection, personal, tokenPublisher), github, () => store.state.repositories);
   // wave2-B1: CI and review visibility for delivered drafts: the signed webhook inbox and polling through the App
   const githubCi = createGitHubCi({ store, ledger, secrets, svc: github, fetcher: opts.github?.fetcher, now: opts.github?.now,
-    legacyToken: () => process.env.DEVSTUDIO_GITHUB_TOKEN, legacyPolling: opts.github?.legacyPolling ?? process.env.DEVSTUDIO_GITHUB_TOKEN_CI_POLLING === "1" });
+    legacyToken: () => hosted ? undefined : process.env.DEVSTUDIO_GITHUB_TOKEN, legacyPolling: !hosted && (opts.github?.legacyPolling ?? process.env.DEVSTUDIO_GITHUB_TOKEN_CI_POLLING === "1") });
   void githubCi.drain(); // deliveries stored before a restart and not yet processed
   githubCi.start(opts.github?.ciPollMs ?? 0);
   // wave3-B1: governed merge and queue. Anything sent before a restart whose outcome was not settled is read back from GitHub.
@@ -225,6 +251,8 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
 
   async function harnessAvailability(force = false): Promise<Record<HarnessId, HarnessCapabilities>> {
     const out = {} as Record<HarnessId, HarnessCapabilities & { auth: { ok: boolean; detail: string } }>;
+    // The Docker image and login are probed by the worker on each attempt. Controller logins cannot qualify them.
+    if (hosted) return out;
     const ids = Object.keys(harnesses) as HarnessId[];
     if (force || !local.integrationProbes) {
       const results = await Promise.all(ids.map(id => probeHarnessIntegrations(harnesses, id)));
@@ -292,6 +320,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   async function analyzeRepository(id: string, requested: unknown = {}, snapshot?: RepositorySnapshot, by = "studio-user", branch?: unknown) {
     const repo = store.state.repositories[id];
     if (!repo) throw new Error("unknown repository");
+    if (hosted) throw new Error("Repository knowledge analysis requires a local analysis worker.");
     const options = validateRkpOptions(requested) ?? {};
     if (repo.restricted && usesRkpModels(options)) throw new Error("restricted repositories support rules-only RKP analysis");
     const pinned = snapshot ?? await snapshotRepository(id, false, branch);
@@ -324,6 +353,10 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
       throw new Error("verification inputs must reference repositories in this initiative");
     }
     const projectId = scope.projectForTask(repositoryIds, requestedProject, id => canSee(creator, scope.scopesOf.project(id)));
+    if (hosted) {
+      if (target || workflow === "demo" || rkp) throw new Error("Hosted tasks require GitHub App sources, the default destination and no local analysis.");
+      for (const id of requested) github.requireBinding(id, scope.project(projectId).studioWorkspaceId);
+    }
     const choices = { projectId, repositoryIds: [...new Set(repositoryIds)] };
     scope.assertTaskChoice(choices, "decompose", decompose);
     scope.assertTaskChoice(choices, "rkp", rkp);
@@ -366,6 +399,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
     const inherited = !explicit && ini.decompose ? scope.value({ initiativeId }, "planningVariant").value ?? undefined : undefined;
     const variant = explicit ?? inherited;
     const planning = variant ? { prompt: prompts.pick("planning.decompose", variant), variant } : undefined;
+    if (hosted && ini.rkp) throw new Error("Disable local repository analysis before hosted planning.");
     const repos = await planningRepositories(ini);
     const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability(), planning });
     for (const work of proposed.packages) {
@@ -536,9 +570,9 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   function approvePlan(planId: string, by = "studio-user", requested?: { runnerId?: string; runtime?: RuntimeKind; platform?: RunnerRegistration["platform"]; harness?: HarnessId; network?: string }) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
     let target = plan.executionTarget;
-    if (requested?.runnerId || requested?.runtime || (opts.desktopTargets && !plan.approved)) {
+    if (requested?.runnerId || requested?.runtime || ((opts.desktopTargets || hosted) && !plan.approved)) {
       const inventory = runnerInventory().filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable);
-      const candidates = inventory.filter(r => requested?.runnerId ? r.runnerId === requested.runnerId : localIds.has(r.runnerId));
+      const candidates = inventory.filter(r => requested?.runnerId ? r.runnerId === requested.runnerId : hosted || localIds.has(r.runnerId));
       const reasons = new Set<string>();
       target = undefined;
       for (const runner of candidates) {
@@ -546,13 +580,13 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
           throw new Error("Selected worker platform changed before approval");
         }
         for (const runtime of runner.runtimes.filter(k => !requested?.runtime || requested.runtime === k)) {
-          if (opts.desktopTargets && !plan.approved) {
+          if ((opts.desktopTargets || hosted) && !plan.approved) {
             const compatible = plan.packages.every(workPackage => {
               const source = workPackage.spec.repositories[0];
               const harness = requested?.harness ?? workPackage.spec.execution.preferredHarness;
               const network = requested?.network ?? workPackage.spec.execution.network ?? (harness === "fixture" ? "approved-registry" : undefined);
               const result = factory.compile({ repositoryId: source.id, commit: source.baseline, profile: store.state.profiles[source.id],
-                workPackage, harness, network, runnerId: runner.runnerId, requiredRuntime: runtime, requireLive: true });
+                workPackage, harness, network, platform: runner.platform, runnerId: runner.runnerId, requiredRuntime: runtime, requireLive: true });
               for (const reason of result.blockedReasons) reasons.add(reason);
               return result.status === "compiled";
             });
@@ -763,13 +797,14 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
     return removed;
   }
 
-  const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, credentials, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  const hb = hosted ? undefined : setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb?.unref();
+  return { hosted, dataDir, store, ledger, artifacts, registry, prompts, secrets, credentials, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
     plannerRoutes, // wave3-B3
     githubMerge, mergesReconciled, // wave3-B1
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
-    rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
+    rkpModels: () => hosted ? Promise.resolve({ available: false, decisionModels: [], llmModel: null }) : rkpCompiler.models(),
+    rkpScanners: () => hosted ? Promise.resolve({ available: false, scanners: [] }) : rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
     repositorySourceOptions: (id: string, branch?: unknown) => {
       const repo = store.state.repositories[id];

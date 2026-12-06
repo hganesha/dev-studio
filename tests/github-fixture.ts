@@ -21,7 +21,7 @@ export const LOG_HOST = "https://pipelines.actions.githubusercontent.com";
  * A Studio connected to the fixture GitHub: App 4242 with installation 77 on `acme` (widgets 101, other 102) and, elsewhere,
  * installation 78 on `intruder` (201). `open()` starts another controller on the same data directory (a restart).
  */
-export async function connectedStudio(dir: string, opts: { permissions?: Record<string, string>; legacyPolling?: boolean } = {}) {
+export async function connectedStudio(dir: string, opts: { permissions?: Record<string, string>; legacyPolling?: boolean; hosted?: boolean } = {}) {
   const fx = await createGitHubFixture(join(dir, "gh"));
   await fx.addRepo(101, "acme", "widgets");
   await fx.addRepo(102, "acme", "other");
@@ -30,7 +30,7 @@ export async function connectedStudio(dir: string, opts: { permissions?: Record<
   fx.install(78, "intruder", [201]);
   const keyFile = join(mkdtempSync(join(tmpdir(), "devstudio-key-")), "secrets.key");
   const { createPlatform } = await import("../apps/control-plane/src/platform.ts");
-  const open = () => createPlatform({ dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile,
+  const open = () => createPlatform({ hosted: opts.hosted, dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile,
     github: { fetcher: fx.fetcher, git: fx.git, now: () => fx.clock.now, legacyPolling: opts.legacyPolling } });
   const p = await open();
   const connection = await p.github.register({ appId: fx.app.id, slug: fx.app.slug, expectedOwner: "acme", privateKey: fx.key.pem, webhookSecret: WEBHOOK_VALUE }, ALICE);
