@@ -97,7 +97,7 @@ const approverPosts = new Set([
 /** PUT routes an approver may call (any other PUT needs an admin). */
 const approverPuts = new Set(["/api/prompts/:id/variants/:name"]);
 const dispatchPaths = new Set(["/api/packages/:id/dispatch", "/api/plans/:id/dispatch-ready", "/api/environments/provision"]);
-const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbeat", "/api/runners/:id/jobs/claim", "/api/runners/:id/jobs/:jobId/complete"]);
+const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbeat", "/api/runners/:id/jobs/claim", "/api/runners/:id/jobs/:jobId/complete", "/api/runners/:id/tools/:executionId"]);
 
 const readOnlyMethod = (request: FastifyRequest) => request.method === "GET" || request.method === "HEAD";
 

@@ -62,7 +62,7 @@ export class CodexAppSession {
   private readonly docker: boolean;
   private readonly review: boolean;
 
-  constructor(private req: HarnessExecutionRequest & { codexSkills?: CodexSkillBindings }, private adapter: RuntimeAdapter) {
+  constructor(private req: HarnessExecutionRequest & { codexSkills?: CodexSkillBindings; studioTools?: readonly { mcpName: string }[] }, private adapter: RuntimeAdapter) {
     this.peer = new JsonRpcPeer({
       name: "Codex App Server",
       write: line => this.adapter.writeInput!(this.req.runtime, line),
@@ -81,6 +81,24 @@ export class CodexAppSession {
   private event(type: AgentEvent["type"], text?: string, data?: unknown, tool?: string) {
     this.log.push({ type, at: nowIso(), text, data, tool });
     this.waiters.splice(0).forEach(wake => wake());
+  }
+
+  /** Older App Servers rely on the direct initialize/list probe that precedes launch. */
+  private async verifyCatalog(expected: string[]) {
+    let status: JsonObject;
+    try {
+      status = await this.peer.call("mcpServerStatus/list", { threadId: this.handle.providerSessionRef, limit: 100, detail: "toolsAndAuthOnly" }, 30_000);
+    } catch (error) {
+      if (error instanceof Error && /method not found|unknown method|unsupported method/i.test(error.message)) return;
+      throw new Error("Studio tool preflight failed to query Codex MCP status");
+    }
+    const servers = Array.isArray(status.data) ? status.data : [];
+    const server = object(servers[0]);
+    const names = Object.keys(object(server.tools));
+    if (status.nextCursor || servers.length !== 1 || server.name !== "studio" || server.toolsError ||
+        names.length !== expected.length || expected.some(name => !names.includes(name))) {
+      throw new Error("Studio tool preflight failed: Codex MCP catalog differs from the approved manifest");
+    }
   }
 
   async start() {
@@ -109,6 +127,7 @@ export class CodexAppSession {
       });
       this.handle.providerSessionRef = string(object(thread).id);
       if (!this.handle.providerSessionRef) throw new Error("Codex App Server returned no thread ID");
+      if (this.req.studioTools?.length) await this.verifyCatalog(this.req.studioTools.map(t => t.mcpName));
       this.event("session.started", "Codex App Server session", { integration: "codex.app-server" });
       // rendered once on the control plane (renderDispatchBrief); a review asks for the report in the final reply
       const rendered = this.req.context.renderedBrief;

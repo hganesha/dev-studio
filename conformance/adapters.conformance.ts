@@ -104,3 +104,36 @@ test("harness:opencode@acp negotiates the installed agent without a model turn",
   assert.equal(caps.surfaces.mcp.attached, false);
   assert.equal(caps.supports.approvals, true);
 });
+
+test("harness:claude@acp negotiates the pinned agent without a model turn", async t => {
+  const { claudeAcpAdapter } = await import("../adapters/harness-acp/bridges.ts");
+  const { discoverHarnessCommand } = await import("../adapters/harness-common/credentials.ts");
+  if ((await discoverHarnessCommand("claude-agent-acp", ["--version"])).code !== 0)
+    return t.skip("Claude Agent ACP executable unavailable on this runner");
+  const adapter = claudeAcpAdapter();
+  for (const method of HARNESS_METHODS) assert.equal(typeof adapter[method], "function", method);
+  const caps = await adapter.discover();
+  assert.equal(caps.available, true, caps.unsupportedReason);
+  assert.equal(caps.integration.active, "claude.acp");
+  assert.equal(caps.surfaces.acp.probe?.version, "0.115.0");
+  assert.equal(caps.surfaces.mcp.attached, false);
+  assert.equal(caps.supports.approvals, true);
+});
+
+test("harness:pi@acp negotiates the pinned opt-in bridge without a model turn", async t => {
+  const { run } = await import("../packages/common/fsutil.ts");
+  if ((await run(process.platform === "win32" ? "where" : "which", ["pi-acp"])).code) {
+    return t.skip("pi-acp executable unavailable on this runner");
+  }
+  const { resolveHarnessAdapter } = await import("../adapters/harness-common/registry.ts");
+  const adapter = resolveHarnessAdapter(harnesses, "pi", "pi.acp");
+  for (const method of HARNESS_METHODS) assert.equal(typeof adapter[method], "function", method);
+  const caps = await adapter.discover();
+  assert.equal(caps.available, true, caps.unsupportedReason);
+  assert.equal(caps.integration.active, "pi.acp");
+  assert.equal(caps.surfaces.acp.probe?.version, "0.0.35");
+  assert.equal(caps.surfaces.mcp.attached, false);
+  assert.equal(caps.supports.mcp, false);
+  assert.equal(caps.supports.steer, true);
+  assert.equal(caps.supports.approvals, true);
+});

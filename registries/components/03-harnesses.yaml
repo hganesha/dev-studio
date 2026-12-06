@@ -14,12 +14,20 @@
 - id: harness.claude
   category: harness
   harnessSettings: { integration: auto, protocol: cli }
-  description: Claude Code streaming CLI
+  description: Claude Code streaming CLI and Claude Agent ACP bridge
   provides: [harness.claude, agent.coding]
   versions: ["2.0.50"]
   requires: [{ capability: runtime.node, version: ">=18" }, { capability: git.local }, { capability: utility.ripgrep, optional: true }]
   platforms: [linux-amd64, linux-arm64, darwin-arm64, windows-amd64]
-  docker: { layer: harness, run: ["npm install -g @anthropic-ai/claude-code@{{version}}"] }
+  # The Agent SDK bridge requires Node 22 even when the checkout uses an older Node.
+  docker:
+    layer: harness
+    run:
+      - npm install -g @anthropic-ai/claude-code@{{version}}
+      - >-
+        npm install --prefix /opt/devstudio/claude-acp node@22.19.0 @agentclientprotocol/claude-agent-acp@0.115.0
+        && printf '%s\n' '#!/bin/sh' 'exec /opt/devstudio/claude-acp/node_modules/node/bin/node /opt/devstudio/claude-acp/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js "$@"' > /usr/local/bin/claude-agent-acp
+        && chmod +x /usr/local/bin/claude-agent-acp
   native: { probe: "claude --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
   verification: [{ probe: harness.version, command: "claude --version" }, { probe: harness.authentication }]
   network: approved-model-endpoints
@@ -39,7 +47,7 @@
 - id: harness.pi
   category: harness
   harnessSettings: { integration: auto, protocol: cli }
-  description: Native Pi coding agent CLI
+  description: Pi CLI with an opt-in ACP bridge on the modern seed
   provides: [harness.pi, agent.coding]
   versions: ["0.10.0", "0.82.1"]
   defaultVersion: "0.82.1"
@@ -53,9 +61,10 @@
         if [ "{{version}}" = "0.10.0" ]; then
         npm install -g @mariozechner/pi-coding-agent@{{version}};
         else
-        npm install --prefix /opt/devstudio/pi node@22.19.0 @earendil-works/pi-coding-agent@{{version}}
+        npm install --prefix /opt/devstudio/pi node@22.19.0 @earendil-works/pi-coding-agent@{{version}} pi-acp@0.0.35
         && printf '%s\n' '#!/bin/sh' 'exec /opt/devstudio/pi/node_modules/node/bin/node /opt/devstudio/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "$@"' > /usr/local/bin/pi
-        && chmod +x /usr/local/bin/pi; fi
+        && printf '%s\n' '#!/bin/sh' 'exec /opt/devstudio/pi/node_modules/node/bin/node /opt/devstudio/pi/node_modules/pi-acp/dist/index.js "$@"' > /usr/local/bin/pi-acp
+        && chmod +x /usr/local/bin/pi /usr/local/bin/pi-acp; fi
   native: { probe: "pi --version", versionRegex: "(\\d+\\.\\d+\\.\\d+)" }
   verification: [{ probe: harness.version, command: "pi --version" }, { probe: harness.authentication }]
   network: approved-model-endpoints

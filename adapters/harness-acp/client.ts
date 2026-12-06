@@ -1,9 +1,11 @@
+import type { StudioMcpConfig } from "../../packages/studio-tools/broker.ts";
 import type { AcpSkillCommands } from "../../packages/skills/acp-commands.ts";
 import { pathToFileURL } from "node:url";
-import type { AgentEvent, AgentInteraction, AgentInteractionResponse, HarnessExecutionRequest, RuntimeAdapter, SessionHandle, SessionStatus } from "../../packages/contracts/index.ts";
+import type { AgentEvent, AgentInteraction, AgentInteractionResponse, HarnessExecutionRequest, RuntimeAdapter, SessionHandle, SessionStatus, ToolDefinition } from "../../packages/contracts/index.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
 import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
 import { AGENT_CANCELLED_TURN, renderTaskBrief } from "../harness-common/base.ts";
+import { claudeSessionOptions } from "./claude.ts";
 import { AcpEvents } from "./events.ts";
 import { approvalCard, object, onceOption, permissionDecision, string, type PermissionRules } from "./permissions.ts";
 
@@ -52,12 +54,12 @@ export class AcpSession {
   private readonly drain: number;
 
   /** `approver`: whether a person can answer an approval card for this run (see canAnswer). */
-  constructor(private req: HarnessExecutionRequest & { acpSkills?: AcpSkillCommands }, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {},
+  constructor(private req: HarnessExecutionRequest & { acpSkills?: Pick<AcpSkillCommands, keyof AcpSkillCommands>; studioMcp?: StudioMcpConfig; studioTools?: readonly ToolDefinition[] }, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {},
     private readonly approver = true) {
     this.handle = { sessionId: newId("SES"), harness: req.execution.agent.harness, interactive: true };
     this.grace = timing.graceMs ?? 3000;
     this.drain = timing.drainMs ?? 15_000;
-    this.updates = new AcpEvents(event => this.push(event), this.handle.harness === "fixture");
+    this.updates = new AcpEvents(event => this.push(event), this.handle.harness === "fixture" || this.handle.harness === "claude");
     this.peer = new JsonRpcPeer({ name: "ACP agent", jsonrpc: true,
       write: line => this.runtime.writeInput!(this.req.runtime, line),
       onNotification: (method, params) => {
@@ -94,7 +96,14 @@ export class AcpSession {
         if (!this.done && stream === "stdout") this.peer.receive(line);
       }, code => this.exited(code));
       this.handle.pid = proc.pid;
-      const initialized = await this.peer.call("initialize", initializeParams(this.handle.harness === "fixture"));
+      const claude = this.handle.harness === "claude";
+      const params = initializeParams(this.handle.harness === "fixture" || claude);
+      // The pinned bridge only includes skill provenance when its AIR extension is negotiated.
+      // It then sends the AIR child lifecycle in place of subagent_update.
+      if (claude) Object.assign(params.clientCapabilities, { _meta: { jetbrains: { air: {
+        version: 1, capabilities: ["nativeSubagentSessions", "backgroundSubagents"],
+      } } } });
+      const initialized = await this.peer.call("initialize", params);
       const info = handshakeInfo(initialized);
       const expected = this.req.execution.launchDescriptor?.expectedVersion;
       if (expected && info.agentInfo?.version !== expected) {
@@ -102,11 +111,26 @@ export class AcpSession {
       }
       const close = object(object(initialized.agentCapabilities).sessionCapabilities).close;
       this.canClose = !!close && typeof close === "object";
-      const session = await this.peer.call("session/new", { cwd: this.rules.cwd, mcpServers: [] });
+      const config = this.req.studioMcp;
+      const mcp = object(initialized.agentCapabilities).mcpCapabilities;
+      if (config && (!mcp || typeof mcp !== "object" || Array.isArray(mcp))) {
+        throw new Error("Studio tool preflight failed: ACP agent did not advertise MCP support");
+      }
+      const mcpServers = config ? [{ name: "studio", command: config.command, args: config.args,
+        env: Object.entries(config.env).map(([name, value]) => ({ name, value })) }] : [];
+      const options = claude ? claudeSessionOptions(this.req.runtime, this.req.context, config ? this.req.studioTools : [], this.req.acpSkills?.needsInventory) : undefined;
+      const session = await this.peer.call("session/new", { cwd: this.rules.cwd, mcpServers, ...options });
       const root = string(session.sessionId);
       if (!root) throw new Error("ACP agent returned no session ID");
       this.handle.providerSessionRef = this.updates.root = root;
-      this.updates.event(root, "session.started", `ACP v1 · ${info.agentInfo?.name ?? this.handle.harness}`, { integration: `${this.handle.harness}.acp`, ...info });
+      if (options) {
+        const modes = object(session.modes);
+        const modeId = options._meta.claudeCode.options.permissionMode;
+        if (!Array.isArray(modes.availableModes) || !modes.availableModes.some(mode => object(mode).id === modeId))
+          throw Error(`Claude ACP did not offer required permission mode ${modeId}`);
+        if (modes.currentModeId !== modeId) await this.peer.call("session/set_mode", { sessionId: root, modeId });
+      }
+      this.updates.event(root, "session.started", `ACP v1 · ${this.handle.harness}.acp · ${info.agentInfo?.name ?? this.handle.harness} ${info.agentInfo?.version ?? ""}`.trim(), { integration: `${this.handle.harness}.acp`, ...info });
       for (const params of this.early.splice(0)) this.onUpdate(params);
       const brief = this.req.context.renderedBrief?.text ?? renderTaskBrief(this.req.context);
       const gate = this.req.acpSkills;
@@ -127,12 +151,13 @@ export class AcpSession {
     if (this.updates.knows(params.sessionId)) {
       this.lastActivity = Date.now();
       const update = object(params.update);
+      const gate = params.sessionId === this.updates.root ? this.req.acpSkills : undefined;
+      // A completion delta can omit the original input. Correlate before AcpEvents retires the call.
+      const completed = gate && update.status === "completed" && (update.sessionUpdate === "tool_call" ||
+        update.sessionUpdate === "tool_call_update") && string(update.toolCallId) ? this.updates.toolDetails(params.sessionId, update) : undefined;
       this.updates.update(params.sessionId, update);
-      if (params.sessionId === this.updates.root && this.req.acpSkills) {
-        if (update.sessionUpdate === "available_commands_update") this.req.acpSkills.update(update.availableCommands);
-        if (update.sessionUpdate === "tool_call" && update.kind === "read" && update.status === "completed")
-          this.req.acpSkills.read(object(update.rawInput).path);
-      }
+      if (update.sessionUpdate === "available_commands_update") gate?.update(update.availableCommands);
+      if (completed?.kind === "read") gate?.read(object(completed.rawInput).path ?? object(completed.rawInput).file_path);
       this.signal();
     }
   }
@@ -162,6 +187,9 @@ export class AcpSession {
       if (response.stopReason === "end_turn") this.req.acpSkills?.finished();
       this.interrupting = false;
       const deadline = Date.now() + this.drain;
+      // A background Claude task can be announced after the parent prompt has already returned.
+      const observeLate = this.handle.harness === "claude";
+      if (observeLate) this.lastActivity = Date.now();
       while (!this.stopping && !this.cancelling && !this.instructions.length) {
         const remaining = deadline - Date.now();
         if (this.updates.busy || this.waiting.size) {
@@ -171,8 +199,8 @@ export class AcpSession {
         }
         // There is no prompt response for the parent's final reaction to a child. Allow
         // trailing parent updates before closing, still bounded by the original deadline.
-        const settle = this.lastActivity + Math.min(100, this.drain / 2) - Date.now();
-        if (!this.updates.children.size || remaining <= 0 || settle <= 0) break;
+        const settle = this.lastActivity + Math.min(observeLate ? 500 : 100, this.drain / 2) - Date.now();
+        if ((!observeLate && !this.updates.children.size) || remaining <= 0 || settle <= 0) break;
         await this.changed(Math.min(settle, remaining));
       }
       if (this.cancelling || !this.instructions.length) break;
@@ -282,6 +310,8 @@ export class AcpSession {
     this.updates.flush();
     this.waiting.clear();
     if (this.status === "running") this.status = this.stopping && code === 0 ? "completed" : "failed";
+    if (this.handle.harness === "claude" && this.updates.root && !this.updates.children.size)
+      this.updates.event(this.updates.root, "message", "Claude reported no subagent events. Child activity was not observable.", { childObservation: "unavailable" });
     const acpUsage = this.updates.usageEvidence();
     this.push({ type: this.status === "completed" ? "completed" : "error", at: nowIso(), ...(acpUsage && { data: { acpUsage } }),
       text: this.error ?? (this.status === "failed" ? `ACP process exited unexpectedly (${code})` : `ACP session ${this.status}`) });

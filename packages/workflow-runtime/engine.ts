@@ -1,9 +1,10 @@
-import { attachClaudeTools } from "../../adapters/harness-claude/index.ts"; // wave2-A
+import { BridgeSkillCommands } from "../../adapters/harness-acp/skill-commands.ts"; // wave3-A
+import { attachStudioTools } from "../../adapters/harness-common/studio-tools.ts"; // wave3-A
 import { compileToolManifest } from "../studio-tools/registry.ts";
-import { openStudioTools } from "../studio-tools/broker.ts";
+import { openStudioTools, type ToolBinding } from "../studio-tools/broker.ts";
 import { CodexSkillBindings } from "../../adapters/harness-codex/bindings.ts"; // wave2-A
 import { supportsCodexBindings } from "../skills/discovery.ts"; // wave2-A
-import { credentialGuard, launchSecrets, MODEL_BROKER_INTEGRATIONS, protectLaunchValues } from "../../adapters/harness-common/credentials.ts";
+import { credentialGuard, launchSecrets, MODEL_BROKER_INTEGRATIONS } from "../../adapters/harness-common/credentials.ts";
 // wave1-A: resolve integrations against the runtime that will execute the descriptor.
 import { isAcpIntegration, resolveHarnessAdapter, selectIntegration, type HarnessRegistry } from "../../adapters/harness-common/registry.ts";
 import { AGENT_CANCELLED_TURN } from "../../adapters/harness-common/base.ts";
@@ -13,7 +14,7 @@ import { packageKey, refreshInitiativeDelivery } from "../persistence/store.ts";
 import { git, STAGE_ALL } from "../common/fsutil.ts";
 import { repositoryDirectories } from "../common/names.ts";
 import { buildComposite, inSharedWorkspace, movableChecks, splitComposite, type CompositeMember } from "../workspace-manager/composite.ts";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type {
   ExecutionAttempt, ExecutionPlan, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
@@ -47,7 +48,7 @@ import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from "../skills/index.ts"; // wave1-B3
 
-interface Live { toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
+interface Live { closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
 export interface EngineDeps {
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
@@ -165,8 +166,8 @@ export class WorkflowEngine {
     }
     if (live?.cancelled) wpState = "Cancelled";
     if (env && !["Released", "Failed", "Releasing", "Blocked"].includes(env.state)) { try { this.envTo(env, "Failed", error); } catch { /* */ } }
+    await this.closeTools(live); // wave3-A
     if (env?.state === "Failed") { this.envTo(env, "Releasing"); if (live?.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined); this.envTo(env, "Released"); this.emit("environment.released", ex); }
-    await live?.toolChannel?.close(); // wave2-A
     if (live?.lease) this.d.leases.release(live.lease.leaseId);
     live?.timers.forEach(clearTimeout);
     if (!EXEC_TERMINAL.includes(ex.state)) this.exTo(ex, live?.cancelled ? "Cancelled" : "Failed", { error });
@@ -456,9 +457,10 @@ export class WorkflowEngine {
     wp = this.withModelTier(ex, wp, opts, pinned, ex.placement);
     // 2 ── provision + hydrate
     this.envTo(env, "Provisioning");
-    // wave2-A: a missing relay is known from placement, even before an image or worker is provisioned.
-    if (landed !== "native" && wp.spec.toolGrants?.some(g => g.required !== false)) {
-      const unrelayed = compileToolManifest(plan, wp.metadata.id, ex.executionId, null, landed);
+    // wave3-A: a legacy worker cannot establish a channel. Block before provisioning.
+    const relay = remote ? remote.supportsStudioTools(pp.runnerId) ? "runner" : "upgrade" : landed === "docker" ? "docker" : undefined;
+    if (relay === "upgrade" && wp.spec.toolGrants?.some(g => g.required !== false)) {
+      const unrelayed = compileToolManifest(plan, wp.metadata.id, ex.executionId, null, landed, relay);
       this.d.store.mutate(() => {
         ex.tools!.manifestDigest = unrelayed.digest;
         ex.blocked = { reasons: [...unrelayed.blockedReasons] };
@@ -524,7 +526,7 @@ export class WorkflowEngine {
       throw new Error(`integration preflight failed for ${integration.id}: it cannot be pointed at Studio's model proxy, which signs this run's model requests`);
     }
     // wave2-A: an approved tool requiring an unavailable relay blocks before any model turn.
-    const manifest = compileToolManifest(plan, wp.metadata.id, ex.executionId, integration.id, landed);
+    const manifest = compileToolManifest(plan, wp.metadata.id, ex.executionId, integration.id, landed, relay);
     this.d.store.mutate(() => { ex.tools!.manifestDigest = manifest.digest; });
     if (manifest.blockedReasons.length) {
       this.d.store.mutate(() => { ex.blocked = { reasons: [...manifest.blockedReasons] }; });
@@ -620,34 +622,39 @@ export class WorkflowEngine {
     const launch = remote ? { command: "", args: [], env: {}, cwd: ws.path, keepStdinOpen: runnerPreflight?.interactive,
       remoteHarness: { harness: ex.harness, context: bundle, launchDescriptor: descriptor } } :
       await harness.prepare(bundle, runtime);
-    // wave2-A: the private server configuration is local launch state, outside the hydrated context.
+    // wave3-A: the private server configuration is local launch state, outside the hydrated context.
     if (manifest.tools.length) {
-      const channel = live.toolChannel = await openStudioTools({ manifest, plan, execution: ex, lease, leases: this.d.leases,
+      const binding: ToolBinding = { manifest, plan, execution: ex, lease, leases: this.d.leases,
         artifacts: this.d.artifacts, knownSecrets: () => launchSecrets(runtime), isActive: () => this.live.get(ex.executionId) === live && !live.cancelled &&
           this.d.store.state.plans[plan.id] === plan && this.d.store.state.executions[ex.executionId] === ex &&
           ["Provisioning", "Running"].includes(ex.state),
         onInvocation: invocation => {
           this.d.store.mutate(() => { ex.tools!.invocations.push(invocation); });
           this.emit("agent.tool.completed", ex, { ...invocation });
-        } }).catch(() => { throw new Error("Studio tool preflight failed to establish the approved catalog"); });
-      protectLaunchValues(runtime, [channel.configPath, ...Object.values(channel.config.env), ...channel.config.args]);
-      if (integration.id === "fixture.cli") launch.args.push("--studio-mcp-config", channel.configPath);
-      else if (integration.id === "claude.cli") attachClaudeTools(launch, channel.configPath, manifest.tools);
+        } };
+      try {
+        const channel = live.toolChannel = await (remote ? remote.openStudioTools(runtime, binding) : openStudioTools(binding, runtime));
+        if (!remote) await attachStudioTools(launch, runtime, integration.id, manifest.tools, channel);
+      } catch { throw new Error("Studio tool preflight failed to establish the approved catalog"); }
     }
     if (live.cancelled) throw new Error("execution cancelled before launch");
     this.envTo(env, "Running");
     const t0 = Date.now();
     // wave2-A: only the local ACP controller holds the session gate. Keep it out of the serialized job.
+    // wave3-A: the pinned bridges expose different command provenance than the fixture.
+    const bridgeSkills = skills && (integration.id === "claude.acp" || integration.id === "pi.acp")
+      ? new BridgeSkillCommands(skills.evidence(), runtime.runtime === "native" ? realpathSync(ws.path) : runtime.workdir ?? "/workspace",
+        id => skills!.stagedSkillIntact(id, ws.path), rows => this.d.store.mutate(() => { ex.skillEvidence = structuredClone(rows); })) : undefined;
     const acpSkills = skills && isAcpIntegration(integration.id)
-      ? skills.acpCommands(ws.path, () => this.d.store.mutate(() => { ex.skillEvidence = skills!.evidence(); })) : undefined;
+      ? bridgeSkills ?? skills.acpCommands(ws.path, () => this.d.store.mutate(() => { ex.skillEvidence = skills!.evidence(); })) : undefined;
     // wave2-A: the controller drives Codex RPC, even for runner-hosted sessions.
     const codexSkills = skills && descriptor.integrationId === "codex.app-server" && supportsCodexBindings(descriptor.expectedVersion)
       ? new CodexSkillBindings(skills, ws.path, () => this.d.store.mutate(() => { ex.skillEvidence = skills!.evidence(); })) : undefined;
-    const startRequest = { execution: request, context: bundle, launch, runtime, acpSkills, codexSkills, studioMcpProbe: live.toolChannel?.probe };
+    const startRequest = { execution: request, context: bundle, launch, runtime, acpSkills, codexSkills, studioMcp: live.toolChannel?.config, studioTools: manifest.tools, studioMcpProbe: live.toolChannel?.probe };
     const session = await harness.start(startRequest, runtimeAdapter);
     live.session = session;
     if (live.toolChannel) this.d.store.mutate(() => {
-      ex.tools!.attached.push({ server: "studio", transport: "stdio", probe: live.toolChannel!.probe });
+      ex.tools!.attached.push({ server: "studio", transport: "stdio", probe: live.toolChannel!.probe, ...(relay && relay !== "upgrade" && { relay }) });
     });
 
     if (bundle.steering?.length) this.d.store.mutate(() => { ex.queuedSteering = ex.queuedSteering?.slice(bundle.steering!.length); });
@@ -661,6 +668,7 @@ export class WorkflowEngine {
     const agentTimer = setTimeout(() => {
       this.emit("agent.execution.interrupted", ex, { reason: "timeout budget exceeded" });
       live.cancelled = true;
+      void this.closeTools(live); // wave3-A
       void harness.cancel(session);
     }, wp.spec.execution.timeoutMinutes * 60_000);
     live.timers.push(agentTimer);
@@ -686,7 +694,7 @@ export class WorkflowEngine {
           this.d.store.mutate(() => { ex.availableCommands = { ...ex.availableCommands, [sessionId]: availableCommands }; });
         }
       }
-      const metadata = isAcpIntegration(descriptor.integrationId) || e.type === "session.started" ? { data: e.data } : {};
+      const metadata = isAcpIntegration(descriptor.integrationId) || e.type === "session.started" ? { data: e.data, ...(e.child && { child: e.child }) } : {}; // wave3-A
       if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "approval.requested") this.emit("agent.approval.requested", ex, e, { actor });
@@ -701,6 +709,7 @@ export class WorkflowEngine {
       else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type, ...metadata }, { actor });
     }
     clearTimeout(agentTimer);
+    await this.closeTools(live); // wave3-A
     const status = await harness.inspect(session);
     // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
     // turn cancelled on its own has failed: its changes are verified and the normal retry policy applies.
@@ -753,7 +762,7 @@ export class WorkflowEngine {
       run: (commit, command, overlay) => this.d.verifyTree(ws.path, commit, env, command, overlay),
     };
     const acc = await verifyAcceptance(wp, { ...verification, diff: changes.diff, scope, reportOutput });
-    if (skills) { skills.verify(acc.result); this.d.store.mutate(() => { ex.skillEvidence = skills.evidence(); }); } // wave1-B3
+    if (skills) { skills.verify(acc.result); this.d.store.mutate(() => { ex.skillEvidence = bridgeSkills?.verified(skills.evidence()) ?? skills.evidence(); }); } // wave3-A
     const preview = scope.passed && acc.result.passed && status.state === "completed" && !live.cancelled && wp.spec.checks?.preview
       ? await capturePreview(verification, wp.spec.checks.preview) : undefined;
     const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
@@ -896,11 +905,16 @@ export class WorkflowEngine {
     await this.release(ex, env, live);
   }
 
+  // wave3-A: cancellation, failure and normal completion can race. All wait for the same teardown.
+  private async closeTools(live?: Live) {
+    if (live?.toolChannel) await (live.closingTools ??= live.toolChannel.close());
+  }
+
   private async release(ex: ExecutionAttempt, env: EnvironmentRecord, live: Live) {
     live.timers.forEach(clearTimeout);
     if (["Running", "Checkpointing", "Failed", "Leased", "Ready"].includes(env.state)) this.envTo(env, "Releasing");
+    await this.closeTools(live); // wave3-A
     if (live.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
-    await live.toolChannel?.close(); // wave2-A
     if (live.lease) this.d.leases.release(live.lease.leaseId);
     if (env.state === "Releasing") this.envTo(env, "Released");
     this.emit("environment.released", ex, { workspaceRetained: ex.workspaceId });
@@ -950,6 +964,7 @@ export class WorkflowEngine {
     const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
     if (!ex) throw new Error("unknown execution");
     if (live) live.cancelled = true;
+    await this.closeTools(live); // wave3-A
     if (!live?.session) { if (!EXEC_TERMINAL.includes(ex.state)) { this.exTo(ex, "Cancelled"); this.wpForce(ex.planId, ex.workPackageId, "Cancelled"); } return ex; }
     this.emit("agent.execution.interrupted", ex, { reason: "cancel requested" }, { actor: { type: "human", identity: "studio-user" } });
     await live.harness.cancel(live.session);
@@ -993,6 +1008,7 @@ export class WorkflowEngine {
 
   // ───────── restart reconciliation (§48) ─────────
   async reconcile(): Promise<string[]> {
+    await Promise.all([...this.live.values()].map(live => this.closeTools(live))); // wave3-A
     const notes: string[] = [];
     this.d.store.mutate((s) => { s.meta.restarts += 1; s.meta.lastStart = nowIso(); });
     for (const ex of Object.values(this.d.store.state.executions)) {

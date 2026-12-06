@@ -1,9 +1,12 @@
+import { attachStudioTools } from "../../../adapters/harness-common/studio-tools.ts";
+import { openStudioToolChannel, type StudioMcpConfig } from "../../../packages/studio-tools/broker.ts";
+import { TOOL_REGISTRY } from "../../../packages/studio-tools/registry.ts";
 import { credentialGuard } from "../../../adapters/harness-common/credentials.ts";
 import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
-import type { EnvironmentLease, HarnessId, LaunchDescriptor, RuntimeAdapter, RuntimeHandle } from "../../../packages/contracts/index.ts";
+import type { EnvironmentLease, HarnessId, HarnessIntegrationId, LaunchDescriptor, RuntimeAdapter, RuntimeHandle, ToolDefinition } from "../../../packages/contracts/index.ts";
 import { ArtifactStore } from "../../../packages/artifact-store/cas.ts";
 import { checkedGit, git, STAGE_ALL } from "../../../packages/common/fsutil.ts";
 import { digestOf } from "../../../packages/common/canonical.ts";
@@ -28,9 +31,12 @@ interface Instance {
   enforced: boolean;
   contextDigest?: string;
   launchStarted?: boolean;
+  preparingTools?: ReturnType<typeof openStudioToolChannel>;
+  stopped?: boolean;
+  tools?: { channel: Awaited<ReturnType<typeof openStudioToolChannel>>; definitions: ToolDefinition[]; digest: string; jobId: string };
   negotiation?: {
     descriptorDigest: string;
-    accepted?: { harness: ReturnType<typeof resolveHarnessAdapter>; interactive: boolean };
+    accepted?: { integrationId: HarnessIntegrationId; harness: ReturnType<typeof resolveHarnessAdapter>; interactive: boolean };
   };
   interactive?: boolean;
 }
@@ -55,6 +61,31 @@ function checkJobSecrets(raw: unknown): Record<string, string> {
   return Object.fromEntries(entries) as Record<string, string>;
 }
 
+type RunnerPost = (path: string, body: unknown) => Promise<any>;
+
+/** Replace only the controller's fixed ACP marker, immediately before the local write to the harness. */
+function withRunnerMcp(text: string, config: StudioMcpConfig) {
+  const message = JSON.parse(text);
+  if (message?.method !== "session/new") return text;
+  const servers = message.params?.mcpServers;
+  if (Array.isArray(servers) && !servers.length) return text;
+  const marker = servers?.[0];
+  if (!Array.isArray(servers) || servers.length !== 1 || marker?.name !== "studio" || marker.command !== "devstudio-mcp" ||
+      !Array.isArray(marker.args) || marker.args.length || !Array.isArray(marker.env) || marker.env.length) {
+    throw new Error("invalid Studio ACP server marker");
+  }
+  message.params.mcpServers = [{ name: "studio", command: config.command, args: config.args,
+    env: Object.entries(config.env).map(([name, value]) => ({ name, value })) }];
+  return JSON.stringify(message) + "\n";
+}
+
+async function closeTools(inst: Instance) {
+  inst.stopped = true;
+  // A release can race the catalog probe. Wait for its cleanup before removing the runtime.
+  const channel = inst.tools?.channel ?? await inst.preparingTools?.catch(() => undefined);
+  await channel?.close();
+}
+
 export class RunnerWorker {
   private root = mkdtempSync(join(tmpdir(), "devstudio-runner-"));
   private artifacts = new ArtifactStore(this.root);
@@ -67,11 +98,11 @@ export class RunnerWorker {
     this.adapter = runtime === "docker" ? new DockerRuntimeAdapter(this.artifacts) : new NativeRuntimeAdapter(this.artifacts);
   }
 
-  async execute(job: RunnerJob): Promise<unknown> {
+  async execute(job: RunnerJob, relay?: { epoch: string; post: RunnerPost }): Promise<unknown> {
     if (this.closed || job.deadline < Date.now()) throw new Error("job expired or runner is draining");
-    if (![1, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
+    if (![1, 2, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
     if ((job.operation === "launch" || job.operation === "preflight") &&
-        (job.input.launchDescriptor !== undefined) !== (job.v === RUNNER_JOB_VERSION)) throw new Error("launch descriptor requires runner job protocol v2");
+        (job.input.launchDescriptor !== undefined) !== ((job.v ?? 1) >= 2)) throw new Error("launch descriptor requires runner job protocol v2");
     if (!/^RJOB-[A-Z0-9]+$/.test(job.runtimeId)) throw new Error("invalid remote runtime identifier");
     if (job.operation === "provision") {
       if (this.instances.has(job.runtimeId)) throw new Error("runtime already exists");
@@ -120,7 +151,7 @@ export class RunnerWorker {
       case "probeIntegrations": return probeHarnessIntegrations(this.harnesses, job.input.harness, handle);
       case "preflight": {
         const { harness: id, launchDescriptor } = job.input;
-        if (inst.launchStarted) throw new Error("launch has already started");
+        if (inst.launchStarted || inst.preparingTools || inst.tools) throw new Error("launch has already started");
         if (launchDescriptor) {
           validateDescriptor(launchDescriptor, id, inst.contextDigest);
           const descriptorDigest = digestOf(launchDescriptor);
@@ -138,7 +169,7 @@ export class RunnerWorker {
           const auth = harness.authStatus(handle);
           const interactive = mode === "codex.app-server" || isAcpIntegration(mode);
           if (interactive && !adapter.writeInput) throw new Error(`${mode} requires a duplex runtime`);
-          if (auth.ok && preflight.ok) inst.negotiation.accepted = { harness, interactive };
+          if (auth.ok && preflight.ok) inst.negotiation.accepted = { integrationId: mode, harness, interactive };
           return { auth, version: probe.version, preflight, integrationId: mode, interactive };
         }
         if (inst.negotiation) throw new Error("cannot discard the launch descriptor");
@@ -150,8 +181,45 @@ export class RunnerWorker {
         const interactive = harness.id === "codex" && (this.runtime === "docker" || caps.supportsUserReplies === true);
         return { auth, version: caps.version, preflight, interactive };
       }
+      case "prepareTools": {
+        const { executionId, leaseId, fencingToken, manifestDigest, integrationId, tools } = job.input;
+        if (job.v !== RUNNER_JOB_VERSION || !relay || !inst.negotiation?.accepted || inst.negotiation.accepted.integrationId !== integrationId ||
+            inst.preparingTools || inst.tools || inst.launchStarted || inst.stopped || !Array.isArray(tools) || !tools.length ||
+            tools.length > Object.keys(TOOL_REGISTRY).length || !/^EXEC-[A-Z0-9]+$/.test(executionId)) {
+          throw new Error("invalid runner tool setup");
+        }
+        const definitions = tools.map(({ id, schemaDigest }) => {
+          if (!Object.hasOwn(TOOL_REGISTRY, id) || TOOL_REGISTRY[id].schemaDigest !== schemaDigest) throw new Error("runner tool schema mismatch");
+          return TOOL_REGISTRY[id];
+        });
+        if (new Set(definitions).size !== definitions.length) throw new Error("duplicate runner tool grant");
+        const path = `/runners/${encodeURIComponent(this.runnerId)}/tools/${encodeURIComponent(executionId)}`;
+        const scope = { epoch: relay.epoch, runtimeId: job.runtimeId, leaseId, fencingToken, manifestDigest };
+        let active = true;
+        const forward = async (op: "list" | "call", name?: unknown, args?: unknown) => {
+          if (!active || inst.stopped) throw new Error("runner tool channel closed");
+          return relay.post(path, { ...scope, jobId: inst.tools?.jobId ?? job.id, op, ...(op === "call" && { name, args }) });
+        };
+        inst.preparingTools = openStudioToolChannel(handle, definitions, {
+          catalog: async () => (await forward("list")).tools,
+          invoke: (name, args) => forward("call", name, args),
+          close: () => { active = false; },
+        });
+        try {
+          const channel = await inst.preparingTools;
+          if (inst.stopped || this.instances.get(job.runtimeId) !== inst || Date.now() > job.deadline) {
+            await channel.close();
+            throw new Error("runner tool assignment expired");
+          }
+          inst.tools = { channel, definitions, digest: digestOf(job.input), jobId: job.id };
+          return { ok: true };
+        } finally { inst.preparingTools = undefined; }
+      }
       case "launch": {
-        const { harness: id, context, launchDescriptor } = job.input;
+        const { harness: id, context, launchDescriptor, toolManifest } = job.input;
+        if (toolManifest ? job.v !== RUNNER_JOB_VERSION || inst.tools?.digest !== digestOf(toolManifest) : inst.tools) {
+          throw new Error("runner launch requires the prepared Studio tool manifest");
+        }
         if (launchDescriptor) validateDescriptor(launchDescriptor, id, digestOf(context));
         if ((inst.negotiation || launchDescriptor) && (!launchDescriptor || !inst.negotiation?.accepted ||
             inst.negotiation.descriptorDigest !== digestOf(launchDescriptor))) {
@@ -161,12 +229,18 @@ export class RunnerWorker {
         if (!harness) throw new Error("unknown runner harness");
         // The brief was rendered once on the control plane; a runner never renders prompts itself (docs/prompt-plan.md §3.4).
         if (!job.input.context?.renderedBrief?.launchPrompt) throw new Error("launch job carries no rendered task brief; update the control plane");
-        if (inst.launchStarted) throw new Error("launch has already started");
+        if (inst.launchStarted || inst.preparingTools || inst.stopped) throw new Error("runner cannot start this launch");
         inst.launchStarted = true;
         const spec = await harness.prepare(context, handle);
         if (inst.negotiation?.accepted && !!spec.keepStdinOpen !== inst.negotiation.accepted.interactive) {
           throw new Error("prepared runner launch disagrees with the negotiated input capability");
         }
+        if (inst.tools) {
+          inst.tools.jobId = job.id;
+          const { definitions, channel } = inst.tools;
+          await attachStudioTools(spec, handle, inst.negotiation!.accepted!.integrationId, definitions, channel);
+        }
+        if (inst.stopped) throw new Error("runner launch was cancelled");
         inst.interactive = spec.keepStdinOpen;
         await adapter.launch(handle, spec, (stream, line) => {
           if (inst.bytes < 4 * 1024 * 1024 && line.length <= 1024 * 1024) {
@@ -174,9 +248,12 @@ export class RunnerWorker {
             inst.lines.push({ stream, line: inst.interactive ? line : line.slice(0, 16_384) });
           } else if (inst.interactive && inst.exit === undefined) {
             inst.exit = null;
-            void adapter.terminate(handle);
+            void closeTools(inst).finally(() => adapter.terminate(handle)).catch(() => {});
           }
-        }, code => { if (inst.exit === undefined) inst.exit = code; });
+        }, code => {
+          if (inst.exit === undefined) inst.exit = code;
+          void closeTools(inst).catch(() => { inst.exit = null; });
+        });
         return null;
       }
       case "events": {
@@ -200,7 +277,10 @@ export class RunnerWorker {
         if (!inst.interactive || !adapter.writeInput || text !== null && (typeof text !== "string" || Buffer.byteLength(text) > 256_000)) {
           throw new Error("interactive runtime input unavailable or too large");
         }
-        await adapter.writeInput(handle, text);
+        const integration = inst.negotiation?.accepted?.integrationId;
+        const input = text && inst.tools && integration && isAcpIntegration(integration)
+          ? withRunnerMcp(text, inst.tools.channel.config) : text;
+        await adapter.writeInput(handle, input);
         return null;
       }
       case "inspect": return adapter.inspect(handle);
@@ -225,15 +305,16 @@ export class RunnerWorker {
         return null;
       }
       case "terminate":
-        await adapter.terminate(handle);
+        try { await closeTools(inst); }
+        finally { await adapter.terminate(handle); }
         return null;
     }
   }
 
   private async release(id: string, inst: Instance) {
     this.instances.delete(id);
-    try { await inst.adapter.release(inst.handle); }
-    finally { rmSync(inst.dir, { recursive: true, force: true }); }
+    try { await closeTools(inst); }
+    finally { await inst.adapter.release(inst.handle).finally(() => rmSync(inst.dir, { recursive: true, force: true })); }
   }
 
   async reset() {
@@ -248,7 +329,7 @@ export class RunnerWorker {
   }
 }
 
-export async function pollJobs(worker: RunnerWorker, runnerId: string, post: (path: string, body: unknown) => Promise<any>, signal: AbortSignal) {
+export async function pollJobs(worker: RunnerWorker, runnerId: string, post: RunnerPost, signal: AbortSignal) {
   let epoch: string | undefined;
   let lastContact = Date.now();
   let pending = 0;
@@ -257,8 +338,9 @@ export async function pollJobs(worker: RunnerWorker, runnerId: string, post: (pa
     while (!signal.aborted) {
       try {
         const response = await post(base + "/claim", { epoch, jobVersion: RUNNER_JOB_VERSION });
+        const disconnected = Date.now() - lastContact > RUNNER_LOSS_MS;
         lastContact = Date.now();
-        if (epoch !== response.epoch) {
+        if (disconnected || epoch !== response.epoch) {
           await worker.reset();
           epoch = response.epoch;
         }
@@ -268,7 +350,7 @@ export async function pollJobs(worker: RunnerWorker, runnerId: string, post: (pa
           const owner = epoch;
           void (async () => {
             let result: JobResult;
-            try { result = { ok: true, value: await worker.execute(job) }; }
+            try { result = { ok: true, value: await worker.execute(job, { epoch: response.epoch, post }) }; }
             catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) }; }
             while (!signal.aborted && epoch === owner && Date.now() < job.deadline) {
               try {

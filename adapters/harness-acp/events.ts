@@ -36,6 +36,7 @@ export class AcpEvents {
     const subagent = this.children.get(id);
     const usage = this.pendingUsage.delete(id) ? this.usage.get(id) : undefined;
     this.emit({ type, text: text.slice(0, MAX_TEXT), at: nowIso(), tool,
+      ...(subagent && { child: { id, ...(subagent.title && { label: subagent.title }), ...(subagent.toolCallId && { parentToolCallId: subagent.toolCallId }) } }),
       data: { ...data, sessionId: id, ...(subagent && { subagent: { ...subagent } }), ...(usage && { usage }) } });
   }
 
@@ -113,6 +114,18 @@ export class AcpEvents {
   }
 
   update(id: string, update: JsonObject) {
+    // Claude Agent ACP uses this lifecycle when AIR skill metadata is enabled.
+    if (this.subagents && update.sessionUpdate === "subagent_spawned") {
+      this.update(id, { sessionUpdate: "subagent_update", sessionId: update.subagentSessionId, title: update.name,
+        capabilities: update.capabilities, state: { state: "running" } });
+      return;
+    }
+    if (this.subagents && update.sessionUpdate === "subagent_state_update") {
+      const terminal = ["completed", "cancelled", "failed"].includes(String(update.state));
+      this.update(id, { sessionUpdate: "subagent_update", sessionId: update.subagentSessionId,
+        state: { state: terminal ? "idle" : "running", ...(terminal && { stopReason: update.state }) } });
+      return;
+    }
     const variant = update.sessionUpdate;
     const contents = object(update.content);
     if (variant === "session_message" || variant === "session_message_chunk") {
@@ -159,7 +172,11 @@ export class AcpEvents {
         if (child?.parentId === id) child.toolCallId = toolCallId;
       }
       const paths = content.filter(item => item.type === "diff").map(item => string(item.path)).filter(Boolean);
-      const data = { toolCallId, paths };
+      // Preserve proof of non-execution without recording raw tool output or mistaking network failures for denials.
+      const claude = object(object(update._meta).claudeCode);
+      const refused = update.status === "failed" && (claude.nonExecutionKind === "permission-rule" ||
+        content.some(block => /No such tool available: (Bash|WebFetch)\. \1 is disabled for this session/.test(string(object(block.content).text) ?? "")));
+      const data = { toolCallId, paths, ...(refused && { permissionDenied: true }) };
       if (variant === "tool_call") this.event(id, "tool.started", title, data, kind);
       if (update.status === "completed" || update.status === "failed") {
         this.event(id, update.status === "failed" ? "error" : "tool.completed", title, data, kind);

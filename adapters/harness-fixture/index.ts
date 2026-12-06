@@ -1,9 +1,10 @@
+import { fixtureSource } from "../harness-fixture/source.ts";
 import { resolve } from "node:path";
 import { CliHarnessAdapter, launchPrompt, tryJson } from "../harness-common/base.ts";
 import { ROOT } from "../../packages/common/fsutil.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentEvent, HarnessCapabilities, PreflightResult, AgentContextBundle, RuntimeHandle, LaunchSpec, SessionHandle } from "../../packages/contracts/index.ts";
-import { writeFileSync, appendFileSync, readFileSync } from "node:fs";
+import { writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -37,7 +38,7 @@ class FixtureHarnessAdapter extends CliHarnessAdapter {
     const { model, effort } = ctx.workPackage.spec.execution;
     const script = resolve(ROOT, "adapters/harness-fixture/agent.mjs");
     const args = [launchPrompt(ctx), ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
-    if (rt.runtime === "docker") return { command: "node", args: ["--input-type=module", "-", ...args], stdin: readFileSync(script, "utf8"), env: {}, cwd: "/workspace" };
+    if (rt.runtime === "docker") return { command: "node", args: ["--input-type=module", "-", ...args], stdin: fixtureSource(script), env: {}, cwd: "/workspace" };
     return { command: process.execPath, args: [script, ...args], env: {}, cwd: rt.workspacePath };
   }
   async steer(session: SessionHandle, instruction: string): Promise<void> {

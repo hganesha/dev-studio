@@ -7,6 +7,7 @@ import type {
 } from "../../packages/contracts/index.ts";
 import { checkedGit } from "../../packages/common/fsutil.ts";
 import { newId } from "../../packages/common/canonical.ts";
+import type { ToolBinding } from "../../packages/studio-tools/broker.ts";
 import type { ArtifactStore } from "../../packages/artifact-store/cas.ts";
 import { RunnerJobs, type JobOperations, type Operation } from "../../packages/runner-transport/jobs.ts";
 import { scrubSecrets } from "../../packages/persistence/secrets.ts";
@@ -18,6 +19,9 @@ export type RunnerSecrets = (plan: { runnerId: string; poolId?: string }) => Rec
 export class PullRuntimeAdapter implements RuntimeAdapter {
   readonly kind = "remote" as const;
   constructor(private jobs: RunnerJobs, private artifacts: ArtifactStore, private secrets: RunnerSecrets = () => ({})) {}
+
+  supportsStudioTools(runnerId: string) { return this.jobs.supportsStudioTools(runnerId); }
+  openStudioTools(rt: RuntimeHandle, binding: ToolBinding) { return this.jobs.tools.open(rt, binding); }
 
   async discover(): Promise<RuntimeCapabilities> {
     return { runtime: "remote", available: true, isolation: ["runner-authenticated-pull", "private-workspace"], platform: { os: "linux", architecture: "amd64" } };
@@ -71,7 +75,8 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
   async launch(rt: RuntimeHandle, spec: LaunchSpec, onLine: (s: "stdout" | "stderr", l: string) => void,
       onExit: (code: number | null) => void): Promise<ProcessHandle> {
     if (!spec.remoteHarness) throw new Error("remote launch requires a registered harness");
-    await this.call(rt, "launch", spec.remoteHarness);
+    const toolManifest = this.jobs.tools.forLaunch(rt);
+    await this.call(rt, "launch", { ...spec.remoteHarness, ...(toolManifest && { toolManifest }) });
     void this.readEvents(rt, onLine, onExit);
     return { runtimeId: rt.runtimeId, pid: -1 }; // the worker owns the PID
   }
@@ -112,6 +117,12 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
     checkPatch(result.patch);
     return { checkpointId: newId("CKPT"), artifact: this.artifacts.put(result.patch, "text/x-diff") };
   }
-  async terminate(rt: RuntimeHandle) { await this.call(rt, "terminate", null); }
-  async release(rt: RuntimeHandle) { await this.call(rt, "release", null, 10_000); }
+  async terminate(rt: RuntimeHandle) {
+    this.jobs.tools.closeRuntime(rt.runtimeId);
+    await this.call(rt, "terminate", null);
+  }
+  async release(rt: RuntimeHandle) {
+    this.jobs.tools.closeRuntime(rt.runtimeId);
+    await this.call(rt, "release", null, 10_000);
+  }
 }
