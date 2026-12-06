@@ -1,3 +1,4 @@
+import { registerCredentialRoutes } from "./runner-credentials.ts";
 import { RPC_BODY_LIMIT } from "../../../packages/runner-transport/jobs.ts";
 import { packageKey } from "../../../packages/persistence/store.ts";
 import type { FastifyInstance, FastifyReply } from "fastify";
@@ -49,10 +50,11 @@ const err = (reply: FastifyReply, e: any, code = 400) => e instanceof ScopeError
   ? reply.code(e.status).send({ error: e.message, ...e.body }) : reply.code(code).send({ error: e?.message ?? String(e) });
 
 /** Control plane APIs (§36). Long-running operations return identifiers with asynchronous status. */
-export async function registerRoutes(app: FastifyInstance, p: Platform) {
+export async function registerRoutes(app: FastifyInstance, p: Platform, localController = false) {
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
   await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
+  registerCredentialRoutes(app, p, localController);
   await registerEnvironmentRoutes(app, p);
   await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
   await (await import("./model-routes.ts")).registerModelRoutes(app, p); // wave2-B2: model connections and execution profiles

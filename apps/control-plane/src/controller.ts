@@ -87,7 +87,7 @@ export async function startController({ host, port, dataDir, desktop = false, se
         harnesses: studio.local.installedComponents.filter(c => c.componentId.startsWith("harness.")).map(c => c.componentId.slice(8)) },
     };
     app.get("/api/startup", async (_req, reply) => reply.header("cache-control", "no-store").send(ready));
-    await registerRoutes(app, studio);
+    await registerRoutes(app, studio, !access && ["127.0.0.1", "::1", "localhost"].includes(host));
     if (hasWeb) {
       await app.register(fastifyStatic, { root: web, prefix: "/" });
       app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));

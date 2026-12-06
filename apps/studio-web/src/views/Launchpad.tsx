@@ -52,6 +52,7 @@ function ReadyLine({ ov }: { ov: any }) {
             <span style={{ textTransform: "capitalize" }}>{h.harness}</span>
             {h.available ? <Badge tone="done">Available</Badge> : <span className="dim">Not installed</span>}
           </div>)}
+          <a href="#/settings/credentials">Manage agent credentials</a>
           {!usable.length && <p className="dim" style={{ marginTop: 6 }}>Install and sign in to a coding agent to run real tasks. The conformance demo works without one.</p>}
         </div>
         <div>

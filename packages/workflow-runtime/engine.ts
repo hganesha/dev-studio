@@ -18,7 +18,7 @@ import { buildComposite, inSharedWorkspace, movableChecks, splitComposite, type 
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type {
-  ExecutionAttempt, ExecutionPlan, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
+  ExecutionAttempt, ExecutionPlan, Initiative, WorkPackage, WorkPackageState, EnvironmentRecord, EnvironmentState, HarnessId, RuntimeHandle, SessionHandle,
   RuntimeAdapter, CodingHarnessAdapter, EnvironmentLease, PortableCheckpoint, ChangeSet, ExecutionEvidence, ExecutionRequest, RuntimeKind, AgentEvent,
   AgentInteraction, AgentInteractionResponse, RepositorySnapshot, RepositoryProfile, Repository, ComplexityLevel,
 } from "../contracts/index.ts";
@@ -68,8 +68,9 @@ export interface EngineDeps {
     lock?: { scope: SettingScope; reason: string } } | undefined;
   // wave2-B2: whether a plan's pinned execution profile can run now (its model connection), the hosts its Docker egress may
   // reach, and the preflight line that says whose key signs its model requests (apps/control-plane/src/model-connections.ts)
+  prepareCredential?: (runtime: RuntimeHandle, runnerId: string, agent: HarnessId, task: Initiative, profileConnection?: string) => string | undefined;
   modelRoute?: { check(pinned: PlanExecutionProfile): { hosts?: string[]; blocked?: string };
-    preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered?: boolean): ReadinessResult;
+    preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered?: boolean, selectedKey?: boolean): ReadinessResult;
     /** model-broker: the connection's route and key for Studio's model proxy; handed to the Docker runtime in memory only */
     broker?(pinned: PlanExecutionProfile): ModelBrokerGrant | undefined };
   // wave3-B4: minutes a task's permission requests wait for an answer (the scoped `approvalTimeoutMinutes`); 30 when absent
@@ -593,7 +594,8 @@ export class WorkflowEngine {
     // 3 ── readiness
     this.envTo(env, "Verifying");
     const harness = live.harness = resolveHarnessAdapter(this.d.harnesses, ex.harness, descriptor.integrationId);
-    const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor);
+    const credentialSource = this.d.prepareCredential?.(runtime, pp.runnerId, ex.harness, s.initiatives[plan.initiativeId], plan.executionProfile?.connectionId);
+    const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor, credentialSource);
     const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);
     const readiness = await runReadinessProbes({ graph: compiled.graph, registry: this.d.factory.registry, runtime, originalRepoPath: repo.path, harnessAuthenticated: auth });
     const lease0 = { leaseId: "-", executionId: ex.executionId } as EnvironmentLease;
@@ -603,7 +605,8 @@ export class WorkflowEngine {
     if (plan.executionProfile?.connectionId && this.d.modelRoute) {
       const again = this.d.modelRoute.check(plan.executionProfile);
       if (again.blocked) throw new Error(`model connection blocked: ${again.blocked}`);
-      allChecks.push(this.d.modelRoute.preflight(plan.executionProfile, pp.runtime, descriptor.integrationId, !!runtime.modelBroker));
+      allChecks.push(this.d.modelRoute.preflight(plan.executionProfile, pp.runtime, descriptor.integrationId, !!runtime.modelBroker,
+        credentialSource === "connection:" + plan.executionProfile.connectionId));
     }
     const readinessRef = this.d.artifacts.putJson(allChecks);
     this.d.store.mutate(() => { env.readiness = allChecks; });

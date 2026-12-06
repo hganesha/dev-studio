@@ -71,6 +71,7 @@ test("OpenAPI describes the registered controller operations and their live resp
     assert.ok(validate(await response.json()), ajv.errorsText(validate.errors));
   }
   await check("/api/startup", "GET", 200);
+  await check("/api/runner-credentials", "GET", 200);
   await check("/api/harness-integrations", "GET", 200);
   await check("/api/studio-workspaces", "POST", 201, { id: "contract", name: "Contract" });
   await check("/api/studio-workspaces", "POST", 409, { id: "contract", name: "Contract" });

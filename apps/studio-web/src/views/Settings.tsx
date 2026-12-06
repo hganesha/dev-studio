@@ -1,3 +1,4 @@
+import { Credentials } from "./Credentials";
 import React, { useEffect } from "react";
 import { replaceRoute } from "../hooks";
 import { EmbeddedPage, Loading, Tabs } from "../ui";
@@ -13,6 +14,7 @@ const TABS = [
   { id: "projects", label: "Projects and repositories" },
   { id: "prompts", label: "Prompts" },
   { id: "agents", label: "Agents" },
+  { id: "credentials", label: "Credentials" },
   { id: "environments", label: "Environments" },
   { id: "registry", label: "Registry and scanners" },
   { id: "connections", label: "Connections" },
@@ -47,6 +49,7 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
         {tab === "projects" && <Projects q={q} go={go} />}
         {tab === "prompts" && <Prompts q={q} go={go} />}
         {tab === "agents" && <Agents />}
+        {tab === "credentials" && <Credentials />}
         {tab === "environments" && <Environments />}
         {tab === "registry" && <Registry q={q} go={go} />}
         {tab === "connections" && <Connections />}

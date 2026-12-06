@@ -7,13 +7,12 @@ import { run } from "../../packages/common/fsutil.ts";
 import { runtimeCommand } from "../../packages/verification-engine/runtime.ts";
 import { scrubSecrets } from "../../packages/persistence/secrets.ts";
 
-export const credentialVariables = {
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
-  claude: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENROUTER_API_KEY"],
-  pi: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"],
-  opencode: ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+import { credentialVariables, isAgent, validRunnerSource, type CredentialAgent } from "../../packages/contracts/runner-credentials.ts";
+export { credentialVariables };
+const loginFiles = {
+  codex: ".codex/auth.json", claude: ".claude/.credentials.json", pi: ".pi/agent/auth.json", opencode: ".local/share/opencode/auth.json",
 };
-
+export const credentialSources = (id: CredentialAgent) => ({ id, credentialEnv: credentialVariables[id], credentialFiles: [loginFiles[id]] });
 /**
  * model-broker: the integrations that take a provider base URL, so Studio's model proxy can sign their requests with a model
  * connection's key: Claude Code reads `ANTHROPIC_BASE_URL`, and Codex (exec and App Server) takes a `model_providers` entry
@@ -65,12 +64,40 @@ function readLocalSelection(home: string, harness: HarnessId) {
 }
 
 interface Sources { id: HarnessId; credentialEnv: string[]; credentialFiles: string[] }
-type Choice = { ok: false; detail: string } | {
+export type Choice = { ok: false; detail: string } | {
   ok: true; detail: string; env: Record<string, string>; file?: { name: string; contents: string }; secrets: string[];
 };
 const absent = (detail: string): Choice => ({ ok: false, detail });
 const valid = (s: unknown): s is string => typeof s === "string" && s.length >= 4 && !/[\s\0]/.test(s);
 const asObject = (v: unknown): Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
+// Resolve once for this attempt. No selected value enters the runtime handle, a job payload or process.env.
+const selections = new WeakMap<RuntimeHandle, { agent: CredentialAgent; choice: Choice }>();
+export function selectForAttempt(runtime: RuntimeHandle, agent: CredentialAgent, choice: Choice) {
+  if (selections.has(runtime) || attempts.get(runtime)?.choice) throw Error("This attempt already has a credential.");
+  selections.set(runtime, { agent, choice });
+}
+
+export function runnerChoice(agent: CredentialAgent, source: string, runtime: "native" | "docker", key?: { variable: string; value: string }): Choice {
+  if (!isAgent(agent) || !validRunnerSource(agent, source, runtime === "docker", process.platform === "darwin")) {
+    return absent("Unsupported credential source on this runner.");
+  }
+  const env = source === "auto" ? process.env : { ...process.env, [`DEVSTUDIO_${agent.toUpperCase()}_CREDENTIAL`]: source };
+  if (key) {
+    if (runtime !== "native" || source !== "env:" + key.variable) return absent("Invalid native API key selection.");
+    env[key.variable] = key.value;
+  }
+  return selectCredential(credentialSources(agent), { runtime } as RuntimeHandle, env);
+}
+
+/** Check the input offline. Only the provider access test contacts a model provider. */
+export async function checkRunnerCredential(agent: CredentialAgent, source: string, runtime: "native" | "docker", choice = runnerChoice(agent, source, runtime)) {
+  if (!choice.ok) return { ok: false, detail: choice.detail };
+  if (runtime === "native" && (await discoverHarnessCommand(agent, ["--version"])).code !== 0) {
+    return { ok: false, detail: "The agent CLI is missing or could not start on this runner." };
+  }
+  return { ok: true, detail: runtime === "docker" ? "Credential available. Studio checks the image at dispatch." : "CLI available and credential readable." };
+}
+
 const attempts = new WeakMap<RuntimeHandle, { home?: string; choice?: Choice; harness?: HarnessId; privateValues?: string[] }>();
 
 let swept = false;
@@ -102,6 +129,7 @@ export const harnessHome = (runtime: RuntimeHandle) => attempts.get(runtime)?.ho
 export function releaseHarnessCredentials(runtime: RuntimeHandle) {
   const home = harnessHome(runtime);
   attempts.delete(runtime);
+  selections.delete(runtime);
   if (home) rmSync(home, { recursive: true, force: true });
 }
 /** Also guard the attempt-only transport configuration, including on credential-free fixture runs. */
@@ -147,6 +175,8 @@ export function selectCredential(cfg: Sources, runtime?: RuntimeHandle, env = pr
   const label = `${cfg.id} on ${kind}`;
   if (runtime?.runtime === "remote") return absent(`${label}: query credentials on the executing runner`);
   if (runtime?.modelBroker) return brokerCredential(cfg, runtime.modelBroker, label); // model-broker
+  const selected = runtime && selections.get(runtime);
+  if (selected) return selected.agent === cfg.id ? selected.choice : absent("Credential belongs to another agent.");
   if (option === undefined && kind === "native") {
     try { option = readLocalSelection(userHome, cfg.id); }
     catch { return absent(`${label}: invalid credential selection file at ~/${selectionFile}`); }
@@ -170,7 +200,7 @@ function environmentCredential(cfg: Sources, configured: string, kind: string, e
   if (cfg.id === "codex" && kind === "native") {
     // The App Server and exec both read the conventional private login file.
     return { ok: true, detail: `${label}: ${configured} configured`, env: {},
-      file: { name: ".codex/auth.json", contents: JSON.stringify({ OPENAI_API_KEY: value }) }, secrets: [value] };
+      file: { name: loginFiles.codex, contents: JSON.stringify({ OPENAI_API_KEY: value }) }, secrets: [value] };
   }
   return { ok: true, detail: `${label}: ${configured} configured`, env: { [configured]: value }, secrets: [value] };
 }

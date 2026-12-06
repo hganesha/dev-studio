@@ -1,4 +1,4 @@
-import { credentialVariables } from "../harness-common/credentials.ts";
+import { credentialSources } from "../harness-common/credentials.ts";
 import { CliHarnessAdapter, HEADLESS_NOTE, tryJson, type CliHarnessConfig } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
 import type { AgentContextBundle, AgentEvent } from "../../packages/contracts/index.ts";
@@ -6,7 +6,7 @@ import type { AgentContextBundle, AgentEvent } from "../../packages/contracts/in
 export const openCodeModel = (context?: AgentContextBundle) => process.env.DEVSTUDIO_OPENCODE_MODEL || context?.workPackage.spec.execution.model;
 
 export const openCodeCliConfig: CliHarnessConfig = {
-  id: "opencode", binary: "opencode", versionArgs: ["--version"],
+  ...credentialSources("opencode"), binary: "opencode", versionArgs: ["--version"],
   declaredSurfaces: ["mcp", "acp", "skills", "subagents"],
   capabilities: {
     integration: { preferred: "opencode.cli", fallback: null },
@@ -15,7 +15,6 @@ export const openCodeCliConfig: CliHarnessConfig = {
     limitations: [HEADLESS_NOTE],
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
-  credentialEnv: credentialVariables.opencode, credentialFiles: [".local/share/opencode/auth.json"],
   buildArgs(prompt, _cwd, _runtime, context) {
     const model = openCodeModel(context);
     return ["run", "--format", "json", ...(model ? ["--model", model] : []), prompt];

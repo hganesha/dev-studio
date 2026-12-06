@@ -64,8 +64,8 @@ export class PullRuntimeAdapter implements RuntimeAdapter {
 
   probeIntegrations(rt: RuntimeHandle, harness: HarnessId) { return this.call(rt, "probeIntegrations", { harness }); }
 
-  async preflight(rt: RuntimeHandle, harness: HarnessId, launchDescriptor?: LaunchDescriptor) {
-    const result = await this.call(rt, "preflight", { harness, launchDescriptor });
+  async preflight(rt: RuntimeHandle, harness: HarnessId, launchDescriptor?: LaunchDescriptor, credentialSource?: string) {
+    const result = await this.call(rt, "preflight", { harness, launchDescriptor, ...(credentialSource && { credentialSource }) });
     if (launchDescriptor && result.integrationId !== launchDescriptor.integrationId) {
       throw new Error("runner did not acknowledge the requested launch integration");
     }

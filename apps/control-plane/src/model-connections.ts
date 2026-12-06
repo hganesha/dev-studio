@@ -282,13 +282,17 @@ export function createModelConnectionService(d: { store: OperationalStore; ledge
    * only; elsewhere (an integration that cannot take a base URL, or a run that is not on a local Docker runner) the run keeps
    * the key configured on its runner, and the line says so.
    */
-  function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered = false): ReadinessResult {
+  function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered = false, selectedKey = false): ReadinessResult {
     const bound = route(pinned).connection;
     const name = bound?.name ?? pinned.connectionId;
     const hosts = bound?.hosts.join(", ");
     if (brokered) {
       return { probe: "model connection", ok: true, blocking: false, durationMs: 0,
         detail: `${name} · Docker egress limited to ${hosts}. Studio's model proxy signs this run's model requests with this connection's key; ${integrationId} never holds it.` };
+    }
+    if (selectedKey) {
+      return { probe: "model connection", ok: true, blocking: false, durationMs: 0,
+        detail: `${name} · The local native agent uses this connection’s key from Settings → Credentials. Native runs have no egress limit.` };
     }
     const egress = runtime === "docker" ? `Docker egress limited to ${hosts} and ${pinned.harness}'s own model endpoints` : `no egress limit on ${runtime} runs`;
     const runnerKey = RUNNER_KEY[pinned.harness] ? ` (${RUNNER_KEY[pinned.harness]})` : "";

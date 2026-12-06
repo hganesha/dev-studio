@@ -1,7 +1,8 @@
 import { attachStudioTools } from "../../../adapters/harness-common/studio-tools.ts";
 import { openStudioToolChannel, type StudioMcpConfig } from "../../../packages/studio-tools/broker.ts";
 import { TOOL_REGISTRY } from "../../../packages/studio-tools/registry.ts";
-import { credentialGuard } from "../../../adapters/harness-common/credentials.ts";
+import { isAgent, validRunnerSource } from "../../../packages/contracts/runner-credentials.ts";
+import { checkRunnerCredential, credentialGuard, runnerChoice, selectForAttempt } from "../../../adapters/harness-common/credentials.ts";
 import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -35,6 +36,7 @@ interface Instance {
   stopped?: boolean;
   tools?: { channel: Awaited<ReturnType<typeof openStudioToolChannel>>; definitions: ToolDefinition[]; digest: string; jobId: string };
   negotiation?: {
+    credentialSource?: string;
     descriptorDigest: string;
     accepted?: { integrationId: HarnessIntegrationId; harness: ReturnType<typeof resolveHarnessAdapter>; interactive: boolean };
   };
@@ -100,10 +102,17 @@ export class RunnerWorker {
 
   async execute(job: RunnerJob, relay?: { epoch: string; post: RunnerPost }): Promise<unknown> {
     if (this.closed || job.deadline < Date.now()) throw new Error("job expired or runner is draining");
-    if (![1, 2, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
+    if (![1, 2, 3, RUNNER_JOB_VERSION].includes(job.v ?? 1)) throw new Error("unsupported runner job version");
     if ((job.operation === "launch" || job.operation === "preflight") &&
         (job.input.launchDescriptor !== undefined) !== ((job.v ?? 1) >= 2)) throw new Error("launch descriptor requires runner job protocol v2");
     if (!/^RJOB-[A-Z0-9]+$/.test(job.runtimeId)) throw new Error("invalid remote runtime identifier");
+    if (job.operation === "checkCredential") {
+      const { agent, source } = job.input;
+      if (job.v !== RUNNER_JOB_VERSION || !isAgent(agent) || !validRunnerSource(agent, source, this.runtime === "docker", process.platform === "darwin")) {
+        throw new Error("Unsupported credential check");
+      }
+      return { ok: (await checkRunnerCredential(agent, source, this.runtime)).ok };
+    }
     if (job.operation === "provision") {
       if (this.instances.has(job.runtimeId)) throw new Error("runtime already exists");
       const { plan, source, options } = job.input;
@@ -154,9 +163,17 @@ export class RunnerWorker {
         if (inst.launchStarted || inst.preparingTools || inst.tools) throw new Error("launch has already started");
         if (launchDescriptor) {
           validateDescriptor(launchDescriptor, id, inst.contextDigest);
+          const source = job.input.credentialSource;
+          if (source !== undefined) {
+            if (job.v !== RUNNER_JOB_VERSION || !isAgent(id) || !validRunnerSource(id, source, this.runtime === "docker", process.platform === "darwin")) {
+              throw new Error("Unsupported runner credential source");
+            }
+            if (!inst.negotiation) selectForAttempt(handle, id, runnerChoice(id, source, this.runtime));
+          }
+          if (inst.negotiation && source !== inst.negotiation.credentialSource) throw new Error("cannot change the credential after preflight");
           const descriptorDigest = digestOf(launchDescriptor);
           if (inst.negotiation && inst.negotiation.descriptorDigest !== descriptorDigest) throw new Error("cannot change the launch descriptor");
-          inst.negotiation = { descriptorDigest };
+          inst.negotiation = { descriptorDigest, credentialSource: source };
           const mode = launchDescriptor.integrationId;
           const probes = await probeHarnessIntegrations(this.harnesses, id, handle);
           const probe = probes[mode];
@@ -183,7 +200,7 @@ export class RunnerWorker {
       }
       case "prepareTools": {
         const { executionId, leaseId, fencingToken, manifestDigest, integrationId, tools } = job.input;
-        if (job.v !== RUNNER_JOB_VERSION || !relay || !inst.negotiation?.accepted || inst.negotiation.accepted.integrationId !== integrationId ||
+        if ((job.v ?? 1) < 3 || !relay || !inst.negotiation?.accepted || inst.negotiation.accepted.integrationId !== integrationId ||
             inst.preparingTools || inst.tools || inst.launchStarted || inst.stopped || !Array.isArray(tools) || !tools.length ||
             tools.length > Object.keys(TOOL_REGISTRY).length || !/^EXEC-[A-Z0-9]+$/.test(executionId)) {
           throw new Error("invalid runner tool setup");
@@ -217,7 +234,7 @@ export class RunnerWorker {
       }
       case "launch": {
         const { harness: id, context, launchDescriptor, toolManifest } = job.input;
-        if (toolManifest ? job.v !== RUNNER_JOB_VERSION || inst.tools?.digest !== digestOf(toolManifest) : inst.tools) {
+        if (toolManifest ? (job.v ?? 1) < 3 || inst.tools?.digest !== digestOf(toolManifest) : inst.tools) {
           throw new Error("runner launch requires the prepared Studio tool manifest");
         }
         if (launchDescriptor) validateDescriptor(launchDescriptor, id, digestOf(context));

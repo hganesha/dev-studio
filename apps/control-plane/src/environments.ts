@@ -88,6 +88,7 @@ export function createEnvironmentService(d: { store: OperationalStore; ledger: E
     const removed = d.secrets.removeAll({ kind: "runner", id: runnerId });
     d.store.mutate(s => {
       delete s.runners[runnerId];
+      if (s.settings.runnerCredentials) delete s.settings.runnerCredentials[runnerId];
       if (s.settings.runnerModelTiers) { const { [runnerId]: _old, ...rest } = s.settings.runnerModelTiers; s.settings.runnerModelTiers = rest; }
     });
     d.ledger.emitEvent({ eventType: "runner.removed", initiativeId: "-", runnerId, actor: { type: "human", identity: by }, payload: { secretsRemoved: removed } });
