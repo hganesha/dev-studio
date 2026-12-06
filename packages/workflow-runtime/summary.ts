@@ -52,6 +52,8 @@ export interface SummaryDeps {
   runners?: () => Pick<RunnerRegistration, "runnerId" | "status" | "declaredOnly" | "executionUnavailable">[];
   /** The recorded events of one attempt, to find permission requests that closed with no answer from a person. */
   events?: (executionId: string) => Pick<EngineeringEvent, "eventType" | "payload">[];
+  /** wave2-B1: whether drafts delivered with the server's legacy token have their CI polled (so failing CI is tracked for them) */
+  legacyCiPolling?: boolean;
 }
 
 /** Plain-language names for package states (the UI's technical-detail views keep the raw names). */
@@ -125,7 +127,7 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
   // still be undone. So the task is only "Delivered" once no delivery is in motion (see deliveryView for the Deliver tab).
   const leftBehind = groups[0]?.state === "partial"; // wave2-B5: what a rollback could not undo keeps the task open until it is cleaned up
   // wave2-B1: a delivered draft whose current head fails CI needs a person, even when the task itself is finished
-  const ciItems = ciAttention(state, ini.id).map((c) => item("ci-failed", c.text, "deliver", { batchId: c.batchId }));
+  const ciItems = ciAttention(state, ini.id, deps.legacyCiPolling).map((c) => item("ci-failed", c.text, "deliver", { batchId: c.batchId }));
   if (!deliveryInMotion(batches, groups) && !leftBehind && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
     return out("done", "Delivered.", null, ciItems);
   }

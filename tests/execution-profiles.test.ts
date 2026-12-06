@@ -182,9 +182,9 @@ test("a pinned profile that names an integration wins over the project's integra
     assert.equal((await call("POST", "/api/projects", { id: "cli-only", name: "CLI only", repositoryIds: [repo.id] })).status, 201);
     assert.equal((await call("PUT", "/api/scopes/project/cli-only/settings", { revision: 0, set: { harnessIntegrations: { fixture: { integration: "fixture.cli", protocol: "cli" } } } })).status, 200);
     const profile = (await call("POST", "/api/execution-profiles", { name: "ACP", harness: "fixture", integration: "fixture.acp" })).body;
-    const run = async (withProfile: boolean) => {
+    const run = async (profileId?: string) => {
       const task = (await call("POST", "/api/initiatives", { title: "T", objective: "T", repositoryIds: [repo.id], workflow: "feature", checks: { test: "node test.cjs" }, projectId: "cli-only" })).body;
-      if (withProfile) assert.equal((await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId: profile.id })).status, 200);
+      if (profileId) assert.equal((await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId })).status, 200);
       const plan = (await call("POST", `/api/initiatives/${task.id}/plan`, {})).body;
       p.store.mutate(() => { for (const w of p.store.state.plans[plan.id].packages) {
         w.spec.scope = { writable: ["notes.txt"], protected: [] };
@@ -195,11 +195,23 @@ test("a pinned profile that names an integration wins over the project's integra
       await waitFor(() => terminal(ex), 60_000, 50);
       return ex;
     };
-    const scoped = await run(false);
+    const scoped = await run();
     assert.ok(scoped.integration, `${scoped.state}: ${scoped.error}`);
     assert.deepEqual([scoped.integration?.id, scoped.integrationSetting], ["fixture.cli", { source: "project", sourceId: "cli-only" }]);
-    const pinned = await run(true);
+    const pinned = await run(profile.id);
     assert.deepEqual([pinned.integration?.id, pinned.integrationSetting], ["fixture.acp", { source: "profile", sourceId: profile.id }]);
+
+    // a policy lock on harnessIntegrations holds against a profile: the run stops before any model turn, saying why
+    const project = (await call("GET", "/api/scopes/project/cli-only/settings")).body;
+    assert.equal((await call("PUT", "/api/scopes/project/cli-only/settings", { revision: project.revision, lock: { harnessIntegrations: "Fixture runs stay on the CLI" } })).status, 200);
+    const refused = await run(profile.id);
+    assert.equal(refused.state, "Failed");
+    assert.match(refused.error ?? "", /execution profile ACP names fixture\.acp, but the project locks fixture to fixture\.cli over cli \(Fixture runs stay on the CLI\)/);
+    assert.ok(!p.ledger.query({ executionId: refused.executionId }).some(e => e.eventType === "agent.execution.started"), "no model turn started");
+    // a profile that names what the lock allows still runs
+    const cli = (await call("POST", "/api/execution-profiles", { name: "CLI", harness: "fixture", integration: "fixture.cli" })).body;
+    const allowed = await run(cli.id);
+    assert.deepEqual([allowed.state, allowed.integration?.id, allowed.integrationSetting], ["Succeeded", "fixture.cli", { source: "profile", sourceId: cli.id }], allowed.error);
   } finally {
     await app.close();
   }

@@ -1407,6 +1407,9 @@ export interface GitHubCheckEntry {
   id?: number;
   runNumber?: number;
   attempt?: number;
+  /** A check run's check suite: GitHub Actions names a job's check run after the job alone, so two workflows' `build` jobs
+   *  differ only by suite (each workflow run is one suite; a re-run keeps it). */
+  suiteId?: number;
   /** When the described thing last changed, from GitHub's payload (orders observations, whatever order they arrive in). */
   describedAt: string;
   url?: string;

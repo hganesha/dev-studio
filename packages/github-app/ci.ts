@@ -99,6 +99,12 @@ export function createGitHubCi(d: GitHubCiDeps) {
     if (!payload || typeof payload !== "object") return { status: 400, body: { error: "The delivery is not a JSON object." } };
     const bodyDigest = createHash("sha256").update(req.body).digest("hex");
     const existing = s().githubWebhookInbox[deliveryId];
+    if (existing && existing.state === "failed" && existing.bodyDigest === bodyDigest) {
+      // a redelivery of one that failed while processing (a transient error) is tried again; the facts were stored the first time
+      d.store.mutate(() => { existing.replays = (existing.replays ?? 0) + 1; existing.state = "received"; });
+      if (opts.process !== false) void drain();
+      return { status: 202, body: { retried: true } };
+    }
     if (existing) {
       d.store.mutate(() => {
         existing.replays = (existing.replays ?? 0) + 1;
@@ -401,7 +407,13 @@ export function createGitHubCi(d: GitHubCiDeps) {
     stop();
     if (!(intervalMs > 0)) return;
     pollIntervalMs = intervalMs;
-    timer = setInterval(() => { void pollAll().catch(() => undefined); }, intervalMs);
+    // a poll that takes longer than the interval is not overlapped by the next one
+    let polling = false;
+    timer = setInterval(() => {
+      if (polling) return;
+      polling = true;
+      void pollAll().catch(() => undefined).finally(() => { polling = false; });
+    }, intervalMs);
     timer.unref();
   }
   function stop() { if (timer) clearInterval(timer); timer = undefined; pollIntervalMs = 0; }
@@ -471,7 +483,7 @@ export function createGitHubCi(d: GitHubCiDeps) {
     }));
   }
 
-  return { receive, drain, pollDelivery, pollAll, pollInitiative, start, stop, timeline, bindingDetail, health: healthView, attention: (initiativeId: string) => ciAttention(s(), initiativeId) };
+  return { receive, drain, pollDelivery, pollAll, pollInitiative, start, stop, timeline, bindingDetail, health: healthView, attention: (initiativeId: string) => ciAttention(s(), initiativeId, legacyPolling), legacyPolling };
 }
 export type GitHubCi = ReturnType<typeof createGitHubCi>;
 

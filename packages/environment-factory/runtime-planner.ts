@@ -38,7 +38,10 @@ export function bindRuntime(a: {
   const requiredServices = services.filter(service => !service.node.optional);
   const serviceSpecs = requiredServices.flatMap(({ node, recipe }) => recipe?.healthcheck ? [{ componentId: node.componentId, ...recipe }] : []);
   const modelHosts = plan.security.network === "approved-model-endpoints"
-    ? a.modelHosts ? [...new Set(a.modelHosts)] : MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? [] // wave2-B2: a connection's hosts only
+    // wave2-B2: a connection's hosts, plus the harness's own endpoints. No integration can be pointed at the connection's base
+    // URL yet, so the harness still calls its provider with the runner's key; without its endpoints every turn would be refused.
+    // TODO(wave2-merge): once the proxy broker signs requests for an integration, use only the connection's hosts for it.
+    ? [...new Set([...(a.modelHosts ?? []), ...(MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? [])])]
     : [];
   const candidates: PhysicalRuntimePlan["candidates"] = [];
   for (const r of a.runnerInventory) {

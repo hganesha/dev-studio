@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { attentionList } from "../packages/workflow-runtime/summary.ts";
 import { logExcerpt, redact } from "../packages/github-app/redact.ts";
+import { checkRunEntry, summarize } from "../packages/github-app/ci-model.ts";
 import { ALICE, DELIVERY_ONLY, WEBHOOK_VALUE, connectedStudio, deliveredDraft, filesContaining } from "./github-fixture.ts";
 
 // wave2-B1 (docs/github-integration-plan.md §4 "Observe CI", Phase 3): CI and reviews by repository and exact head, through
@@ -173,6 +174,9 @@ test("legacy token and personal GitHub deliveries say CI is not tracked, unless 
     assert.equal(polled.polled, true, polled.note);
     [entry] = p.githubCi.timeline(initiative.id);
     assert.deepEqual(entry.summary.failing, ["test"]);
+    // the attention list follows the same rule as the timeline: CI polled with the server token raises its failure
+    const items = attentionList({ state: p.store.state, readiness: (id: string) => p.engine.readiness(id), interactions: () => [], legacyCiPolling: p.githubCi.legacyPolling });
+    assert.deepEqual(items.filter(a => a.kind === "ci-failed").map(a => a.text), ["CI is failing on the draft pull request for acme/widgets: test"]);
   } finally { if (previous === undefined) delete process.env.DEVSTUDIO_GITHUB_TOKEN; else process.env.DEVSTUDIO_GITHUB_TOKEN = previous; }
 
   p.store.mutate(st => { st.deliveries[delivery.id].pullRequest = { ...legacy.pullRequest, via: "personal-github", personalGitHub: { host: "github.com", account: "me", accountId: 1, repositoryId: 101 } } as any; });
@@ -209,4 +213,16 @@ test("redaction keeps evidence readable and drops anything shaped like a credent
   assert.equal(redact("x".repeat(5000)).length, 1200, "bounded");
   assert.equal(logExcerpt("step 1\nstep 2\nall good"), "step 1\nstep 2\nall good", "no error lines: the last lines");
   assert.equal(logExcerpt("\u001b[31mError: boom\u001b[0m\nok"), "Error: boom");
+});
+
+test("two workflows' jobs of one name are two checks, and a re-run in the same suite replaces the earlier run", () => {
+  const run = (id: number, suite: number, conclusion: string) => checkRunEntry({ id, name: "build", app: { slug: "github-actions" }, status: "completed", conclusion,
+    check_suite: { id: suite }, completed_at: `2026-12-01T00:00:0${id % 10}Z` }, t => t)!;
+  const record = (entries: any[]) => ({ checks: Object.fromEntries(entries.map(e => [e.key, e])), reviews: {} }) as any;
+  // workflow "CI" fails its build job, workflow "Release" passes its own build job, on the same head
+  const both = summarize(record([run(100, 7, "failure"), run(101, 8, "success")]));
+  assert.deepEqual([both.state, both.total, both.failing], ["failing", 2, ["build"]]);
+  // a re-run of CI's build job (a new check run in the same suite) replaces the failure
+  const rerun = summarize(record([run(100, 7, "failure"), run(101, 8, "success"), run(102, 7, "success")]));
+  assert.deepEqual([rerun.state, rerun.total, rerun.passed], ["passing", 2, 2]);
 });

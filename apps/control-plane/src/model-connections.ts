@@ -271,7 +271,7 @@ export function createModelConnectionService(d: { store: OperationalStore; ledge
    */
   function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId): ReadinessResult {
     const bound = route(pinned).connection;
-    const egress = runtime === "docker" ? `Docker egress limited to ${bound?.hosts.join(", ")}` : `no egress limit on ${runtime} runs`;
+    const egress = runtime === "docker" ? `Docker egress limited to ${bound?.hosts.join(", ")} and ${pinned.harness}'s own model endpoints` : `no egress limit on ${runtime} runs`;
     const runnerKey = RUNNER_KEY[pinned.harness] ? ` (${RUNNER_KEY[pinned.harness]})` : "";
     return { probe: "model connection", ok: true, blocking: false, unsupported: true, durationMs: 0,
       detail: `${bound?.name ?? pinned.connectionId} · ${egress}. Studio's model proxy cannot sign requests for ${integrationId} yet, so this run uses the key configured on its runner${runnerKey}, not this connection's key.` };

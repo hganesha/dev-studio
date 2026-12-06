@@ -83,6 +83,11 @@ function readClientHello(client, initial, allowed) {
 // wave2-B2: headers a brokered request never passes on. The agent's own credentials and hop-by-hop headers are dropped.
 const DROPPED = new Set(["host", "authorization", "x-api-key", "proxy-authorization", "proxy-connection", "connection", "keep-alive", "upgrade", "te", "trailer"]);
 
+/** wave2-B2: a brokered path stays under its route: no `.`/`..` segments, no encoded dot, slash or backslash, no backslash. */
+function safePath(path) {
+  return !/%2e|%2f|%5c|\\/i.test(path) && !path.split("/").some(segment => segment === "." || segment === "..");
+}
+
 /** wave2-B2: checks brokered routes: an https origin on an allowlisted host, the provider's key header and a key. */
 function checkBrokers(brokers, hosts) {
   for (const [id, route] of Object.entries(brokers)) {
@@ -109,7 +114,8 @@ export function createModelProxy(hostnames, { resolve = lookup, dial = connect, 
   const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000 }, (req, res) => {
     const brokered = /^\/broker\/([a-z0-9-]{1,64})(\/[^?#]*)?(\?[^#]*)?$/.exec(req.url ?? "");
     if (req.method === "GET" && req.url === "/healthz") res.writeHead(200).end("ok");
-    else if (brokered && Object.hasOwn(brokers, brokered[1]) && (req.method === "GET" || req.method === "POST")) {
+    // a path may not climb out of the route's base path: no dot segments, encoded dots or slashes, or backslashes
+    else if (brokered && Object.hasOwn(brokers, brokered[1]) && (req.method === "GET" || req.method === "POST") && safePath(brokered[2] ?? "/")) {
       void forward(req, res, brokers[brokered[1]], brokered[2] ?? "/", brokered[3] ?? "");
     } else res.writeHead(403).end();
   });

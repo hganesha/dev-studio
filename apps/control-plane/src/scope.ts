@@ -286,7 +286,10 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const all = target === "installation" ? layers({ studioWorkspaceId: DEFAULT_STUDIO_WORKSPACE_ID }).layers.filter(l => l.scope === "installation" || l.scope === "seed")
       : layers(target).layers;
     const seed = d.harnessSeed?.() ?? {};
-    return harnessSettingsOf(resolveKey("harnessIntegrations", all) as HarnessIntegrationsSetting, harness, seed);
+    const resolved = resolveKey("harnessIntegrations", all) as HarnessIntegrationsSetting;
+    const entry = harnessSettingsOf(resolved, harness, seed);
+    // a policy lock pins every harness's entry: an execution profile cannot name another integration (wave 2 review)
+    return entry && { ...entry, ...(resolved.lock && { lock: { scope: resolved.lock.scope, reason: resolved.lock.reason } }) };
   }
 
   // ───────── writes ─────────

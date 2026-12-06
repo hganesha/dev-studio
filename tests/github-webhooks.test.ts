@@ -103,6 +103,13 @@ test("a replayed delivery is a no-op, a replay with a different body is noted an
   await waitFor(() => restarted.store.state.githubWebhookInbox["11111111-aaaa-bbbb-cccc-000000000002"]?.state === "processed", 10_000, 20);
   assert.ok(Object.values(Object.values(restarted.store.state.githubCi).find(r => r.headSha === head)!.checks).some(c => c.name === "lint"));
   assert.equal(restarted.githubCi.receive(late).status, 200, "and after the restart it is still a replay");
+
+  // one that failed while processing (a transient error) is tried again when GitHub redelivers it, as the failure asked
+  restarted.store.mutate(st => { Object.assign(st.githubWebhookInbox["11111111-aaaa-bbbb-cccc-000000000002"], { state: "failed", detail: "transient" }); });
+  const retried = restarted.githubCi.receive(late);
+  assert.deepEqual([retried.status, retried.body], [202, { retried: true }]);
+  await restarted.githubCi.drain();
+  assert.equal(restarted.store.state.githubWebhookInbox["11111111-aaaa-bbbb-cccc-000000000002"].state, "processed");
 });
 
 test("events applied out of order reach the state they describe, not the order they arrived in", { timeout: 120_000 }, async () => {

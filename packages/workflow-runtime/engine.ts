@@ -55,7 +55,9 @@ export interface EngineDeps {
   scopedTiers?: (initiativeId: string) => { table: ModelTierTable; locked?: boolean;
     sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
   // wave2-B3: a task's effective `harnessIntegrations` entry for one harness, over the YAML seed, and the scope that chose it
-  harnessIntegrations?: (initiativeId: string, harness: HarnessId) => { settings: HarnessSettings; source: SettingScope; sourceId?: string } | undefined;
+  harnessIntegrations?: (initiativeId: string, harness: HarnessId) => { settings: HarnessSettings; source: SettingScope; sourceId?: string;
+    /** set when a policy lock pins harnessIntegrations; a pinned profile may then only name an integration the lock allows */
+    lock?: { scope: SettingScope; reason: string } } | undefined;
   // wave2-B2: whether a plan's pinned execution profile can run now (its model connection), the hosts its Docker egress may
   // reach, and the preflight line that says whose key signs its model requests (apps/control-plane/src/model-connections.ts)
   modelRoute?: { check(pinned: PlanExecutionProfile): { hosts?: string[]; blocked?: string };
@@ -495,6 +497,12 @@ export class WorkflowEngine {
     // (it blocks with a reason when the runner lacks it)
     const named = plan.executionProfile?.integration;
     if (named && named !== "auto") {
+      const lock = scopedIntegration?.lock, locked = scopedIntegration?.settings;
+      const protocolOf = (id: string) => id.endsWith(".acp") ? "acp" : "cli";
+      if (lock && locked && locked.integration !== named && !((locked.integration ?? "auto") === "auto" && [protocolOf(named), "auto"].includes(locked.protocol ?? "cli"))) {
+        throw new Error(`integration preflight failed for ${ex.harness}: execution profile ${plan.executionProfile!.name} names ${named}, but the ${lock.scope} locks ` +
+          `${ex.harness} to ${locked.integration ?? "auto"} over ${locked.protocol ?? "cli"} (${lock.reason})`);
+      }
       settings = { protocol: settings?.protocol ?? "cli", integration: named } satisfies HarnessSettings;
       setting = { source: "profile", sourceId: plan.executionProfile!.id };
     }
@@ -503,7 +511,9 @@ export class WorkflowEngine {
     try { selected = selectIntegration(ex.harness, settings, probes, digestOf(bundle)); }
     catch (error) { throw new Error(`integration preflight failed for ${ex.harness}: ${error instanceof Error ? error.message : String(error)}`); }
     const { descriptor, integration, available } = selected;
-    this.d.store.mutate(() => { ex.integration = integration; });
+    // an operator's DEVSTUDIO_HARNESS_INTEGRATION override wins over every setting: then no scope or profile chose it
+    const overridden = setting && integration.requested !== (settings?.integration ?? "auto");
+    this.d.store.mutate(() => { ex.integration = integration; if (overridden) delete ex.integrationSetting; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
     // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
     if (skills && this.skillsBlocked(ex, plan, skills, skills.retarget(descriptor.integrationId), env)) return;

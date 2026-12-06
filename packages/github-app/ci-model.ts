@@ -67,8 +67,9 @@ export function checkRunEntry(run: any, redactText: Redact): GitHubCheckEntry | 
   if (!id || !name) return undefined;
   // free text is redacted whole, then bounded (redactText cuts it)
   const summary = [text(run.output?.title, 65536), text(run.output?.summary, 65536)].filter(Boolean).join(": ");
+  const suiteId = num(run.check_suite?.id);
   return { key: `check:${id}`, kind: "check-run", name, producer: text(run.app?.slug, 100) ?? "unknown", state: runState(run.status, run.conclusion), id,
-    describedAt: iso(run.completed_at ?? run.started_at), ...(https(run.html_url) && { url: https(run.html_url) }),
+    ...(suiteId && { suiteId }), describedAt: iso(run.completed_at ?? run.started_at), ...(https(run.html_url) && { url: https(run.html_url) }),
     ...(summary && { excerpt: redactText(summary) }) };
 }
 
@@ -182,13 +183,14 @@ export interface CiSummary {
 
 export function summarize(record: GitHubCiRecord | undefined): CiSummary {
   const all = Object.values(record?.checks ?? {});
-  // GitHub numbers runs in creation order, so of one name the run with the highest ID is the newest (a re-run is a new run)
+  // GitHub numbers runs in creation order, so of one name the run with the highest ID is the newest (a re-run is a new run in
+  // the same suite). Check runs are grouped by suite too: two workflows' jobs of one name are two checks, not one re-run.
   const newest = (entries: GitHubCheckEntry[], group: (e: GitHubCheckEntry) => string) => {
     const by = new Map<string, GitHubCheckEntry>();
     for (const e of entries) { const k = group(e); const prior = by.get(k); if (!prior || (e.id ?? 0) > (prior.id ?? 0)) by.set(k, e); }
     return [...by.values()];
   };
-  const runs = newest(all.filter(e => e.kind === "check-run"), e => `${e.producer}/${e.name}`);
+  const runs = newest(all.filter(e => e.kind === "check-run"), e => `${e.producer}/${e.suiteId ?? ""}/${e.name}`);
   const statuses = all.filter(e => e.kind === "status");
   const workflows = newest(all.filter(e => e.kind === "workflow-run"), e => e.name);
   // GitHub Actions reports each job as a check run too: its workflow runs only count when its check runs are not visible,
@@ -268,9 +270,9 @@ export function pullRequestDeliveries(state: OperationalState, initiativeId: str
 }
 
 /** wave2-B1: the attention items for a task's delivered drafts whose current head has failing CI. */
-export function ciAttention(state: OperationalState, initiativeId: string): { text: string; batchId?: string }[] {
+export function ciAttention(state: OperationalState, initiativeId: string, legacyPolling = false): { text: string; batchId?: string }[] {
   return pullRequestDeliveries(state, initiativeId).flatMap(d => {
-    const ci = deliveryCi(state, d);
+    const ci = deliveryCi(state, d, legacyPolling);
     if (!ci.source.tracked || ci.pull && ci.pull.state !== "open" || ci.summary.state !== "failing") return [];
     const names = ci.summary.failing.slice(0, 3).join(", ") + (ci.summary.failing.length > 3 ? ` and ${ci.summary.failing.length - 3} more` : "");
     return [{ text: `CI is failing on the draft pull request for ${d.pullRequest!.owner}/${d.pullRequest!.repository}: ${names}`, batchId: d.batchId }];

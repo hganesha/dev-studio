@@ -154,7 +154,7 @@ test("a connection is saved, probed, rotated and revoked, and its key never reac
   assert.ok(filesUnder(join(dir, "data")).some(f => f.path.endsWith("secrets.json")), "the keys were stored, encrypted, beside the data");
 });
 
-test("Docker egress for a bound run lists only its connection's hosts; a run with no connection keeps the harness's endpoints", async () => {
+test("Docker egress for a bound run lists its connection's hosts and the harness's own endpoints; a run with no connection keeps the harness's endpoints", async () => {
   const dir = join(DATA, "egress");
   const p = await createPlatform({ dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile(), modelFetcher: fixtureProvider().fetcher });
   const repo = await repoIn(p, dir, "money");
@@ -185,7 +185,8 @@ test("Docker egress for a bound run lists only its connection's hosts; a run wit
     const base = { repositoryId: "fixture", commit: "HEAD", platform: docker.platform, requireLive: true, network: "approved-model-endpoints" };
     const bound = factory.compile({ ...base, harness: "claude", modelHosts: requests[0].modelHosts });
     assert.equal(bound.status, "compiled", bound.blockedReasons.join("; "));
-    assert.deepEqual(bound.physicalPlan?.modelHosts, ["gateway.example.test"], "not api.anthropic.com: the connection's hosts replace the fixed map");
+    // until the proxy broker signs requests, the harness still calls its own provider with the runner's key (wave 2 review)
+    assert.deepEqual(bound.physicalPlan?.modelHosts, ["gateway.example.test", "api.anthropic.com"], "the connection's hosts, and the endpoint the harness actually calls");
     assert.deepEqual(factory.compile({ ...base, harness: "claude" }).physicalPlan?.modelHosts, ["api.anthropic.com"], "legacy: no connection, same endpoints as before");
     assert.deepEqual(factory.compile({ ...base, harness: "fixture", modelHosts: ["gateway.example.test"] }).physicalPlan?.modelHosts, ["gateway.example.test"]);
   } finally {
@@ -248,6 +249,9 @@ test("a brokered proxy route signs requests with the connection's key and drops 
     assert.equal(seen[0].headers.host, "gateway.example.test");
     assert.equal(seen[0].body, '{"model":"m"}');
     assert.equal((await send("/broker/other/v1/models", {})).status, 403, "an unknown route is refused");
+    for (const climb of ["/broker/r1/../admin", "/broker/r1/v1/%2e%2e/admin", "/broker/r1/v1/..%2Fadmin", "/broker/r1/./v1/models"]) {
+      assert.equal((await send(climb, {})).status, 403, `a path that climbs out of the route is refused: ${climb}`);
+    }
     assert.equal((await send("/v1/models", {})).status, 403);
   } finally {
     await Promise.all([new Promise<void>(resolve => proxy.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
