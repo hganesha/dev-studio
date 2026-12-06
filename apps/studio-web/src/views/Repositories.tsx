@@ -4,6 +4,7 @@ import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, Disclosure, Empty, Field, KV, Page, plural, short, Table, Tabs, time } from "../ui";
 import type { RepositoryBinding, RepositoryKnowledge, RkpSummary } from "../../../../packages/contracts/index.ts";
 import { BINDING_WORDS } from "./Connections";
+import { BindingDetail } from "./CiTimeline"; // wave2-B1
 import { componentKind, coverageLabel, coverageValue, evidenceStatus, topologyLabel, words } from "../rkpWords";
 
 const RKP_GROUPS: Record<string, string> = {
@@ -119,6 +120,8 @@ export function Repositories({ q, go }: { q: Record<string, string>; go: (to: st
                 ["Delivery", `${profile.strategy.delivery} · ${profile.strategy.checkout} checkout`],
                 ["GitHub", <GitHubBinding binding={bindings?.filter(b => b.repositoryId === repo.id).sort((a, b) => Number(b.state === "bound") - Number(a.state === "bound"))[0]} />],
               ]} />
+              {/* wave2-B1: what the binding's installation grants, and the branch's required checks when GitHub reports them */}
+              {(() => { const b = bindings?.find(x => x.repositoryId === repo.id && x.state === "bound"); return b ? <Disclosure summary="GitHub permissions and required checks"><BindingDetail key={b.id} bindingId={b.id} /></Disclosure> : null; })()}
               {profile.strategy.notes.length > 0 && <div className="note" style={{ marginTop: 12 }}>{profile.strategy.notes.map((n: string) => <div key={n}>• {n}</div>)}</div>}
               <Disclosure summary="More details">
                 <KV items={[["Path", <span className="mono">{repo.path}</span>], ["CI", profile.ciSystems.join(", ") || "—"], ["Agent instructions", profile.agentInstructions.join(", ") || "—"],
