@@ -67,7 +67,15 @@ export interface MergePanelEntry {
   mergeGroup?: { state: string; total: number; failing: string[] };
 }
 
-export interface GitHubMergeDeps { store: OperationalStore; ledger: EventLedger; svc: GitHubService }
+export interface GitHubMergeDeps {
+  store: OperationalStore; ledger: EventLedger; svc: GitHubService;
+  /**
+   * How long an operation whose answer was lost stays unsettled while GitHub still shows the pull request open on the same
+   * head. GitHub can accept a merge and report it a moment later, so "not merged yet" is not "rejected" until this passes.
+   */
+  unknownOutcomeGraceMs?: number;
+}
+export const UNKNOWN_OUTCOME_GRACE_MS = 10 * 60_000;
 
 type Target = ReturnType<ReturnType<typeof targets>>;
 const targets = (d: GitHubMergeDeps) => (initiativeId: string, deliveryId: string) => {
@@ -202,7 +210,15 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
     }
 
     // required reviews: approvals on this exact commit, from someone other than Studio's own App
-    const prRule = rules.find(r => r?.type === "pull_request")?.parameters ?? undefined;
+    // review fix: a repository ruleset and an organization ruleset can both apply; the strictest of each setting wins
+    const prRules = rules.filter(r => r?.type === "pull_request").map(r => r?.parameters ?? {});
+    const prRule: any = prRules.length ? {
+      required_approving_review_count: Math.max(0, ...prRules.map(p => Number.isSafeInteger(p.required_approving_review_count) ? p.required_approving_review_count : 0)),
+      require_code_owner_review: prRules.some(p => p.require_code_owner_review), require_last_push_approval: prRules.some(p => p.require_last_push_approval),
+      required_review_thread_resolution: prRules.some(p => p.required_review_thread_resolution), dismiss_stale_reviews_on_push: prRules.some(p => p.dismiss_stale_reviews_on_push),
+      ...(prRules.some(p => Array.isArray(p.allowed_merge_methods)) && {
+        allowed_merge_methods: METHODS.filter(m => prRules.every(p => !Array.isArray(p.allowed_merge_methods) || p.allowed_merge_methods.includes(m))) }),
+    } : undefined;
     const needed = Number.isSafeInteger(prRule?.required_approving_review_count) ? prRule.required_approving_review_count as number : 0;
     if (prRule) {
       const reviews = await list(t, "reviews", `${t.api}/pulls/${t.number}/reviews`);
@@ -243,7 +259,10 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
       ...(!githubSays && { detail: pull.mergeable === null || pull.mergeable === undefined ? stateWords.unknown : stateWords[pull.mergeable_state ?? ""] ?? `GitHub reports “${pull.mergeable_state}”.` }) });
 
     // the mode and methods the rules and the repository allow
-    const queueRule = rules.find(r => r?.type === "merge_queue");
+    // review fix: every merge queue rule counts; they must agree on the method, or none is allowed
+    const queueRules = rules.filter(r => r?.type === "merge_queue");
+    const queueMethods = [...new Set(queueRules.map(r => String(r.parameters?.merge_method ?? "MERGE").toLowerCase()))];
+    const queueRule = queueRules.length ? { parameters: { merge_method: queueMethods.length === 1 ? queueMethods[0] : "" } } : undefined;
     const mode: GitHubMergeMode = queueRule ? "queue" : "direct";
     let methods = METHODS.filter(m => repo[{ merge: "allow_merge_commit", squash: "allow_squash_merge", rebase: "allow_rebase_merge" }[m]] !== false);
     if (Array.isArray(prRule?.allowed_merge_methods)) methods = methods.filter(m => prRule.allowed_merge_methods.includes(m));
@@ -308,6 +327,16 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
    * An operation whose outcome Studio does not know (sent, then the answer was lost, or Studio stopped): read the pull request,
    * and for a queue the merge queue entry, and settle from what GitHub says. Never sends the request again.
    */
+  // review fix: an unknown outcome on an open pull request with the same head may still become a merge, so it stays requested
+  // (the poll and a restart read it again) until the grace period passes; a moved head can no longer merge this request.
+  const grace = d.unknownOutcomeGraceMs ?? UNKNOWN_OUTCOME_GRACE_MS;
+  const stillPending = (op: GitHubMergeOperation, pull: { head: { sha: string } }) =>
+    pull.head.sha === op.headSha && Date.now() - Date.parse(op.createdAt) < grace;
+  const keepWaiting = (op: GitHubMergeOperation) => d.store.mutate(() => {
+    op.detail = "Studio did not hear back from GitHub, and GitHub does not show it merged yet. Studio is checking again and will not send it twice.";
+    op.updatedAt = nowIso();
+  });
+
   async function reconcile(op: GitHubMergeOperation): Promise<GitHubMergeOperation> {
     if (op.state !== "requested" && op.state !== "queued") return op;
     const t = target(op.initiativeId, op.deliveryId);
@@ -329,9 +358,11 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
       if (entry) {
         settle(op, "queued", { queue: entry, detail: `In the merge queue${entry.position ? ` at position ${entry.position}` : ""}.` });
         if (entry.mergeGroupSha) await readChecks(t, entry.mergeGroupSha);
-      } else settle(op, "rejected", { detail: op.state === "queued" ? "GitHub took it out of the merge queue without merging it." : "GitHub did not add it to the merge queue. Studio did not ask again." });
+      } else if (op.state === "requested" && stillPending(op, pull)) keepWaiting(op);
+      else settle(op, "rejected", { detail: op.state === "queued" ? "GitHub took it out of the merge queue without merging it." : "GitHub did not add it to the merge queue. Studio did not ask again." });
       return op;
     }
+    if (stillPending(op, pull)) { keepWaiting(op); return op; }
     settle(op, "rejected", { detail: "GitHub has not merged it. Studio did not send the request again; recheck and authorize a new merge." });
     return op;
   }
@@ -445,6 +476,11 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
       if (open) refuse("refused", open.state === "merged" ? "It is already merged." : "A merge for this pull request is already with GitHub.", [open.detail ?? `It is ${open.state}.`]);
 
       // GitHub now, against what the approver saw
+      const shown = Array.isArray(input.requirements) ? (input.requirements as unknown[]).slice(0, 100).flatMap(r => {
+        const x = r as Record<string, unknown>;
+        return typeof x?.key === "string" && typeof x.met === "boolean" ? [{ key: x.key.slice(0, 200), met: x.met, detail: typeof x.detail === "string" ? x.detail.slice(0, 500) : undefined }] : [];
+      }) : undefined;
+      const saw = shown ?? seen?.requirements;
       const fresh = await read(t);
       const reasons = [
         fresh.headSha !== auth.headSha && `The head moved from ${short(auth.headSha)} to ${short(fresh.headSha)} on GitHub.`,
@@ -454,8 +490,10 @@ export function createGitHubMerge(d: GitHubMergeDeps) {
         fresh.mode !== auth.mode && (fresh.mode === "queue" ? "The rules now require the merge queue." : "The rules no longer use a merge queue."),
         fresh.mode === auth.mode && !fresh.methods.includes(method) && `A ${method} merge is not allowed now.`,
         // reviews, required checks or the permission that read differently from what the approver saw
-        ...(seen && seen.headSha === fresh.headSha ? fresh.requirements.flatMap(r => {
-          const before = seen.requirements.find(x => x.key === r.key);
+        // review fix: compare with the requirements the approver's panel showed (sent with the authorization), not with whatever
+        // a later Recheck stored; an API caller that sends none is compared with Studio's last read, as before
+        ...(saw && (shown || seen!.headSha === fresh.headSha) ? fresh.requirements.flatMap(r => {
+          const before = saw.find(x => x.key === r.key);
           return before && (before.met !== r.met || (before.detail ?? "") !== (r.detail ?? "")) ? [`${r.label}: ${r.met ? "now met" : "now outstanding"}${r.detail ? `. ${r.detail}` : ""}`] : [];
         }) : []),
       ].filter(Boolean) as string[];

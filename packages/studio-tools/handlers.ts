@@ -251,8 +251,11 @@ function request(call: HandledCall, input: Record<string, unknown>, known: strin
  * Settles a request whose outcome was never recorded (the controller stopped between the journal and the outcome). It reads
  * what Studio holds and never sends the request again: an expansion counts as applied only if an environment revision names it.
  */
+/** review fix: an expansion handed to the environment policy, whose result never came back (Studio stopped while it ran). */
+const unfinishedExpansion = (r: ToolRequestRecord) => r.kind === "expansion" && r.journal === "handled" && r.outcome === "pending" && !r.expansion?.resolution;
+
 export function reconcile(store: OperationalStore, r: ToolRequestRecord, services?: Pick<ToolRequestServices, "inFlight">) {
-  if (r.journal !== "journaled") return r;
+  if (r.journal !== "journaled" && !unfinishedExpansion(r)) return r;
   if (r.kind === "expansion" && services?.inFlight?.(r.id)) return r;
   store.mutate(s => {
     if (r.kind !== "expansion") {
@@ -276,7 +279,7 @@ export function reconcile(store: OperationalStore, r: ToolRequestRecord, service
 
 /** On controller restart: every request left journaled is settled (no expansion is in flight after a restart). */
 export function reconcileToolRequests(store: OperationalStore): string[] {
-  return Object.values(store.state.toolRequests ?? {}).filter(r => r.journal === "journaled").map(r => {
+  return Object.values(store.state.toolRequests ?? {}).filter(r => r.journal === "journaled" || unfinishedExpansion(r)).map(r => {
     reconcile(store, r);
     return `${r.id} (${r.tool} for ${r.executionId}) → ${r.outcome}`;
   });
@@ -285,19 +288,25 @@ export function reconcileToolRequests(store: OperationalStore): string[] {
 // ───────── a connection-backed read ─────────
 
 /** The project's approved connection for a tool: in the project's workspace, backing that tool. Active ones first. */
-export function connectionFor(state: OperationalState, initiativeId: string, toolId: ToolDefinition["id"]): ToolConnection | undefined {
+export function connectionFor(state: OperationalState, initiativeId: string, toolId: ToolDefinition["id"], repositoryIds: string[] = []): ToolConnection | undefined {
   const projectId = state.initiatives[initiativeId]?.projectId ?? DEFAULT_PROJECT_ID;
   const project = state.projects[projectId];
   const candidates = (project?.toolConnectionIds ?? []).map(id => state.toolConnections?.[id])
     .filter((c): c is ToolConnection => !!c && c.studioWorkspaceId === project!.studioWorkspaceId && c.tools.some(t => t.id === toolId));
-  return candidates.find(c => c.state === "active") ?? candidates.find(c => c.state === "suspended") ?? candidates[0];
+  // review fix: with several connections, prefer one that may read the step's own repositories
+  const covers = (c: ToolConnection) => c.resourceIds.some(id => repositoryIds.includes(state.repositoryBindings[id]?.repositoryId));
+  return candidates.find(c => c.state === "active" && covers(c)) ?? candidates.find(c => c.state === "active")
+    ?? candidates.find(c => c.state === "suspended" && covers(c)) ?? candidates.find(c => c.state === "suspended") ?? candidates[0];
 }
+/** The Studio repositories a step works in. */
+const stepRepositories = (plan: ExecutionPlan, workPackageId: string) =>
+  (plan.packages.find(w => w.metadata.id === workPackageId)?.spec.repositories ?? []).map(r => r.id);
 
 /** Required connection-backed tools whose project has no active approved connection: the step blocks before its first turn. */
 export function connectionBlockers(state: OperationalState, plan: ExecutionPlan, manifest: ToolManifest): string[] {
   const grants = plan.packages.find(w => w.metadata.id === manifest.workPackageId)?.spec.toolGrants ?? [];
   return manifest.tools.filter(t => CONNECTION_TOOLS.includes(t.id) && grants.some(g => g.id === t.id && g.required !== false))
-    .flatMap(t => connectionFor(state, plan.initiativeId, t.id)?.state === "active" ? []
+    .flatMap(t => connectionFor(state, plan.initiativeId, t.id, stepRepositories(plan, manifest.workPackageId))?.state === "active" ? []
       : [`Required Studio tool ${t.id} needs a connection approved for this workspace and chosen by the project (Settings → Connections)`]);
 }
 
@@ -306,7 +315,7 @@ function connectionRead(call: HandledCall, input: Record<string, unknown>, known
   const services = binding.requests;
   if (!services) throw new Refused("connection-backed tools are not available on this channel");
   const state = services.store.state;
-  const connection = connectionFor(state, binding.plan.initiativeId, def.id);
+  const connection = connectionFor(state, binding.plan.initiativeId, def.id, stepRepositories(binding.plan, binding.execution.workPackageId));
   if (!connection) throw new Refused(`this project has no approved connection for ${def.id}`);
   record.connectionId = connection.id;
   if (connection.state === "revoked") throw new Refused("the connection was revoked");

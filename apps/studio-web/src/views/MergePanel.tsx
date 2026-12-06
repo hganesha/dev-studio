@@ -94,7 +94,8 @@ function PullRequestMerge({ entry: e, initiativeId, canAct, reload }: { entry: M
         onClick={() => act("Mark ready for review", "/ready-for-review", { deliveryId: e.deliveryId, headSha: f?.headSha ?? e.head })}>Mark ready for review</Btn>}
       {!settledElsewhere && <Btn small kind="primary" busy={busy === mergeLabel} disabled={!!mergeBlocked} title={mergeBlocked}
         onClick={() => f && chosen && act(mergeLabel, "", { deliveryId: e.deliveryId, headSha: f.headSha, baseBranch: f.baseBranch, baseSha: f.baseSha, method: chosen,
-          mode: f.mode, policyRevision: f.policyRevision, pullRequestNodeId: f.pullRequestNodeId })}>{mergeLabel}</Btn>}
+          mode: f.mode, policyRevision: f.policyRevision, pullRequestNodeId: f.pullRequestNodeId,
+            requirements: f.requirements.map(r => ({ key: r.key, met: r.met, detail: r.detail })) })}>{mergeLabel}</Btn>}
       {e.supported && e.pullState === "open" && <Btn small busy={busy === "Recheck"} onClick={() => act("Recheck", "/recheck", { deliveryId: e.deliveryId })}>Recheck</Btn>}
       {e.url && <a href={e.url} target="_blank" rel="noreferrer">Open on GitHub</a>}
     </div>

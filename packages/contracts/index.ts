@@ -353,6 +353,8 @@ export interface Initiative {
   projectId?: string;
   /** wave2-B2: an execution profile chosen for this task, over its project's and workspace's defaults */
   executionProfile?: string;
+  /** wave3-B3 (review fix): a planning route chosen for this task, over its repository's, project's and workspace's */
+  plannerRoute?: PlannerRoute;
 }
 
 // ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────

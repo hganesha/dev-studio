@@ -83,7 +83,7 @@ export interface EngineDeps {
 export class WorkflowEngine {
   private live = new Map<string, Live>();
   // wave3-B4: each running attempt's open permission requests and when they expire (epoch ms); the ledger keeps expiresAt too
-  private approvalClocks = new Map<string, Map<string, { expiresAt: number; settling?: boolean }>>();
+  private approvalClocks = new Map<string, Map<string, { expiresAt: number; settling?: boolean; timer?: NodeJS.Timeout }>>();
   private requestedExpansions = new Set<string>(); // wave3-B2: expansion requests from a tool, still in the policy
   constructor(private d: EngineDeps) {}
 
@@ -176,6 +176,7 @@ export class WorkflowEngine {
     await live?.toolChannel?.close(); // wave2-A
     if (live?.lease) this.d.leases.release(live.lease.leaseId);
     live?.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(ex.executionId); // review fix: also when the attempt fails
     if (!EXEC_TERMINAL.includes(ex.state)) this.exTo(ex, live?.cancelled ? "Cancelled" : "Failed", { error });
     this.wpForce(plan.id, ex.workPackageId, wpState, error);
     this.emit("agent.execution.completed", ex, { outcome: "failed", error });
@@ -713,14 +714,18 @@ export class WorkflowEngine {
         const recorded = request.kind === "approval" ? this.startApprovalClock(ex, live, request, attemptEnds) : request;
         this.emit(request.kind === "question" ? "agent.user_input.requested" : "agent.approval.requested", ex, { ...recorded, ...(e.child && { child: e.child }) }, { actor });
       }
-      else if (e.type === "interaction.resolved") this.emit("agent.interaction.resolved", ex, { ...(e.data as object), ...(e.child && { child: e.child }) }, { actor });
+      else if (e.type === "interaction.resolved") {
+        const id = (e.data as { id?: unknown } | undefined)?.id;
+        if (typeof id === "string" && !this.approvalClocks.get(ex.executionId)?.get(id)?.settling) this.stopApprovalClock(ex.executionId, id); // review fix
+        this.emit("agent.interaction.resolved", ex, { ...(e.data as object), ...(e.child && { child: e.child }) }, { actor });
+      }
       else if (e.type === "environment.expansion.requested") void this.handleAgentExpansion(ex, e, ws.path);
       else if (e.type === "error") { lastError = e.text; this.emit("agent.message", ex, { level: "error", text: e.text, ...metadata }, { actor }); }
       else if (e.type === "completed" && !e.child) exitText = e.text ?? ""; // wave3-B4: a subagent finishing is not the attempt's exit
       else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type, ...metadata }, { actor });
     }
     clearTimeout(agentTimer);
-    this.approvalClocks.delete(ex.executionId); // wave3-B4
+    this.stopApprovalClocks(ex.executionId); // wave3-B4
     const status = await harness.inspect(session);
     // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
     // turn cancelled on its own has failed: its changes are verified and the normal retry policy applies.
@@ -918,6 +923,7 @@ export class WorkflowEngine {
 
   private async release(ex: ExecutionAttempt, env: EnvironmentRecord, live: Live) {
     live.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(ex.executionId); // review fix
     if (["Running", "Checkpointing", "Failed", "Leased", "Ready"].includes(env.state)) this.envTo(env, "Releasing");
     if (live.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
     await live.toolChannel?.close(); // wave2-A
@@ -971,21 +977,33 @@ export class WorkflowEngine {
       throw new Error("execution has no active interaction");
     }
     await live.harness.respond(live.session, requestId, response);
-    this.approvalClocks.get(executionId)?.delete(requestId); // wave3-B4
+    this.stopApprovalClock(executionId, requestId); // wave3-B4
     this.emit("agent.interaction.responded", ex, {
       id: requestId, kind: response.kind, ...(response.kind === "approval" ? { decision: response.decision } : {}),
     }, { actor: { type: "human", identity: by } });
     return { ok: true };
   }
   // ───────── wave3-B4: approval expiry ─────────
+  /** review fix: an answered or withdrawn approval stops its timer at once, instead of holding it until the attempt ends. */
+  private stopApprovalClock(executionId: string, requestId: string) {
+    const clocks = this.approvalClocks.get(executionId);
+    const clock = clocks?.get(requestId);
+    if (clock?.timer) clearTimeout(clock.timer);
+    clocks?.delete(requestId);
+  }
+  private stopApprovalClocks(executionId: string) {
+    for (const clock of this.approvalClocks.get(executionId)?.values() ?? []) if (clock.timer) clearTimeout(clock.timer);
+    this.approvalClocks.delete(executionId);
+  }
   /** Stamps an approval with its expiry (the scoped timeout, capped at the attempt's limit) and arms its timer. */
   private startApprovalClock(ex: ExecutionAttempt, live: Live, request: Extract<AgentInteraction, { kind: "approval" }>, attemptEnds: number) {
     const minutes = this.d.approvalTimeoutMinutes?.(ex.initiativeId) ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
     const expiresAt = Math.min(Date.now() + minutes * 60_000, attemptEnds);
     let clocks = this.approvalClocks.get(ex.executionId);
     if (!clocks) this.approvalClocks.set(ex.executionId, clocks = new Map());
-    clocks.set(request.id, { expiresAt });
-    live.timers.push(setTimeout(() => { void this.expireApproval(ex.executionId, request.id); }, Math.max(0, expiresAt - Date.now())));
+    const timer = setTimeout(() => { void this.expireApproval(ex.executionId, request.id); }, Math.max(0, expiresAt - Date.now()));
+    clocks.set(request.id, { expiresAt, timer });
+    live.timers.push(timer);
     return { ...request, expiresAt: new Date(expiresAt).toISOString() };
   }
 

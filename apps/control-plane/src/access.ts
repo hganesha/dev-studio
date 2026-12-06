@@ -84,6 +84,7 @@ const operatorPosts = new Set([
   "/api/repositories/:id/rkp",
   "/api/prompts/:id/trial",
   "/api/initiatives/:id/execution-profile", // wave2-B2: a task's own profile, like its other options
+  "/api/initiatives/:id/planner-route", // wave3-B3 (review fix): a task's own planning route
   "/api/initiatives/:id/github-ci/refresh", // wave2-B1: read a delivered draft's CI from GitHub now
   "/api/initiatives/:id/merge/recheck", // wave3-B1: read a pull request's readiness from GitHub now (a read; it merges nothing)
 ]);

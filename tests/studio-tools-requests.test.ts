@@ -290,3 +290,22 @@ test("an expansion request gives the native environment revision 2 and the run c
   assert.equal(env.revision, 2);
   assert.match(env.revisions.at(-1)!.reason, new RegExp(`runtime.python.*${request.id}`));
 });
+
+// review fix: an expansion handed to the policy whose result never came back (Studio stopped while it ran) is settled on restart
+test("an expansion left pending by a crash mid-policy is settled on restart from the environment revisions", t => {
+  const { store } = setup(t, () => ({ pending: true }) as any);
+  const at = new Date().toISOString();
+  const pending = (id: string): ToolRequestRecord => ({ id, kind: "expansion", tool: "environment.request_expansion", executionId: "attempt", idempotencyKey: id,
+    initiativeId: "task", planId: "plan", workPackageId: "A", journal: "handled", outcome: "pending", summary: "s", at, link: "#", expansion: { capability: "runtime.python" } });
+  store.mutate(s => {
+    s.toolRequests["TR-APPLIED"] = pending("TR-APPLIED");
+    s.toolRequests["TR-LOST"] = pending("TR-LOST");
+    s.toolRequests["TR-PLAN"] = { ...pending("TR-PLAN"), expansion: { capability: "runtime.python", resolution: "plan-change" } };
+    s.environments["env2"] = { revisions: [{ revision: 2, digest: "d", reason: "expansion: runtime.python (request TR-APPLIED)", at }] } as any;
+  });
+  const reopened = new OperationalStore(join(store.path, ".."));
+  assert.equal(reconcileToolRequests(reopened).length, 2, "the plan-change request stays pending: it waits on a person, not on Studio");
+  assert.deepEqual([reopened.state.toolRequests["TR-APPLIED"].outcome, reopened.state.toolRequests["TR-APPLIED"].expansion!.environmentRevision], ["accepted", 2]);
+  assert.equal(reopened.state.toolRequests["TR-LOST"].outcome, "refused");
+  assert.equal(reopened.state.toolRequests["TR-PLAN"].outcome, "pending");
+});

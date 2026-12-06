@@ -1832,6 +1832,30 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [Model connections and execution profiles]
+      operationId: chooseTaskPlannerRoute
+      summary: Choose or clear a task's own planning route before it is broken into steps
+      x-studio-roles: [operator, approver, admin]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChooseTaskPlannerRouteRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EffectiveSetting'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '423': {$ref: '#/components/responses/Locked'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/projects/{id}/planner-route:
     parameters:
       - name: id
@@ -4219,6 +4243,13 @@ components:
       properties:
         profileId:
           type: [string, 'null']
+    ChooseTaskPlannerRouteRequest:
+      type: object
+      properties:
+        route:
+          oneOf:
+            - {$ref: '#/components/schemas/PlannerRoute'}
+            - {type: 'null'}
     CiSummary:
       type: object
       properties:
@@ -6651,6 +6682,7 @@ components:
         planId: {type: string}
         projectId: {type: string}
         executionProfile: {type: string}
+        plannerRoute: {$ref: '#/components/schemas/PlannerRoute'}
       required: [id, title, objective, repositoryIds, createdAt, status]
     InitiativeSummary:
       type: object

@@ -336,3 +336,61 @@ test("an installation without Contents write keeps everything else, and the pane
   assert.equal(fx.merges.length, 0);
   assert.equal(minted(fx, { metadata: "read", contents: "write" }, before).length, 0, "no merge credential was asked for");
 });
+
+// ───────── review fixes ─────────
+
+test("a merge GitHub accepted but answered with a 502 stays requested until GitHub shows it merged, and is never sent twice", { timeout: 120_000 }, async () => {
+  const { fx, p, m, initiative, delivery, number, pull } = await delivered("merge-slow");
+  await m.recheck(initiative.id);
+  fx.faults.slowMerge = true;
+  const { operation } = await m.merge(initiative.id, authorization(delivery.id, facts(m, initiative.id)), APPROVER);
+  assert.equal(operation.state, "requested", "GitHub does not show it merged yet, but it may still be: not rejected");
+  assert.match(operation.detail ?? "", /will not send it twice/);
+  await m.reconcileAll();
+  assert.equal(p.store.state.githubMerges[operation.key].state, "requested");
+  await fx.finishMerge(number);
+  await m.reconcileAll();
+  const after = p.store.state.githubMerges[operation.key];
+  assert.deepEqual([after.state, after.mergeCommitSha], ["merged", pull().mergeCommitSha]);
+  assert.deepEqual(fx.merges.map(x => x.outcome), ["accepted"], "one request");
+  assert.equal(events(p, "github.merge.merged").length, 1);
+  p.stopHeartbeat();
+});
+
+test("an unknown merge outcome is rejected once the grace period passes with the pull request still open", { timeout: 120_000 }, async () => {
+  const { fx, p, m, initiative, delivery } = await delivered("merge-slow-gives-up");
+  await m.recheck(initiative.id);
+  fx.faults.slowMerge = true;
+  const { operation } = await m.merge(initiative.id, authorization(delivery.id, facts(m, initiative.id)), APPROVER);
+  assert.equal(operation.state, "requested");
+  p.store.mutate(st => { st.githubMerges[operation.key].createdAt = new Date(Date.now() - 11 * 60_000).toISOString(); });
+  await m.reconcileAll();
+  assert.equal(p.store.state.githubMerges[operation.key].state, "rejected");
+  assert.equal(fx.merges.length, 1);
+  p.stopHeartbeat();
+});
+
+test("an authorization is checked against the requirements the approver saw, even after someone else rechecked", { timeout: 120_000 }, async () => {
+  const { fx, p, m, initiative, delivery, head, number } = await delivered("merge-seen", { rules: RULES().map((r: any) => r.type === "pull_request"
+    ? { ...r, parameters: { ...r.parameters, required_approving_review_count: 1 } } : r) });
+  await m.recheck(initiative.id);
+  const shown = facts(m, initiative.id);
+  fx.clock.now += 1000;
+  fx.review(101, number, { user: "reviewer-c", state: "APPROVED", commit_id: head });
+  await m.recheck(initiative.id); // an operator rechecks; still enough approvals, but not the ones the approver saw
+  const body = { ...authorization(delivery.id, shown), requirements: shown.requirements.map(r => ({ key: r.key, met: r.met, detail: r.detail })) };
+  await refused(m.merge(initiative.id, body, APPROVER), /reviewer-c/);
+  assert.equal(fx.merges.length, 0);
+  p.stopHeartbeat();
+});
+
+test("every applicable pull request rule counts: the strictest approval count wins", { timeout: 120_000 }, async () => {
+  const { fx, p, m, initiative } = await delivered("merge-two-rulesets", {
+    rules: [...RULES(), { type: "pull_request", parameters: { required_approving_review_count: 2 } }] });
+  await m.recheck(initiative.id);
+  const reviews = facts(m, initiative.id).requirements.find(r => r.key === "reviews")!;
+  assert.equal(reviews.met, false, "two approvals are needed and only one was given");
+  assert.match(reviews.label, /2 approving reviews/);
+  void fx;
+  p.stopHeartbeat();
+});

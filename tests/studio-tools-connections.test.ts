@@ -170,3 +170,15 @@ test("a project without an approved connection gets no CI and a step that requir
   store.mutate(s => { s.projects.default.toolConnectionIds = []; });
   assert.deepEqual(connectionBlockers(store.state, plan, manifest), []);
 });
+
+// review fix: with several active connections, the one that may read the step's own repository serves it
+test("with two connections for different repositories, ci.get_results reads through the one that covers the step's repository", t => {
+  const { connections, binding, invocations } = setup(t);
+  const other = connections.create({ name: "Other CI", provider: "github-app", sourceId: "app", resourceIds: ["bind-other"], tools: ["ci.get_results"] }, "admin");
+  const service = connections.create({ name: "Service CI", provider: "github-app", sourceId: "app", resourceIds: ["bind-service"], tools: ["ci.get_results"] }, "admin");
+  connections.chooseForProject("default", { connectionIds: [other.id, service.id] }, "admin");
+  const result = new StudioToolBroker(binding).invoke("ci.get_results", {});
+  assert.equal(result.isError, undefined, result.content[0].text);
+  assert.deepEqual((result.structuredContent as any).connection.id, service.id);
+  assert.deepEqual(invocations.map(i => i.connectionId), [service.id]);
+});

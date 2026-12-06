@@ -104,10 +104,13 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const faults: { afterPush?: boolean; lostPushReply?: boolean; failPush?: boolean; afterCreatePull?: boolean;
     /** wave3-B1: GitHub merges (or enqueues), then the controller goes down before it reads the answer */
     lostMergeReply?: boolean; lostEnqueueReply?: boolean;
+    /** review fix: GitHub answers the merge with a 502 and finishes the merge only later (call `finishMerge`) */
+    slowMerge?: boolean;
     /** wave3-B1: the controller cannot reach GitHub at all (it is going down) until this is cleared */
     offline?: boolean } = {};
   // wave3-B1: merge requests GitHub received, merge queue entries by pull request number, and classic branch protection by `repo:branch`
   const merges: { number: number; sha?: string; method?: string; outcome: string }[] = [];
+  const slowMerges = new Set<number>(); // review fix: merges GitHub accepted but has not finished
   const enqueues: { number: number; expectedHeadOid?: string; outcome: string }[] = [];
   const queue = new Map<number, { id: string; state: string; position: number; mergeGroupSha: string }>();
   const protection = new Map<string, any>();
@@ -374,6 +377,7 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
       if (body?.sha && body.sha !== head) return refuse(409, "Head branch was modified. Review and try the merge again.");
       if ((ci.rules.get(`${repo.id}:${pull.base}`) ?? []).some((r: any) => r.type === "merge_queue")) return refuse(405, "Changes must be made through the merge queue");
       if (pull.mergeable === false || !["clean", "unstable", "has_hooks", undefined].includes(pull.mergeableState)) return refuse(405, "Pull Request is not mergeable");
+      if (faults.slowMerge) { faults.slowMerge = false; slowMerges.add(pull.number); merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: "accepted" }); return json({ message: "Bad Gateway" }, 502); }
       const sha = await mergeOnGitHub(pull);
       merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: "merged" });
       if (faults.lostMergeReply) { faults.lostMergeReply = false; faults.offline = true; throw new Error("controller stopped after GitHub merged"); }
@@ -546,6 +550,11 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
       if (!required.every(passed)) { entry.state = "AWAITING_CHECKS"; return undefined; }
       queue.delete(number);
       return mergeOnGitHub(pull);
+    },
+    /** review fix: GitHub finishes a merge it accepted with a 502 (`faults.slowMerge`). */
+    async finishMerge(number: number) {
+      if (!slowMerges.delete(number)) return undefined;
+      return mergeOnGitHub(pulls.find(p => p.number === number)!);
     },
     /** GitHub takes an entry out of the queue (a merge-group check failed). */
     dropFromQueue(number: number) { queue.delete(number); },

@@ -331,6 +331,24 @@ test("API planning: streaming, errors, a timeout, validation, fallback, checks b
       assert.equal((await route("beta", { kind: "api", connectionId: anthropicId, model: "claude-plan" })).status, 400, "a revoked connection cannot be chosen again");
     });
 
+    // review fix: a task can choose its own route, over its project's (the brief's order starts at the task)
+    await t.test("a task's own planning route wins over its project's, and is refused once the task is planned", async () => {
+      assert.equal((await route("alpha", { kind: "api", connectionId: openaiId, model: "gpt-plan" })).status, 200);
+      const created = await call("POST", "/api/initiatives", { title: "Rounding", objective: "Add a rounding helper.", repositoryIds: [alphaRepo.id], workflow: "feature", projectId: "alpha" });
+      const id = created.body.id as string;
+      assert.equal((await call("POST", `/api/initiatives/${id}/planner-route`, { route: { kind: "api", connectionId: "mc-none", model: "x" } })).status, 400);
+      const chosen = await call("POST", `/api/initiatives/${id}/planner-route`, { route: { kind: "harness" } });
+      assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
+      assert.equal(chosen.body.source, "task");
+      const requests = openai.planning().length, before = harness.calls.length;
+      const planned = await call("POST", `/api/initiatives/${id}/plan`, {});
+      assert.equal(planned.status, 200, JSON.stringify(planned.body));
+      assert.deepEqual([planned.body.plannerRoute?.kind, planned.body.plannerRoute?.source], ["harness", "task"]);
+      assert.equal(openai.planning().length, requests, "the project's API route was not used");
+      assert.equal(harness.calls.length, before + 1);
+      assert.equal((await call("POST", `/api/initiatives/${id}/planner-route`, { route: null })).status, 409, "too late once it is broken into steps");
+    });
+
     await t.test("DEVSTUDIO_PLANNER_HARNESS stays an operator override over a project's API route", async () => {
       assert.equal((await route("alpha", { kind: "api", connectionId: openaiId, model: "gpt-plan" })).status, 200);
       const requests = openai.planning().length, before = harness.calls.length;

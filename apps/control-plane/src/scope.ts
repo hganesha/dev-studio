@@ -193,7 +193,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const out: Layer[] = [];
     if (ini) {
       const task: ScopedDefaults = { ...(ini.decompose !== undefined && { decompose: ini.decompose }), ...(ini.rkp !== undefined && { rkp: ini.rkp }),
-        ...(ini.executionProfile !== undefined && { executionProfile: ini.executionProfile }) }; // wave2-B2
+        ...(ini.executionProfile !== undefined && { executionProfile: ini.executionProfile }), // wave2-B2
+        ...(ini.plannerRoute !== undefined && { plannerRoute: ini.plannerRoute }) }; // wave3-B3 (review fix)
       out.push({ scope: "task", id: ini.id, defaults: task, revision: `task:${ini.id}` });
     }
     for (const id of repositoryIds) {
@@ -362,6 +363,18 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       payload: { scope: "task", id: initiativeId, set: chosen ? ["executionProfile"] : [], clear: chosen ? [] : ["executionProfile"] } });
     return value({ initiativeId }, "executionProfile");
   }
+  /** wave3-B3 (review fix): a task's own planning route (or null to inherit again), before it is planned; a lock answers 423. */
+  function chooseTaskPlannerRoute(initiativeId: string, raw: unknown, by: string) {
+    const ini = S().initiatives[initiativeId];
+    if (!ini) throw new ScopeError("unknown initiative", 404);
+    if (ini.status !== "draft") throw new ScopeError("Choose the planning route before the task is broken into steps.", 409);
+    const chosen = raw === null || raw === undefined ? undefined : checkPlannerRoute(raw, S().modelConnections ?? {}, workspaceOfTask(ini));
+    if (chosen) assertTaskChoice({ initiativeId }, "plannerRoute", chosen);
+    d.store.mutate(() => { if (chosen) ini.plannerRoute = chosen; else delete ini.plannerRoute; });
+    d.ledger.emitEvent({ eventType: "settings.scope.updated", initiativeId, actor: { type: "human", identity: by },
+      payload: { scope: "task", id: initiativeId, set: chosen ? ["plannerRoute"] : [], clear: chosen ? [] : ["plannerRoute"] } });
+    return value({ initiativeId }, "plannerRoute");
+  }
   /** The locks of every scope broader than `scope` for this record, by key. */
   function broaderLocks(scope: SettableScope, id: string): Partial<Record<ScopedSettingKey, SettingLock & { scope: SettingScope }>> {
     const out: Partial<Record<ScopedSettingKey, SettingLock & { scope: SettingScope }>> = {};
@@ -490,6 +503,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
     harnessSettingsFor, // wave2-B3
     chooseTaskProfile, // wave2-B2
+    chooseTaskPlannerRoute, // wave3-B3 (review fix)
     approvalTimeoutFor, // wave3-B4
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },
