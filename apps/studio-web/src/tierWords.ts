@@ -10,6 +10,9 @@ export function tierSourceWords(t: AttemptTier): string {
     case "package": return "pinned on the step";
     case "runner": return `defaults of runner ${t.sourceId ?? ""}`.trim();
     case "environment": return `defaults of environment ${t.sourceId ?? ""}`.trim();
+    case "repository": return `defaults of repository ${t.sourceId ?? ""}`.trim();
+    case "project": return `defaults of project ${t.sourceId ?? ""}`.trim();
+    case "workspace": return `defaults of Studio workspace ${t.sourceId ?? ""}`.trim();
     case "table": return "the model tier table in Settings";
     default: return "the model tier table";
   }

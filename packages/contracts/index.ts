@@ -208,7 +208,7 @@ export interface WorkPackage {
     dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
     scope: { writable: string[]; protected: string[] };
     workflow?: Workflow;
-    skillLock?: (SkillSpec & { digest: string })[];
+    skillLock?: SkillLockEntry[];
     checks?: WorkflowChecks;
     repositoryKnowledge?: RepositoryKnowledgeRef;
     output?: "change" | "report";
@@ -276,7 +276,9 @@ export type ModelTierTable = Partial<Record<HarnessId, Partial<Record<Complexity
  * it landed on, the defaults of the environment (a runtime, optionally narrowed to one runner pool) it landed in, then the
  * tier table in Settings (or its built-in defaults).
  */
-export type ModelTierSource = "package" | "runner" | "environment" | "table";
+export type ModelTierSource = "package" | "runner" | "environment" | "table"
+  /** wave1-B: the table came from the task's repository, project or Studio workspace defaults (scoped settings) */
+  | "repository" | "project" | "workspace";
 
 /**
  * A named place where work runs: one runtime, optionally narrowed to one runner pool. A step lands in the environment that
@@ -329,7 +331,8 @@ export interface Initiative {
   decompose?: boolean;
   workflow?: Workflow;
   checks?: WorkflowChecks;
-  rkp?: RkpOptions;
+  /** `null` is an explicit "do not study the code", which overrides a project or workspace default */
+  rkp?: RkpOptions | null;
   sources?: Record<string, TaskSource>;
   target?: TaskTarget;
   id: string;
@@ -339,6 +342,81 @@ export interface Initiative {
   createdAt: string;
   status: "draft" | "planned" | "approved" | "executing" | "delivered" | "cancelled";
   planId?: string;
+  /** The project this task belongs to. Records made before projects existed have none and resolve to `DEFAULT_PROJECT_ID`. */
+  projectId?: string;
+}
+
+// ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────
+/**
+ * A Studio workspace owns projects, access and integration bindings. It is a control-plane scope, not an execution
+ * checkout: `ExecutionAttempt.workspaceId` already names the isolated checkout of an attempt, so scope records use
+ * `studioWorkspaceId`. The local edition starts with one workspace and one project, both with id "default"; records made
+ * before scopes existed belong to them.
+ */
+export const DEFAULT_STUDIO_WORKSPACE_ID = "default";
+export const DEFAULT_PROJECT_ID = "default";
+
+/** The settings that resolve through scopes, most specific first: task → repository → project → workspace → installation → seed. */
+export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose"] as const;
+export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
+/** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
+export interface ScopedDefaults {
+  /** a named variant of `planning.decompose`; unset means the active revision */
+  planningVariant?: string;
+  /** a named variant of `dispatch.task-brief`; unset means the active revision */
+  briefVariant?: string;
+  modelTiers?: ModelTierTable;
+  rkp?: RkpOptions | null;
+  decompose?: boolean;
+}
+export type SettingScope = "task" | "repository" | "project" | "workspace" | "installation" | "seed";
+/** A broader scope's policy: the key takes that scope's value and narrower scopes (and tasks) cannot change it. */
+export interface SettingLock { reason: string; by: string; at: string }
+/** Who last changed a scope's defaults; `revision` guards writes (a stale revision is rejected for reload-and-compare). */
+export interface ScopedSettingsRecord {
+  defaults: ScopedDefaults;
+  locks?: Partial<Record<ScopedSettingKey, SettingLock>>;
+  revision: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface StudioWorkspace {
+  id: string;
+  name: string;
+  createdAt: string;
+  createdBy: string;
+  settings: ScopedSettingsRecord;
+}
+
+/** A named, ordered set of repositories inside one Studio workspace, with defaults for the tasks made in it. */
+export interface Project {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  /** member repositories, in the order a person arranged them */
+  repositoryIds: string[];
+  createdAt: string;
+  createdBy: string;
+  /** guards changes to the name and membership */
+  revision: number;
+  settings: ScopedSettingsRecord;
+}
+
+/** One resolved setting, with where it came from (`GET /api/effective-settings`). */
+export interface EffectiveSetting<T = unknown> {
+  key: ScopedSettingKey;
+  value: T;
+  source: SettingScope;
+  /** the record that supplied it: a repository, project or workspace id, the initiative for "task" */
+  sourceId?: string;
+  /** that record's settings revision ("seed" for the shipped value) */
+  revision: string;
+  lock?: SettingLock & { scope: SettingScope; scopeId: string };
+  /** what the value would be without the most specific layer: shown as the inherited value beside an override */
+  inherited?: { value: T; source: SettingScope; sourceId?: string };
+  /** repositories of one task that disagree on this setting; the first in task order wins */
+  conflicts?: { repositoryId: string; value: T }[];
 }
 
 export interface PlanEvidenceSource {
@@ -456,6 +534,96 @@ export interface SkillSpec {
   workflow?: Workflow;
   inputs?: (keyof Omit<WorkflowChecks, "byRepository" | "migrationOrder">)[];
   output?: "change" | "report";
+  /**
+   * The bundle that carries this skill natively: a directory under registries/skills/bundles whose name is the SKILL.md
+   * `name`. Absent for skills that exist only as brief text, which is every skill a plan locked before bundles existed.
+   */
+  bundle?: string;
+  /**
+   * For a domain skill: the workflows whose plans lock it after their workflow skill (wave 1 B4, e.g. review.code for
+   * review). The workflow skill's own entry and digest are unchanged; the domain skill is an additional lock entry.
+   */
+  workflows?: Workflow[];
+}
+
+// ───────── Skill bundles, bindings and evidence (wave 1 B3; docs/skill-acp-alignment-plan.md §2) ─────────
+/** Where a bundle's content came from. Published support and Studio certification are separate facts (catalog §1). */
+export type SkillBundleOrigin = "bundled" | "upstream-package" | "studio-authored";
+/** skill-file: the harness discovers a staged SKILL.md; native-workflow: a documented command or RPC; task-brief: the locked procedure as prompt text. */
+export type SkillBindingKind = "skill-file" | "native-workflow" | "task-brief";
+/** How an approved plan lets a skill run when no native binding is eligible: stop before launch, or run the procedure from the task brief and say so. */
+export type SkillBindingPolicy = "native-required" | "brief-fallback-allowed";
+
+/** One approved way a harness integration can use a bundle. */
+export interface SkillBinding {
+  harness: HarnessId;
+  integrationId: HarnessIntegrationId;
+  kind: SkillBindingKind;
+  /** the name the harness knows the skill by; the bundle directory name unless set */
+  nativeName?: string;
+  /** checkout-relative directory the bundle is staged into, from the discovery table (packages/skills/discovery.ts) */
+  stagedPath?: string;
+  /** discovery: the harness finds the staged SKILL.md itself; command / typed-input / rpc: an explicit native call; brief: prompt text */
+  invocation: "discovery" | "command" | "typed-input" | "rpc" | "brief";
+  /** tools the harness needs to load or follow the skill, e.g. Read */
+  requiredTools?: string[];
+}
+
+/** A file of a bundle as approved: its path inside the bundle and the SHA-256 of its bytes. */
+export interface SkillBundleFile { path: string; sha256: string; size: number; role: "skill" | "reference" | "script" }
+
+/** Frontmatter or body content that changes what a harness may do beyond reading instructions; must fit execution policy. */
+export interface SkillProposedBehaviour { field: "allowed-tools" | "hooks" | "model" | "fork" | "dynamic-command"; value: string }
+
+/** A reviewed SKILL.md bundle (registries/skills/bundles/<id>/), content-addressed by `bundleDigest`. */
+export interface SkillBundle {
+  /** directory name, equal to the SKILL.md `name` */
+  id: string;
+  /** canonical dotted skill ID in registries/skills/skills.yaml */
+  skillId: string;
+  description: string;
+  origin: SkillBundleOrigin;
+  /** upstream commit or release, or the Studio revision that authored it */
+  sourceRevision: string;
+  license: string;
+  /** digestOf(the canonical bundle snapshot): file bytes plus the manifest. The artifact store keeps the snapshot under this digest. */
+  bundleDigest: string;
+  files: SkillBundleFile[];
+  bindings: SkillBinding[];
+  /** default policy for a new lock entry; an approver may change it before approval */
+  bindingPolicy: SkillBindingPolicy;
+  proposedBehaviour: SkillProposedBehaviour[];
+}
+
+/** An approved skill in a work package. `bundleDigest` and `bindingPolicy` sit outside `digest`, so plans locked before bundles keep their digests. */
+export type SkillLockEntry = SkillSpec & { digest: string; bundleDigest?: string; bindingPolicy?: SkillBindingPolicy };
+
+/** One binding considered for an attempt, and why it was or was not used. */
+export interface SkillBindingCandidate { binding: SkillBinding; outcome: "chosen" | "unavailable" | "downgraded"; reason: string }
+
+/**
+ * What happened to one bundled skill in one attempt. Four separate facts: staged, advertised, invocation and verified.
+ * Each says what it is based on; nothing is inferred from another fact.
+ */
+export interface SkillEvidence {
+  skillId: string;
+  version: string;
+  digest: string;
+  bundleDigest: string;
+  bindingPolicy: SkillBindingPolicy;
+  integrationId: HarnessIntegrationId;
+  resolution: {
+    route: "native" | "task-brief" | "blocked";
+    binding?: SkillBinding;
+    candidates: SkillBindingCandidate[];
+    /** set when the skill runs from the task brief although the policy allowed a native binding to be tried */
+    fallbackReason?: string;
+    blockedReason?: string;
+  };
+  staged: { state: "staged" | "not-staged"; path?: string; digest?: string; readOnly?: boolean; intactAfterRun?: boolean; detail: string };
+  advertised: { state: "advertised" | "not-advertised" | "not-observable"; detail: string };
+  invocation: { requested: boolean; requestedVia?: string; observed: "observed" | "not-observed" | "not-observable"; proof?: string; detail: string };
+  verified: { state: "passed" | "failed" | "not-run"; verifier?: string; detail: string };
 }
 
 // ───────────────────────── Environment Factory (§7–§16) ─────────────────────────
@@ -910,6 +1078,8 @@ export interface ExecutionAttempt {
   promptRefs?: PromptRef[];
   /** The rendered task brief (TASK.md), as an artifact. */
   briefRef?: string;
+  /** Bundled skills only: how each was resolved, staged, invoked and verified. Absent on attempts whose locks carry no bundle. */
+  skillEvidence?: SkillEvidence[];
 }
 
 /** §29 portable checkpoint */
@@ -1042,7 +1212,7 @@ export interface DeliveryRecord {
   batchId?: string;
   executionId?: string;
   strategy: "local-commit" | "patch-bundle" | "pull-request" | "findings-report";
-  pullRequest?: { personalGitHub?: PersonalGitHubBinding; owner: string; repository: string; base: string; number?: number; url?: string };
+  pullRequest?: { owner: string; repository: string; base: string; number?: number; url?: string } & PullRequestRouting;
   outcome: "created" | "failed" | "not-configured" | "rolled-back";
   ref?: string;
   artifact?: ArtifactRef;
@@ -1056,6 +1226,126 @@ export interface DeliveryRecord {
     credentialScope?: { environmentId?: string; runnerId?: string } };
   idempotencyKey: string;
   createdAt: string;
+}
+
+// ───────────────────────── GitHub App connection (wave1-B5, docs/github-integration-plan.md §3) ─────────────────────────
+
+/**
+ * How a pull-request delivery reaches GitHub. `app` deliveries go through a bound repository with short-lived installation
+ * credentials. Anything else, including every record written before the App existed, is "Legacy token delivery" with the
+ * controller-wide DEVSTUDIO_GITHUB_TOKEN. Never a credential.
+ */
+export interface PullRequestRouting {
+  /** Which credential carries the delivery: the GitHub App binding, the selected personal GitHub CLI account, or the server token. */
+  via?: "app" | "personal-github" | "legacy-token";
+  /** The personal GitHub account and repository IDs the delivery was validated with (personal-github only). */
+  personalGitHub?: PersonalGitHubBinding;
+  /** The RepositoryBinding the target was resolved from (app only). Delivery re-checks it before every write. */
+  bindingId?: string;
+  /** GitHub's numeric repository ID: the identity. Owner and name are display and routing fields that can change. */
+  githubRepositoryId?: number;
+  /** GitHub's node ID of the pull request, once one exists (app only). */
+  nodeId?: string;
+  /** The Studio workspace of the task the target was resolved for (app only). Every write re-checks the binding against it. */
+  studioWorkspaceId?: string;
+}
+
+/** A GitHub permission level as GitHub names it; `write` includes `read`. */
+export type GitHubPermissionLevel = "read" | "write" | "admin";
+export type GitHubPermissions = Record<string, GitHubPermissionLevel>;
+
+/**
+ * One GitHub App registration that Dev Studio acts as. The App's private key and webhook secret live in the encrypted secret
+ * store (`github-app-private-key`, `github-webhook-secret`, scope `connection:<id>`). This record holds no secret.
+ */
+export interface GitHubAppConnection {
+  id: string;
+  /** GitHub host, `github.com` first. GitHub Enterprise Server needs its own qualification. */
+  host: string;
+  /** REST base for this host (`https://api.github.com` for github.com). */
+  apiBase: string;
+  appId: number;
+  slug: string;
+  /** The organization (or user) an installation must belong to before Studio accepts it (first-rollout binding rule). */
+  expectedOwner?: string;
+  /** Bumped each time the private key is replaced. Part of the credential cache key, so an old key's tokens are never reused. */
+  keyGeneration: number;
+  state: "active" | "revoked";
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+
+/** An installation of a connected App, as GitHub last reported it. */
+export interface GitHubInstallationRecord {
+  /** `${connectionId}:${installationId}` */
+  id: string;
+  connectionId: string;
+  installationId: number;
+  account: { login: string; id?: number; type?: string };
+  repositorySelection?: "all" | "selected";
+  /** What the installation was granted, exactly as GitHub reported it. */
+  permissions: GitHubPermissions;
+  /** Required permissions the grant lacks, as `name:level` (empty when healthy). */
+  missingPermissions: string[];
+  /** Repositories the installation may reach, from GitHub's own list. */
+  repositories: { id: number; owner: string; name: string; private?: boolean; defaultBranch?: string }[];
+  state: "active" | "suspended" | "removed";
+  /** One plain sentence when the installation is not usable. */
+  detail?: string;
+  verifiedAt: string;
+  suspendedAt?: string;
+  removedAt?: string;
+}
+
+/**
+ * A GitHub repository bound into a Studio workspace: by host, App registration, installation, numeric repository ID and
+ * workspace. Owner and name follow renames. Delivery and source fetches for the Studio repository go through this binding only.
+ */
+export interface RepositoryBinding {
+  id: string;
+  /** The StudioWorkspace the repository is bound into. */
+  studioWorkspaceId: string;
+  /** The Studio Repository (a managed clone in the data directory). */
+  repositoryId: string;
+  connectionId: string;
+  installationId: number;
+  host: string;
+  githubRepositoryId: number;
+  owner: string;
+  name: string;
+  defaultBranch: string;
+  state: "bound" | "unavailable" | "revoked";
+  /** Why the binding cannot be used: removed from the installation, installation suspended, connection revoked. */
+  reason?: string;
+  boundAt: string;
+  boundBy: string;
+  updatedAt: string;
+  /** The commit the managed clone was last fetched to, and from which branch. */
+  fetched?: { branch: string; commit: string; at: string };
+}
+
+/**
+ * The outbound write journal. Each external GitHub write is recorded under its idempotency key BEFORE it runs, and its outcome
+ * after. After a crash an `intended` entry is reconciled against GitHub (the remote ref, the open pull requests) before anything
+ * is written again. `blocked` means GitHub no longer looks like what Studio left there, so Studio stopped and says why.
+ */
+export interface GitHubOperation {
+  key: string;
+  kind: "push" | "pull-request.create" | "pull-request.close" | "ref.delete" | "ref.restore";
+  bindingId: string;
+  githubRepositoryId: number;
+  branch: string;
+  head: string;
+  expected?: string;
+  state: "intended" | "succeeded" | "blocked" | "failed";
+  outcome?: { number?: number; url?: string; nodeId?: string; created?: boolean };
+  detail?: string;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // ───────────────────────── Events (§37) ─────────────────────────
@@ -1093,4 +1383,5 @@ export const EVENT_CATALOG = [
   "control-plane.operation", "prompt.revision.saved", "prompt.activated", "prompt.variant.named", "prompt.trial.ran", "prompt.seed.exported",
   "delivery.local_commit.created", "delivery.patch.created", "delivery.findings.created",
   "delivery.group.published", "delivery.group.rolled_back", "delivery.group.failed",
+  "project.created", "project.updated", "project.deleted", "settings.scope.updated",
 ] as const;

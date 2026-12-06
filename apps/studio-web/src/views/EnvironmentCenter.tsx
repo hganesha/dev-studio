@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
+import { previewReadiness, type RunnerLike } from "../runnerReadiness";
 import { approxDuration, Badge, Btn, Card, Copy, Disclosure, Empty, Field, KV, Page, plural, Segmented, short, Table, Tabs, Verdict } from "../ui";
 
 type Preset = { id: string; label: string; hint: string; capabilities: string[]; skills: string[]; scope: string[]; wpType?: string };
@@ -31,6 +32,7 @@ const LAYERS: { id: string; label: string; match: (n: any) => boolean }[] = [
 export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
   const [repos] = useApi<any[]>("/repositories");
   const [envs, , reloadEnvs] = useApi<any[]>("/environments", { poll: 5000 });
+  const [inventory] = useApi<{ runners: RunnerLike[] }>("/runners", { poll: 8000 });
   const [repoId, setRepoId] = useState<string>(q.repo ?? "");
   const [preset, setPreset] = useState<string>(q.wp ? "wp" : "react-java");
   const [harness, setHarness] = useState("codex");
@@ -62,6 +64,8 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
   const harnessName = HARNESSES.find((h) => h.id === harness)?.label ?? harness;
   const pending: any[] = result?.graph?.pendingApprovals ?? [];
   const ready = result?.status === "compiled" && !!pp;
+  // the preview may pick a declared pool member: that compiles, but only a live registration can run it now
+  const runnable = previewReadiness(pp?.runnerId, inventory?.runners);
   const profileLabel = preset === "wp" ? `${q.wp} from the plan` : p?.label ?? preset;
 
   return (
@@ -95,7 +99,9 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
               <b>{plural(pending.length, "requirement")} need{pending.length === 1 ? "s" : ""} your approval.</b> They were inferred from the repository and are never installed automatically.
               {pending.map((a: any) => <label key={a.capability} className="chk"><input type="checkbox" checked={approvals.includes(a.capability)} onChange={(e) => setApprovals(e.target.checked ? [...approvals, a.capability] : approvals.filter((x) => x !== a.capability))} /><span className="mono">{a.capability}</span> <span className="dim">{a.reason ?? a.classification}</span></label>)}
             </div>}
-            {ready ? <Verdict tone="done"><b>Ready.</b> {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {RUNTIME_NAME[pp.runtime] ?? pp.runtime}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory, {pp.resources.diskGB} GB disk. Setting it up takes {approxDuration(pp.estimatedProvisioningSeconds)}.</Verdict>
+            {ready && !inventory ? <Verdict tone="neutral"><b>Compiled.</b> Checking whether a connected runner can take it now…</Verdict>
+              : ready && !runnable.ready ? <Verdict tone="neutral"><b>Preview only.</b> It compiles, and {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {RUNTIME_NAME[pp.runtime] ?? pp.runtime}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory. Nothing can run there now. {runnable.reason} <a href="#/runners">Connect a runner</a></Verdict>
+              : ready ? <Verdict tone="done"><b>Ready.</b> {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {RUNTIME_NAME[pp.runtime] ?? pp.runtime}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory, {pp.resources.diskGB} GB disk. Setting it up takes {approxDuration(pp.estimatedProvisioningSeconds)}.</Verdict>
               : <Verdict tone="attention"><b>Blocked.</b> {result.status === "compiled" ? "No runner can run this environment." : "This environment can't be built as configured."}
                 {result.blockedReasons?.length > 0 && <ul className="limits" style={{ fontSize: 14, color: "var(--text)" }}>{result.blockedReasons.map((r: string) => <li key={r}>{r}</li>)}</ul>}</Verdict>}
             <div className="muted" style={{ fontSize: 14 }}>{nodes.length} components from {plural(result.requirements.length, "requirement")}. {pp ? <>It would run on <span className="mono">{pp.runnerId}</span>. </> : null}Nothing has been provisioned.</div>

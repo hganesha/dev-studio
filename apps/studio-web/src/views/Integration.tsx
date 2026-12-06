@@ -1,15 +1,15 @@
 import React from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
-import { ago, Badge, Btn, Card, Disclosure, Empty, humanState, Table, Verdict } from "../ui";
-import type { InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
+import { ago, Badge, Btn, Card, Disclosure, Empty, humanState, Loading, short, Table, Verdict } from "../ui";
+import type { DeliveryView, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 const STEPS: [string, string][] = [["collect", "Gather"], ["verify", "Verify"], ["reconcile", "Reconcile"], ["integrate", "Combine"], ["validate", "Re-check"], ["review", "Review"], ["publish", "Publish"], ["deliver", "Deliver"]];
 const STRATEGY: Record<string, string> = { "local-commit": "Local branch", "patch-bundle": "Patch file", "pull-request": "Draft pull request", "findings-report": "Findings report" };
 const BATCH: Record<string, string> = { queued: "Waiting", integrating: "Combining", validated: "Checked", published: "Delivered", failed: "Did not finish", conflict: "Conflict", "rolled-back": "Undone" };
 const batchLabel = (state: string) => BATCH[state] ?? humanState(state);
 
-interface GroupView { id: string; initiativeId: string; state: string; detail: string; updatedAt: string; batches: { id: string; state: string; repository: string }[] }
+type GroupView = NonNullable<DeliveryView["group"]>;
 
 /** Several repositories delivered all-or-nothing: one sentence, one chip per repository, and a plain box when nothing was delivered. */
 function DeliveryGroupCard({ group, children }: { group: GroupView; children?: React.ReactNode }) {
@@ -38,16 +38,27 @@ function DeliveryGroupCard({ group, children }: { group: GroupView; children?: R
 }
 
 /** The Deliver tab: how verified work is combined, re-checked and handed over. Agents never push; the platform does, after evidence. */
-export function Integration({ summary }: { summary: InitiativeSummary }) {
-  const [batches, , reload] = useApi<any[]>("/integration/batches", { poll: 2500 });
-  const [deliveries] = useApi<any[]>("/deliveries", { poll: 4000 });
-  const [groups] = useApi<GroupView[]>("/integration/groups", { poll: 2500 });
+export function Integration({ summary: outer }: { summary: InitiativeSummary }) {
+  // one request, one snapshot: the summary, group, batches and deliveries shown here always agree with each other
+  const [view, , reload] = useApi<DeliveryView>(`/initiatives/${outer.initiativeId}/delivery`, { poll: 2500 });
   const { busy, run } = useAction();
-  const mine = (batches ?? []).filter(b => b.initiativeId === summary.initiativeId);
-  const currentGroup = (groups ?? []).filter(g => g.initiativeId === summary.initiativeId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  const grouped = new Set(currentGroup?.batches.map(b => b.id));
-  const ids = new Set(mine.map(b => b.id));
-  const delivered = (deliveries ?? []).filter(d => d.batchId && ids.has(d.batchId));
+  // wave1-B5: the GitHub write journal says why Studio stopped, if it did (hooks stay above the loading return)
+  const [operations] = useApi<{ head: string; branch: string; state: string; detail?: string; updatedAt: string }[]>(`/github/operations?initiativeId=${encodeURIComponent(outer.initiativeId)}`, { poll: 4000 });
+  if (!view) return <Card><Loading /></Card>;
+  const { summary, group: currentGroup, batches: ungrouped, deliveries: delivered } = view;
+  const mine = currentGroup ? [...currentGroup.batches, ...ungrouped] : ungrouped;
+  // one row per repository, with where it goes, the validated commit and the pull request; a batch still waiting to publish
+  // shows its prepared destination
+  const pendingRows = mine.filter(b => b.pendingDelivery && b.state !== "published").map(b => ({ ...b.pendingDelivery, batchId: b.id, pending: b.state, createdAt: b.createdAt }));
+  const batchOf = (d: any) => mine.find(b => b.id === d.batchId);
+  const repositoryName = (d: any) => batchOf(d)?.repository ?? "—";
+  const validatedHead = (d: any): string | undefined => batchOf(d)?.validatedHead ?? d.ref?.split("@")[1];
+  const destination = (d: any) => {
+    const branch = d.ref?.split("@")[0];
+    if (d.pullRequest) return <><span>{d.pullRequest.owner}/{d.pullRequest.repository}</span><div className="sub mono">{branch} → {d.pullRequest.base}</div></>;
+    return branch ? <span className="mono">{branch}</span> : <span className="dim">{d.destinationPath ?? "Patch file"}</span>;
+  };
+  const blocked = (d: any) => { const head = validatedHead(d); return (operations ?? []).filter(op => op.head === head && op.state === "blocked").at(-1)?.detail; };
   const tone = (state: string) => state === "published" ? "done" : ["failed", "conflict", "rolled-back"].includes(state) ? "attention" : "live";
 
   return <div className="stack">
@@ -60,8 +71,8 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
     {currentGroup && <Card title="Delivering together" extra={<span className="dim">{ago(currentGroup.updatedAt)}</span>}>
       <DeliveryGroupCard group={currentGroup}>
         <Disclosure summary="Step by step, by repository">
-          {mine.filter(b => grouped.has(b.id)).map(b => <div key={b.id} style={{ marginBottom: 12 }}>
-            <p><b>{currentGroup.batches.find(x => x.id === b.id)?.repository}</b> <span className="dim">· {batchLabel(b.state)}</span></p>
+          {currentGroup.batches.map(b => <div key={b.id} style={{ marginBottom: 12 }}>
+            <p><b>{b.repository}</b> <span className="dim">· {batchLabel(b.state)}</span></p>
             {b.steps.length === 0 && <p className="muted">Nothing has happened here yet.</p>}
             {b.steps.map((s: any, i: number) => <div key={i} style={{ marginBottom: 4 }}><span className={s.ok ? "check-ok" : "check-bad"}>{s.ok ? "✓" : "✗"}</span> <b style={{ display: "inline-block", width: 84 }}>{s.step}</b><span className="muted">{s.detail}</span></div>)}
             <p className="dim mono" style={{ marginTop: 4 }}>{b.id}</p>
@@ -69,7 +80,7 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
         </Disclosure>
       </DeliveryGroupCard>
     </Card>}
-    {mine.filter(b => !grouped.has(b.id)).map((b, n, list) => {
+    {ungrouped.map((b, n, list) => {
       const done = Object.fromEntries(b.steps.map((s: any) => [s.step, s]));
       return <Card key={b.id} title={list.length > 1 ? `Delivery ${list.length - n}` : "Bringing the changes together"} extra={<div className="row gap"><Badge tone={tone(b.state)}>{BATCH[b.state] ?? b.state}</Badge><span className="dim">{ago(b.createdAt)}</span>
         {["queued", "failed", "validated"].includes(b.state) && <Btn small busy={busy === "Retry"} onClick={() => run("Retry", () => api(`/delivery/${b.id}/publish`, {}), reload)}>Try again</Btn>}</div>}>
@@ -80,14 +91,18 @@ export function Integration({ summary }: { summary: InitiativeSummary }) {
         </Disclosure>
       </Card>;
     })}
-    {delivered.length > 0 && <Card title="Where it went" pad={false}>
-      <Table rows={delivered} cols={[
-        { k: "strategy", h: "How", r: (d) => STRATEGY[d.strategy] ?? d.strategy },
-        { k: "outcome", h: "Result", r: (d) => <Badge>{d.outcome}</Badge> },
-        { k: "ref", h: "Where", r: (d) => d.pullRequest?.url ? <><a href={d.pullRequest.url} target="_blank" rel="noreferrer">Open draft pull request</a>{d.pullRequest.personalGitHub && <div className="dim">{d.pullRequest.owner}/{d.pullRequest.repository} · {d.pullRequest.personalGitHub.account}</div>}</>
+    {(delivered.length > 0 || pendingRows.length > 0) && <Card title="Where it went" pad={false}>
+      <Table rows={[...delivered, ...pendingRows]} cols={[
+        { k: "repository", h: "Repository", r: (d) => <b>{repositoryName(d)}</b> },
+        { k: "strategy", h: "How", r: (d) => <>{STRATEGY[d.strategy] ?? d.strategy}{d.strategy === "pull-request" &&
+          <div className="sub">{d.pullRequest?.via === "app" ? "GitHub App" : d.pullRequest?.personalGitHub ? `GitHub CLI · ${d.pullRequest.personalGitHub.account}` : "Legacy token delivery"}</div>}</> },
+        { k: "destination", h: "Destination", r: (d) => destination(d) },
+        { k: "validated", h: "Validated commit", r: (d) => { const head = validatedHead(d); return head ? <span className="mono" title={head}>{short(head, 10)}</span> : <span className="dim">—</span>; } },
+        { k: "outcome", h: "Result", r: (d) => { const stopped = blocked(d); return <>{d.pending ? <Badge>{batchLabel(d.pending)}</Badge> : <Badge>{d.outcome}</Badge>}
+          {stopped && <div className="warnbox" role="alert" style={{ marginTop: 6, overflowWrap: "anywhere" }}>{stopped}</div>}</>; } },
+        { k: "ref", h: "Link", r: (d) => d.pullRequest?.url ? <a href={d.pullRequest.url} target="_blank" rel="noreferrer">Open draft pull request #{d.pullRequest.number}</a>
           : d.artifact ? <a href={`/api/artifacts/${d.artifact.digest.slice(7)}`} target="_blank" rel="noreferrer">{d.strategy === "findings-report" ? "Open findings" : "Open patch"}</a>
-          : <span className="mono">{d.ref}</span> },
-        { k: "detail", h: "Detail", r: (d) => <span className="dim">{d.destinationPath ?? d.detail}</span> },
+          : <span className="dim">{d.destinationPath ?? d.detail}</span> },
         { k: "createdAt", h: "When", r: (d) => ago(d.createdAt) }]} />
     </Card>}
   </div>;

@@ -32,6 +32,7 @@ test("precedence: pinned on the package, then the runner, then the environment, 
     "an empty tier in a layer means not set and is not stored");
   assert.throws(() => validateTierLayer({ claude: { low: { effort: "turbo" } } }), /effort must be/);
   assert.equal(tierSourceWords({ tier: "low", source: "runner", sourceId: "builder-07" }), "defaults of runner builder-07");
+  assert.equal(tierSourceWords({ tier: "low", source: "project", sourceId: "side" }), "defaults of project side");
 });
 
 test("a step lands in the environment for its runtime and pool, else the one for its runtime alone", () => {

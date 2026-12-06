@@ -28,8 +28,8 @@ export function SourceSelection({ repository, selection, change }: {
   </div>;
 }
 
-export function LocalFolderPicker({ purpose, attach, close }: {
-  purpose: "source" | "target"; attach: (repository: AttachedRepository) => void; close: () => void;
+export function LocalFolderPicker({ purpose, attach, close, projectId }: {
+  purpose: "source" | "target"; attach: (repository: AttachedRepository) => void; close: () => void; /** the project a new folder joins */ projectId?: string;
 }) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<FolderList>();
@@ -55,7 +55,7 @@ export function LocalFolderPicker({ purpose, attach, close }: {
     <div className="row gap wrap">
       <Btn small disabled={!path.trim() || !!busy} busy={busy === "Browse folders"} onClick={() => browse(path.trim())}>Browse path</Btn>
       <Btn small kind="primary" disabled={!path.trim() || !!busy} busy={busy === "Attach folder"}
-        onClick={() => run("Attach folder", () => api<AttachedRepository>("/repositories/register", { path: path.trim() }), attach)}>
+        onClick={() => run("Attach folder", () => api<AttachedRepository>("/repositories/register", { path: path.trim(), projectId }), attach)}>
         Use as {purpose} folder
       </Btn>
       <Btn small onClick={close}>Close</Btn>

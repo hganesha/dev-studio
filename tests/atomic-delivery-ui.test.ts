@@ -107,6 +107,27 @@ test("the Deliver tab shows a group of repositories, what failed, and that nothi
     assert.equal(await page.getByRole("alert").count(), 0);
   });
 
+  await t.test("every repository delivered but the group still opening pull requests: never 'Delivered' yet", async () => {
+    studio.store.mutate(s => {
+      s.batches["BATCH-WEB"].state = "published";
+      for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)].state = "Delivered";
+      s.initiatives[ini.id].status = "delivered";
+    });
+    await page.goto(`${base}/#/work/${ini.id}/deliver`);
+    await see(page.locator(".verdict", { hasText: "Delivering to 2 repositories together." }));
+    await see(page.locator(".now-line", { hasText: "Delivering to 2 repositories together." }));
+    assert.equal(await page.getByText("Delivered.", { exact: true }).count(), 0, "the group can still be undone");
+    setGroup("published", "Delivered to 2 repositories together.");
+    await see(page.locator(".verdict", { hasText: "Delivered to 2 repositories together." }));
+    await see(page.getByText("Delivered.", { exact: true }));
+    // put the failed state back for the layout checks below
+    studio.store.mutate(s => {
+      s.batches["BATCH-API"].state = "validated"; s.batches["BATCH-WEB"].state = "failed";
+      for (const w of plan.packages) s.packageStates[packageKey(plan.id, w.metadata.id)].state = "IntegrationQueued";
+      s.initiatives[ini.id].status = "approved";
+    });
+  });
+
   await t.test("it fits in both themes at common widths", async () => {
     setGroup("rolled-back", "web could not be delivered: could not create draft pull request (HTTP 503) with a rather long explanation that must wrap instead of overflowing the page. What had already been delivered was undone.");
     for (const theme of ["dark", "light"]) for (const width of [1024, 1280, 1440]) {

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useApi } from "../hooks";
-import { ago, Badge, Bar, Card, Disclosure, Field, Glance, Page, plural, Stat, Table, Verdict } from "../ui";
+import { ago, Badge, Bar, Card, Disclosure, Field, Glance, Loading, Page, plural, Stat, Table, Verdict } from "../ui";
+import { runnerCounts } from "../runnerReadiness";
 
 function Usage({ r }: { r: any }) {
   return <div className="usage">
@@ -24,8 +25,11 @@ export function Runners() {
   const [est, setEst] = useState<any>(null);
   const [prof, setProf] = useState<string | null>("standard-implementation");
   useEffect(() => { const t = setTimeout(() => api("/capacity/estimate", inp).then(setEst).catch(() => setEst(null)), 150); return () => clearTimeout(t); }, [inp]);
-  const runners: any[] = d?.runners ?? [];
+  // until the inventory arrives there is nothing to count: "0 of 0 ready" would be a reading, not a placeholder
+  if (!d) return <Page title="Runner Center" subtitle="Where agents can run, how much of it is in use, and a what-if for sizing."><Loading /></Page>;
+  const runners: any[] = d.runners ?? [];
   const live = runners.filter((r) => !r.declaredOnly), declared = runners.filter((r) => r.declaredOnly);
+  const counts = runnerCounts(runners);
   const leases: any[] = d?.leases ?? [];
   const activeLeases = leases.filter((l) => l.status === "active");
   const set = (k: keyof typeof inp) => (e: React.ChangeEvent<HTMLInputElement>) => { if (k === "cpuPerAgent" || k === "memoryPerAgentGB") setProf(null); setInp({ ...inp, [k]: Number(e.target.value) }); };
@@ -35,16 +39,16 @@ export function Runners() {
   return (
     <Page title="Runner Center" subtitle="Where agents can run, how much of it is in use, and a what-if for sizing.">
       <Glance items={[
-        { value: runners.filter((r) => r.status === "ready").length, label: `of ${plural(runners.length, "runner")} ready${runners.some((r) => r.status === "offline") ? `, ${runners.filter((r) => r.status === "offline").length} offline` : ""}` },
-        { value: live.length, label: "connected now", title: "Runners with a live daemon or this machine. The rest are declared pool members." },
-        { value: `${runners.reduce((a, r) => a + (r.reserved?.cpu ?? 0), 0)} / ${runners.reduce((a, r) => a + r.capacity.cpu, 0)}`, label: "vCPU reserved" },
+        { value: counts.ready, label: `of ${plural(counts.connected, "connected runner")} ready${counts.offline ? `, ${counts.offline} offline` : ""}`,
+          title: "Only live registrations that can take work now. Declared pool members are planned capacity and are counted under sizing." },
+        { value: counts.connected, label: "connected now", title: "Runners with a live daemon or this machine." },
+        { value: `${counts.reservedCpu} / ${counts.liveCpu}`, label: "vCPU reserved", title: "On connected runners only." },
         { value: activeLeases.length, label: activeLeases.length === 1 ? "run holds a lease" : "runs hold a lease" },
       ]} />
       <div className="grid g-side">
         <div className="stack">
           <Card title="Where agents can run" pad={false}>
             <RunnerTable rows={live} />
-            {declared.length > 0 && <div className="card-body"><Disclosure summary={`Declared pool members (${declared.length}). Configured, but nothing is connected yet.`}><RunnerTable rows={declared} /></Disclosure></div>}
           </Card>
           <Card title="Leases" extra={<span className="dim">{activeLeases.length} active</span>}>
             <Disclosure open={activeLeases.length > 0} summary={`${plural(leases.length, "lease")}. Each reserves runner capacity for one run.`}>
@@ -80,6 +84,10 @@ export function Runners() {
               {profiles.map((p) => <button key={p.id} type="button" aria-pressed={prof === p.id} className={`pill-btn ${prof === p.id ? "on" : ""}`} title={`${p.cpu} vCPU · ${p.memoryGB} GB memory · ${p.diskGB} GB disk`}
                 onClick={() => { setProf(p.id); setInp({ ...inp, cpuPerAgent: p.cpu, memoryPerAgentGB: p.memoryGB }); }}>{p.label ?? p.id}</button>)}
             </div>
+            {declared.length > 0 && <Disclosure summary={`Planned capacity: ${plural(declared.length, "declared pool member")}`}>
+              <p className="dim" style={{ marginTop: 0 }}>{declared.reduce((a, r) => a + r.capacity.cpu, 0)} vCPU configured in pools. Nothing is connected there yet, so none of it counts as ready.</p>
+              <RunnerTable rows={declared} />
+            </Disclosure>}
           </Card>
         </div>
       </div>

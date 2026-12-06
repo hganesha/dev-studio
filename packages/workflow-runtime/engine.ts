@@ -27,6 +27,7 @@ import type { WorkspaceManager } from "../workspace-manager/workspace.ts";
 import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
+import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -37,6 +38,7 @@ import { approvedPlanDigest, type PiSupervisor } from "../planning-engine/superv
 import { isComplexity, resolveTierAt, retryDecision, type TierLayer } from "../planning-engine/model-tiers.ts";
 import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
+import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from "../skills/index.ts"; // wave1-B3
 
 interface Live { harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
@@ -47,6 +49,9 @@ export interface EngineDeps {
   supervisor: PiSupervisor; runnerInventory: () => import("../contracts/index.ts").RunnerRegistration[]; localRunnerId: () => string; isLocalRunner: (id: string) => boolean;
   /** Prompt revisions (the Studio overlay); the seeds in git when absent. */
   prompts?: PromptResolver;
+  // wave1-B: the tier table a task inherits from its repository, project and Studio workspace (apps/control-plane/src/scope.ts)
+  scopedTiers?: (initiativeId: string) => { table: ModelTierTable; locked?: boolean;
+    sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
 }
 
 /**
@@ -286,11 +291,16 @@ export class WorkflowEngine {
     const tier = opts.tier ?? wp.spec.complexity?.level ?? "medium";
     const settings = this.d.store.state.settings ?? {};
     const environment = placement?.environmentId ? settings.environments?.[placement.environmentId] : undefined;
-    const layers: TierLayer[] = placement ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
+    // wave1-B: the task's scoped table stands in for the Settings table (it already includes it); runner and environment defaults
+    // still win, unless a policy locks the model tiers, in which case nothing narrower may change them
+    const scoped = this.d.scopedTiers?.(ex.initiativeId);
+    const layers: TierLayer[] = placement && !scoped?.locked ? [{ source: "runner", id: placement.runnerId, table: settings.runnerModelTiers?.[placement.runnerId] },
       ...(environment ? [{ source: "environment" as const, id: environment.id, table: environment.modelTiers }] : [])] : [];
-    const choice = resolveTierAt(settings.modelTiers, layers, ex.harness, tier, pinned);
+    const choice = resolveTierAt(scoped?.table ?? settings.modelTiers, layers, ex.harness, tier, pinned);
+    const from = choice.source === "table" ? scoped?.sourceOf(ex.harness, tier) : undefined; // wave1-B
     this.d.store.mutate(() => { ex.modelTier = { tier, ...(choice.model && { model: choice.model }), ...(choice.effort && { effort: choice.effort }),
-      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: choice.source, ...(choice.sourceId && { sourceId: choice.sourceId }) }; });
+      ...(opts.escalated && { escalated: true }), ...(choice.ignored && { ignored: choice.ignored }), source: from?.source ?? choice.source,
+      ...((from?.id ?? choice.sourceId) && { sourceId: from?.id ?? choice.sourceId }) }; });
     const copy = structuredClone(wp);
     delete copy.spec.execution.model; delete copy.spec.execution.effort;
     if (choice.model) copy.spec.execution.model = choice.model;
@@ -302,9 +312,15 @@ export class WorkflowEngine {
     const live = this.live.get(ex.executionId)!;
     const s = this.d.store.state;
     let repo = s.repositories[wp.spec.repositories[0].id];
-    for (const { digest, ...skill } of wp.spec.skillLock ?? []) {
-      if (digestOf(skill) !== digest) throw new Error(`approved skill digest mismatch: ${skill.id}`);
+    for (const entry of wp.spec.skillLock ?? []) {
+      // wave1-B3: bundleDigest and bindingPolicy sit outside the skill digest (the approved plan digest covers them)
+      if (!lockDigestHolds(entry)) throw new Error(`approved skill digest mismatch: ${entry.id}`);
     }
+    // wave1-B3: resolve bundled skills against the harness and integration before anything is provisioned
+    // the runner's integration is negotiated at readiness (wave1-A); resolve against the predicted one and retarget below
+    const skills = hasBundledSkills(wp)
+      ? SkillAttempt.for(wp, ex.harness, integrationFor(ex.harness, (await live.harness.discover()).integration.active), this.d.artifacts) : undefined;
+    if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve())) return;
     const pinned = { model: wp.spec.execution.model, effort: wp.spec.execution.effort };
     wp = this.withModelTier(ex, wp, opts, pinned);
     let { snapshot, dependencyInputs, checkpoint, members } = await this.executionSource(wp, plan, opts.checkpointId);
@@ -377,11 +393,20 @@ export class WorkflowEngine {
     const placedIn = environmentFor(Object.values(s.settings?.environments ?? {}), landed, poolId);
     this.d.store.mutate(() => { ex.placement = { runnerId: pp.runnerId, runtime: landed, ...(poolId && { poolId }), ...(placedIn && { environmentId: placedIn.id }) }; });
     wp = this.withModelTier(ex, wp, opts, pinned, ex.placement);
+    // wave1-B3: resolve again now that the runner is known (a staged skill cannot travel to a remote runner today)
+    if (skills && this.skillsBlocked(ex, plan, skills, skills.resolve({ runnerId: pp.runnerId, remote: !!remote, runtime: landed }), env)) return;
 
     // 2 ── provision + hydrate
     this.envTo(env, "Provisioning");
     const ws = await this.d.workspaces.create(repo, snapshot, ex.executionId, "clone");
     this.d.store.mutate(() => { ex.workspaceId = ws.workspaceId; });
+    // wave1-B3: stage approved bundles from their digests into the harness discovery path, outside every change
+    if (skills) {
+      const staging = skills.stage(ws.path, pp.runtime);
+      await this.d.workspaces.excludeStaged(ws, staging.staged);
+      if (staging.staged.length) this.emit("skill.staged", ex, { paths: staging.staged });
+      if (this.skillsBlocked(ex, plan, skills, staging.blocked, env)) return;
+    }
 
     if (checkpoint?.currentDiff && wp.spec.output !== "report") {
       const r = await this.d.workspaces.applyPatch(ws, checkpoint.currentDiff);
@@ -406,7 +431,7 @@ export class WorkflowEngine {
     const chosen = ex.dispatchOptions?.briefRevision;
     const pins = continues?.promptRefs ?? (chosen !== undefined ? [{ id: "dispatch.task-brief", revision: chosen }] : undefined);
     const renderedBrief = renderDispatchBrief(compiledContext.bundle, { harness: ex.harness, prompts: this.d.prompts, pins,
-      bindings: runtime.bindings, retry: this.retryNote(continues) });
+      bindings: runtime.bindings, retry: this.retryNote(continues), extraNote: skills?.note() /* wave1-B3 */ });
     const bundle = { ...compiledContext.bundle, renderedBrief };
     const briefRef = this.d.artifacts.put(renderedBrief.text, "text/markdown").uri;
     this.d.store.mutate(() => { ex.promptRefs = renderedBrief.promptRefs; ex.briefRef = briefRef; });
@@ -437,6 +462,8 @@ export class WorkflowEngine {
     const { descriptor, integration, available } = selectIntegration(ex.harness, settings, probes, digestOf(bundle));
     this.d.store.mutate(() => { ex.integration = integration; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
+    // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
+    if (skills && this.skillsBlocked(ex, plan, skills, skills.retarget(descriptor.integrationId), env)) return;
     const harness = live.harness = resolveHarnessAdapter(this.d.harnesses, ex.harness, descriptor.integrationId);
     const runnerPreflight = await remote?.preflight(runtime, ex.harness, descriptor);
     const auth = runnerPreflight?.auth ?? harness.authStatus(runtime);
@@ -499,7 +526,9 @@ export class WorkflowEngine {
     // wave1-A: the ACP adapter normalizes cumulative cost and per-session context occupancy.
     let acpUsage: ExecutionEvidence["acpUsage"];
     let lastError: string | undefined; let exitText = "";
+    const skillObserver = skills?.observer([ws.path, "/workspace"]); // wave1-B3
     for await (const e of harness.events(session)) {
+      skillObserver?.see(e); // wave1-B3
       const actor = { type: "agent" as const, identity: ex.executionId, harness: ex.harness };
       // wave1-A: ACP metadata belongs to this session and carries child attribution through the ledger.
       const data = e.data as { sessionId?: string; availableCommands?: NonNullable<ExecutionAttempt["availableCommands"]>[string];
@@ -553,6 +582,7 @@ export class WorkflowEngine {
     const reportOutput = wp.spec.output === "report" ? status.reportOutput : undefined;
     if (remote) await remote.sync(runtime, ws.baseline, wp.spec.output === "report" && reportOutput === undefined);
     const commitMessage = wp.spec.output === "report" ? undefined : `${wp.metadata.id}: ${wp.spec.title}\n\nExecution: ${ex.executionId}\nHarness: ${ex.harness}`;
+    skills?.afterRun(ws.path, skillObserver); // wave1-B3: staged copy intact? load observed?
     const changes = await this.d.workspaces.captureChanges(ws, ws.baseline, commitMessage);
     const checkOutput = credentialGuard(runtime);
     checkOutput(changes.diff);
@@ -580,6 +610,7 @@ export class WorkflowEngine {
       run: (commit, command, overlay) => this.d.verifyTree(ws.path, commit, env, command, overlay),
     };
     const acc = await verifyAcceptance(wp, { ...verification, diff: changes.diff, scope, reportOutput });
+    if (skills) { skills.verify(acc.result); this.d.store.mutate(() => { ex.skillEvidence = skills.evidence(); }); } // wave1-B3
     const preview = scope.passed && acc.result.passed && status.state === "completed" && !live.cancelled && wp.spec.checks?.preview
       ? await capturePreview(verification, wp.spec.checks.preview) : undefined;
     const testRef = acc.testRun ? this.d.artifacts.putJson({ command: wp.spec.verifyCommand, commit: changes.commit, ...acc.testRun }) : undefined;
@@ -658,6 +689,30 @@ export class WorkflowEngine {
   }
 
   /**
+   * wave1-B3: records the attempt's skill evidence and, when a native-required skill has no eligible binding, stops the
+   * attempt before launch with the reasons. Returns true when it stopped the attempt.
+   */
+  private skillsBlocked(ex: ExecutionAttempt, plan: ExecutionPlan, skills: SkillAttempt, reasons: string[], env?: EnvironmentRecord): boolean {
+    this.d.store.mutate(() => { ex.skillEvidence = skills.evidence(); });
+    this.emit("skill.resolved", ex, { integration: skills.integrationId, skills: ex.skillEvidence!.map(e => ({ skill: e.skillId, route: e.resolution.route,
+      binding: e.resolution.binding?.kind ?? null, fallbackReason: e.resolution.fallbackReason ?? null, blockedReason: e.resolution.blockedReason ?? null })) });
+    if (!reasons.length) return false;
+    const live = this.live.get(ex.executionId);
+    if (env && env.state === "Compiled") { this.envTo(env, "Released", "skill binding blocked"); this.emit("environment.released", ex); }
+    else if (env && !["Released", "Blocked"].includes(env.state)) {
+      this.envTo(env, "Failed", "skill binding blocked"); this.envTo(env, "Releasing");
+      if (live?.runtime) void live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
+      this.envTo(env, "Released"); this.emit("environment.released", ex);
+    }
+    live?.timers.forEach(clearTimeout);
+    this.exTo(ex, "Failed", { error: `skill binding blocked: ${reasons.join("; ")}`, blocked: { reasons } });
+    this.wpForce(plan.id, ex.workPackageId, "Blocked", reasons.join("; "));
+    this.emit("agent.execution.completed", ex, { outcome: "blocked", reasons });
+    this.live.delete(ex.executionId);
+    return true;
+  }
+
+  /**
    * The retry note (dispatch.retry-note) for an attempt that continues one which failed on scope or on its acceptance checks:
    * read from what that attempt recorded, its failure classification and its evidence. Undefined for anything else.
    */
@@ -686,7 +741,8 @@ export class WorkflowEngine {
   private async checkpointAndRelease(ex: ExecutionAttempt, wp: WorkPackage, _plan: ExecutionPlan, env: EnvironmentRecord, ws: { path: string; baseline: string }, live: Live, reason: string) {
     try {
       if (env.state === "Running") this.envTo(env, "Checkpointing", reason);
-      const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio")).stdout }; })();
+      const { diff } = await (async () => { const g = await import("../common/fsutil.ts"); await g.git(ws.path, ...STAGE_ALL); return { diff: (await g.git(ws.path, "diff", "--cached", "--binary", ws.baseline, "--", ".", ":(exclude).devstudio",
+        ...this.d.workspaces.stagedPaths(ex.workspaceId).map(p => `:(exclude)${p}`) /* wave1-B3: staged skills never enter a checkpoint */)).stdout }; })();
       if (live.runtime) credentialGuard(live.runtime)(diff);
       const ck = this.makeCheckpoint(ex, wp, ws.baseline, diff, env.compiled.lock?.environmentDigest ?? "", reason);
       this.d.store.mutate((s) => { s.checkpoints[ck.checkpointId] = ck; ex.checkpointRef = ck.checkpointId; });

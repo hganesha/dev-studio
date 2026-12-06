@@ -1,14 +1,15 @@
 import { checkedGit, git, run } from "../common/fsutil.ts";
+import type { PullRequestRouting } from "../contracts/index.ts";
 
-import type { PersonalGitHubBinding } from "../contracts/index.ts";
-
-export interface PullRequestTarget { personalGitHub?: PersonalGitHubBinding; owner: string; repository: string; base: string }
+/** Where a pull request goes. The routing fields say whether a GitHub App binding, a personal GitHub CLI account or the legacy token carries it. */
+export interface PullRequestTarget extends PullRequestRouting { owner: string; repository: string; base: string }
 /** `created` is false when an open draft for the branch already existed (for example from an earlier delivery). */
-export interface PublishedPullRequest { number: number; url: string; created?: boolean }
+export interface PublishedPullRequest { number: number; url: string; created?: boolean; nodeId?: string }
 export interface PullRequestRollback { target: PullRequestTarget; branch: string; head: string; number?: number;
   /** Branch head before this publication; absent when the branch did not exist. */ previous?: string; created?: boolean }
 export interface PullRequestPublisher {
-  target(repositoryPath: string): Promise<PullRequestTarget>;
+  /** `context.studioWorkspaceId` is the workspace of the task being delivered (a GitHub App binding must belong to it). */
+  target(repositoryPath: string, context?: { studioWorkspaceId?: string }): Promise<PullRequestTarget>;
   /**
    * Put the delivery branch on the remote without opening a pull request. Pushing a branch notifies nobody; opening a pull
    * request does. A group delivery pushes every repository first and opens the pull requests only once all of them are there.
@@ -23,6 +24,10 @@ export interface PullRequestPublisher {
   rollback?(request: PullRequestRollback): Promise<void>;
 }
 
+/** Studio delivery branches: the only refs a publisher pushes, restores or deletes. */
+export const DELIVERY_BRANCH = /^devstudio\/delivery\/init-[a-z0-9]+$/;
+
+/** Owner and name from a github.com origin URL (lower-cased), or a plain error. */
 export function repositoryCoordinates(remote: string) {
   const path = remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([a-zA-Z0-9-]+)\/([a-zA-Z0-9_.-]+)\/?$/i);
   const repository = path?.[2].replace(/\.git$/i, "");
@@ -32,7 +37,7 @@ export function repositoryCoordinates(remote: string) {
 
 type GitRunner = typeof run;
 type Fetcher = typeof fetch;
-const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+export const SAFE_GIT_ENV = ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
 const gitAuthorization = (token: string) => `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
 
@@ -57,7 +62,7 @@ export class GitHubPublisher implements PullRequestPublisher {
         (await git(repositoryPath, "check-ref-format", `refs/heads/${data.default_branch}`)).code) {
       throw new Error("GitHub repository returned an invalid default branch");
     }
-    return { ...coordinates, base: data.default_branch };
+    return { ...coordinates, base: data.default_branch, via: "legacy-token" };
   }
 
   private async api(target: Pick<PullRequestTarget, "owner" | "repository">, path: string, token: string, body?: object, method = body ? "POST" : "GET") {

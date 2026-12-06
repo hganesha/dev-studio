@@ -207,7 +207,7 @@ Set `services` to capabilities such as `["database.postgresql", "cache.redis"]` 
 
 For the shared macOS and Windows launcher interface, profile selection, readiness, and shutdown, see the [desktop startup contract](docs/desktop-startup.md).
 
-Loopback mode works without credentials. For shared access, terminate TLS at a reverse proxy and set `DEVSTUDIO_PUBLIC_ORIGIN` to the browser-facing HTTPS origin. Set `DEVSTUDIO_AUTH_FILE` to a JSON array of identities. Each entry has `id`, `role`, and a unique random `token` of at least 32 characters. Runner identities also specify `runnerId`. Keep the file outside the workspace. Non-loopback mode requires both settings. Roles apply across the shared workspace.
+Loopback mode works without credentials. For shared access, terminate TLS at a reverse proxy and set `DEVSTUDIO_PUBLIC_ORIGIN` to the browser-facing HTTPS origin. Set `DEVSTUDIO_AUTH_FILE` to a JSON array of identities. Each entry has `id`, `role`, and a unique random `token` of at least 32 characters. Runner identities also specify `runnerId`. An identity may also list `workspaces` (Studio workspace IDs, or `"*"` for all) and `projects`; left out, it sees the `default` workspace, which holds everything made before workspaces existed. Tasks, plans, attempts, artifacts, usage lookups and event streams outside those answer 404, and lists leave them out. Admins see every workspace. Keep the file outside the workspace. Non-loopback mode requires both settings. Roles apply within the identity's workspaces.
 
 - `viewer` reads workspace state and evidence.
 - `operator` plans and dispatches approved work under the default policy.

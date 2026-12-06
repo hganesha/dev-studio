@@ -114,10 +114,9 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
   const remedy = ov?.network?.remedy;
   const showConsent = remedy && (summary.stage === "plan" || (summary.stage === "run" && !!next && /dispatch-ready/.test(next.endpoint)));
   const attention = summary.attention.filter(a => !DUPLICATES_PRIMARY.has(a.kind));
-  const open = (a: AttentionItem) => {
-    const t = (a.link.split("/")[3] ?? "run") as Tab;
-    openTab(TABS.includes(t) ? t : "run", t === "run" && a.packageId ? `?pkg=${a.packageId}` : "");
-  };
+  // the item's link names the exact plan revision, step, attempt, request or delivery it is about
+  const open = (a: AttentionItem) => go(a.link.replace(/^#\//, ""));
+  const staleRevision = tab === "plan" && plan && q.plan && q.plan !== plan.id ? q.revision : undefined;
   const { done, total } = summary.progress;
 
   return (
@@ -150,6 +149,8 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
         </button>)}</div>
       </section>}
 
+      {staleRevision && <div className="note" role="status" style={{ marginBottom: 20 }}>
+        The link you followed was for revision {staleRevision} of the plan. This is revision {plan.revision}, the current one.</div>}
       {tab === "plan" && <PlanTab summary={summary} plan={plan} overrides={settings} reload={reload} go={go} />}
       {tab === "run" && <Cockpit planId={summary.planId} packages={summary.packages} attention={summary.attention} q={q} go={go} onChanged={reload} />}
       {tab === "review" && <Changes planId={summary.planId} packages={summary.packages} q={q} />}

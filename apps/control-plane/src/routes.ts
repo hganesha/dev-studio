@@ -7,9 +7,12 @@ import { API_VERSION, EVENT_CATALOG, integrationLabels } from "../../../packages
 import type { RkpScannerFinding, RkpScannerRunIndex, RunnerRegistration, RuntimeKind } from "../../../packages/contracts/index.ts";
 import { estimateCapacity, WORKLOAD_PROFILES } from "../../../packages/execution-runtime/capacity.ts";
 import { layerPlan } from "../../../packages/dependency-scheduler/scheduler.ts";
-import { attentionList, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
+import { attentionList, deliveryView, summarizeAll, summarizeInitiative } from "../../../packages/workflow-runtime/summary.ts";
 import { registerPromptRoutes } from "./prompt-routes.ts";
 import { registerEnvironmentRoutes } from "./environment-routes.ts";
+import { registerScopeRoutes } from "./scope-routes.ts";
+import { ScopeError } from "./scope.ts";
+import { registerSkillRoutes } from "./skill-routes.ts";
 
 const RUNNER_RUNTIMES = new Set<RuntimeKind>(["native", "docker", "vmss-docker", "dedicated-vm", "kubernetes", "remote"]);
 const RUNNER_STATUSES = ["ready", "busy", "draining", "offline"];
@@ -38,13 +41,17 @@ function validateRunner(r: RunnerRegistration) {
   }
 }
 
-const err = (reply: FastifyReply, e: any, code = 400) => reply.code(code).send({ error: e?.message ?? String(e) });
+// a ScopeError keeps its status and body (404 unknown project, 409 stale revision, 423 policy locked with the lock)
+const err = (reply: FastifyReply, e: any, code = 400) => e instanceof ScopeError
+  ? reply.code(e.status).send({ error: e.message, ...e.body }) : reply.code(code).send({ error: e?.message ?? String(e) });
 
 /** Control plane APIs (§36). Long-running operations return identifiers with asynchronous status. */
 export async function registerRoutes(app: FastifyInstance, p: Platform) {
   const S = () => p.store.state;
   const wrap = (fn: (req: any, reply: FastifyReply) => any) => async (req: any, reply: FastifyReply) => { try { return await fn(req, reply); } catch (e) { return err(reply, e); } };
+  await registerScopeRoutes(app, p); // first: its workspace and project checks cover every route below
   await registerEnvironmentRoutes(app, p);
+  await (await import("./github-routes.ts")).registerGitHubRoutes(app, p); // wave1-B5: GitHub App connections and bindings
 
   app.get("/api/settings/personal-github", async () => p.githubSettings());
   app.put("/api/settings/personal-github", wrap(async req => p.selectGitHub(req.body?.account)));
@@ -61,7 +68,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
 
   // ── repositories ──
   app.get("/api/repositories", async () => Object.values(S().repositories).filter((r) => !r.internal).map((r) => ({ ...r, profile: S().profiles[r.id] ? { summary: S().profiles[r.id].summary, scenarios: S().profiles[r.id].strategy.scenarios, facts: S().profiles[r.id].facts.length, conflicts: S().profiles[r.id].conflicts.length } : null })));
-  app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted }); await p.inspectRepository(repo.id); return repo; }));
+  app.post("/api/repositories/register", wrap(async (req) => { const repo = await p.registerRepository(req.body.path, req.body.name, { readOnly: req.body.readOnly, restricted: req.body.restricted, projectId: req.body.projectId || undefined }); await p.inspectRepository(repo.id); return repo; }));
   app.post("/api/repositories/:id/inspect", wrap(async (req) => p.inspectRepository(req.params.id)));
   app.get("/api/repositories/:id/source-options", wrap(async (req) => p.repositorySourceOptions(req.params.id, req.query?.branch)));
   app.post("/api/local-folders/browse", wrap(async (req) => p.folders(req.body?.path)));
@@ -114,12 +121,15 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   // ── initiatives & plans ──
   app.get("/api/initiatives", async () => Object.values(S().initiatives).reverse());
   app.post("/api/initiatives", wrap(async (req) => p.createInitiative(req.body.title, req.body.objective ?? req.body.title,
-    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose)));
+    req.body.repositoryIds, req.body.workflow, req.body.checks, req.body.rkp, req.body.sources, req.body.target, req.body.decompose, req.body.projectId, req.studioIdentity)));
   app.post("/api/initiatives/:id/plan", wrap(async (req) => req.body?.evidenceRevision === undefined
     ? p.planInitiative(req.params.id, req.studioIdentity?.id, { planningVariant: req.body?.planningVariant })
     : p.revisePlanWithEvidence(req.params.id, req.body.evidenceRevision, req.studioIdentity?.id)));
   const summaryDeps = () => ({ state: S(), readiness: (id: string) => p.engine.readiness(id), interactions: (id: string) => p.engine.pendingInteractions(id) });
   app.get("/api/initiatives/:id/summary", wrap(async (req) => summarizeInitiative(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(), summaryDeps())));
+  // the Deliver tab's one read model: summary, group, batches and deliveries from the same snapshot
+  app.get("/api/initiatives/:id/delivery", wrap(async (req) => deliveryView(S().initiatives[req.params.id] ?? (() => { throw new Error("unknown initiative"); })(),
+    { ...summaryDeps(), repositoryName: (batch) => p.integration.repositoryName(batch) })));
   app.get("/api/summaries", wrap(async () => summarizeAll(summaryDeps())));
   app.get("/api/attention", wrap(async () => attentionList(summaryDeps())));
   const planView = (id: string) => {
@@ -139,10 +149,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/settings/model-tiers", wrap(async () => p.modelTiers()));
   app.put("/api/settings/model-tiers", wrap(async (req) => p.setModelTiers(req.body?.table ?? null, req.studioIdentity?.id)));
   app.post("/api/plans/:id/contracts/approve", wrap(async (req) => p.approveContract(req.params.id, req.body.contract, req.studioIdentity?.id ?? req.body.by)));
-  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId, brief: p.briefChoice(req.body.briefVariant) })));
+  app.post("/api/packages/:id/dispatch", wrap(async (req) => p.engine.dispatch(req.body.planId, req.params.id, { harness: req.body.harness, approvals: req.body.approvals, network: req.body.network, runnerId: req.body.runnerId, brief: p.briefChoice(req.body.briefVariant, req.body.planId) })));
   app.post("/api/plans/:id/dispatch-ready", wrap(async (req) => {
     const out = [];
-    const brief = p.briefChoice(req.body?.briefVariant);
+    const brief = p.briefChoice(req.body?.briefVariant, req.params.id);
     for (const r of p.engine.readiness(req.params.id).filter((x) => x.ready)) out.push(await p.engine.dispatch(req.params.id, r.packageId, { harness: req.body?.harness, network: req.body?.network, runnerId: req.body?.runnerId, brief }).catch((e) => ({ error: e.message, packageId: r.packageId })));
     return out;
   }));
@@ -202,7 +212,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
     req.raw.on("close", () => { p.ledger.off("event", on); clearInterval(ka); });
   };
   app.get("/api/executions/:id/events", (req: any, reply) => sse(req, reply, (e) => e.executionId === req.params.id, p.ledger.query({ executionId: req.params.id })));
-  app.get("/api/events/stream", (req: any, reply) => sse(req, reply, () => true, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 })));
+  app.get("/api/events/stream", (req: any, reply) => {
+    const visible = p.scope.eventVisible(req.studioIdentity); // only events of the identity's Studio workspaces
+    return sse(req, reply, visible, p.ledger.query({ after: Number(req.headers["last-event-id"] ?? req.query.after ?? p.ledger.size), limit: 0 }).filter(visible));
+  });
   app.get("/api/events", async (req: any) => ({ catalog: EVENT_CATALOG, events: p.ledger.query({ limit: Number(req.query.limit ?? 300), type: req.query.type, initiativeId: req.query.initiativeId }) }));
 
   // ── integration & delivery ──
@@ -301,4 +314,5 @@ export async function registerRoutes(app: FastifyInstance, p: Platform) {
   app.get("/api/artifacts/:hex", wrap(async (req, reply) => { const b = /^[a-f0-9]{64}$/.test(req.params.hex) ? p.artifacts.get(req.params.hex) : null; if (!b) return err(reply, "not found", 404); reply.type("text/plain").send(b); }));
   app.post("/api/gc", wrap(async () => ({ removed: await p.gc() })));
   registerPromptRoutes(app, p);
+  registerSkillRoutes(app, p); // wave1-B3
 }

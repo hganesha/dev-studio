@@ -23,7 +23,11 @@ import { nowIso } from "../common/canonical.ts";
  * to the step's checks there (never to the agent's environment, readiness probes or anything else) as the variable `runnerEnv`,
  * with each check's `command` job, and scrubbed from what comes back.
  */
-export interface SecretKind { label: string; use: string; reach?: "controller" | "runner-checks"; runnerEnv?: string }
+export interface SecretKind { label: string; use: string; reach?: "controller" | "runner-checks"; runnerEnv?: string;
+  /** Who may own one (default: environments and runners). A GitHub App's key belongs to its connection and nothing else. */
+  scopes?: SecretScopeKind[];
+  /** `pem` accepts a PEM block (line breaks allowed, up to 16 KiB); the default is a single token without spaces. */
+  format?: "token" | "pem" }
 
 /** The named secrets the server knows. A new kind is one entry here plus the code that uses it. */
 export const SECRET_NAMES: Record<string, SecretKind> = {
@@ -32,10 +36,24 @@ export const SECRET_NAMES: Record<string, SecretKind> = {
     label: "Package registry token",
     use: "Publishes a delivered package to its registry, and takes it back down if the delivery is undone. Used on this server only; it is never sent to a runner.",
   },
+  // wave1-B5: a GitHub App connection's own secrets. Controller-only; the key signs the short-lived App JWT that mints
+  // installation tokens, and neither it nor any token it mints is sent to a runner, a harness, a brief, an event or a log.
+  "github-app-private-key": {
+    label: "GitHub App private key",
+    use: "Signs the short-lived App token that Studio exchanges for repository-scoped installation credentials. Used on this server only.",
+    scopes: ["connection"], format: "pem",
+  },
+  "github-webhook-secret": {
+    label: "GitHub webhook secret",
+    use: "Verifies that webhook deliveries come from GitHub. Used on this server only.",
+    scopes: ["connection"],
+  },
 };
 /** A key of the kinds a store knows (SECRET_NAMES unless the platform was given others). */
 export type SecretName = string;
-export type SecretScopeKind = "environment" | "runner";
+export type SecretScopeKind = "environment" | "runner" | "connection";
+/** Whether a kind may be stored for an owner of this kind. */
+export const kindAllows = (kind: SecretKind | undefined, scope: SecretScopeKind) => !!kind && (kind.scopes ?? ["environment", "runner"]).includes(scope);
 export interface SecretScope { kind: SecretScopeKind; id: string }
 /** What anyone may see about a secret. There is deliberately no value field. */
 export interface SecretInfo { name: SecretName; label: string; scope: SecretScope; updatedAt: string; updatedBy: string }
@@ -60,8 +78,16 @@ export function defaultSecretsKeyFile(env: NodeJS.ProcessEnv = process.env) {
 }
 
 /** Throws in plain words when a value cannot be stored. The message never contains the value. */
-export function checkSecretValue(value: unknown): string {
+export function checkSecretValue(value: unknown, format: SecretKind["format"] = "token"): string {
   if (typeof value !== "string" || !value.length) throw new Error("Give the secret's value");
+  if (format === "pem") {
+    const pem = value.replace(/\r\n/g, "\n").trim();
+    if (pem.length > 16384) throw new Error("The key is longer than 16 KiB");
+    if (!/^-----BEGIN [A-Z ]*PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+\n-----END [A-Z ]*PRIVATE KEY-----$/.test(pem)) {
+      throw new Error("Paste the whole private key, from -----BEGIN to -----END, as GitHub downloaded it");
+    }
+    return pem + "\n";
+  }
   if (value.length > 4096) throw new Error("The secret is longer than 4096 characters");
   if (/\s/.test(value)) throw new Error("The secret contains spaces or line breaks; paste the token alone");
   return value;
@@ -107,7 +133,8 @@ export class SecretStore {
   set(scope: SecretScope, name: SecretName, value: unknown, by: string): { replaced: boolean; info: SecretInfo } {
     if (!OWNER.test(scope.id)) throw new Error("invalid environment or runner identifier");
     if (!this.isKnown(name)) throw new Error("unknown secret");
-    const plain = checkSecretValue(value);
+    if (!kindAllows(this.kinds[name], scope.kind)) throw new Error(`the ${this.kinds[name].label.toLowerCase()} cannot be set for a ${scope.kind}`);
+    const plain = checkSecretValue(value, this.kinds[name].format);
     const key = this.loadKey(true)!;
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
@@ -166,9 +193,23 @@ export class SecretStore {
     return out;
   }
 
-  /** Every stored value, decrypted, for scrubbing outbound text. Empty when nothing is stored (no key is needed then). */
+  /**
+   * One owner's own value, for controller code that holds it only for the moment it is used (a GitHub App connection's key).
+   * Undefined when it is not set. Never for environments or runners: those go through `resolve`, with its fallbacks.
+   */
+  read(scope: SecretScope & { kind: "connection" }, name: SecretName): string | undefined {
+    return this.has(scope, name) ? this.decrypt(scope, name) : undefined;
+  }
+
+  /**
+   * Every stored value, decrypted, for scrubbing outbound text. Empty when nothing is stored (no key is needed then). A PEM key
+   * also contributes each of its body lines, so a fragment of a key is scrubbed too.
+   */
   values(): string[] {
-    return this.list().map(info => this.decrypt(info.scope, info.name));
+    return this.list().flatMap(info => {
+      const value = this.decrypt(info.scope, info.name);
+      return this.kinds[info.name]?.format === "pem" ? [value, value.trim(), ...value.split("\n").filter(line => line.length >= 32 && !line.startsWith("-----"))] : [value];
+    });
   }
 
   private decrypt(scope: SecretScope, name: SecretName): string {

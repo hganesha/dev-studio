@@ -4,6 +4,7 @@ import { api } from "../api";
 import { toast, useAction, useApi, useEventStream } from "../hooks";
 import { ago, Badge, Btn, Card, CheckMark, checkLabel, Disclosure, Empty, humanState, KV, Loading, short, time } from "../ui";
 import { ActivityFeed, Timeline } from "./timeline";
+import { SkillEvidence } from "./SkillEvidence";
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
@@ -76,6 +77,24 @@ function InteractionCard({ request, executionId, canRespond, reload }: {
 
 const stateWord = (state: string) => LIVE.includes(state) ? "Running" : state === "Succeeded" ? "Finished" : state === "Failed" ? "Failed" : humanState(state);
 
+/**
+ * The event stream's connection, kept apart from the attempt's outcome: a finished attempt is never "live" just because its
+ * events are still being read. Small and secondary; the outcome badge next to it says what happened.
+ */
+export function StreamIndicator({ connected, running }: { connected: boolean; running: boolean }) {
+  const text = connected ? (running ? "Updating live" : "Event log loaded") : running ? "Updates paused, reconnecting" : "Event log offline";
+  return <span className="conn-indicator dim" data-connected={connected} title={`Event stream ${connected ? "connected" : "not connected"}`}>
+    <span className={`dot ${connected ? "ok" : ""}`} aria-hidden />{text}</span>;
+}
+
+/** Group attempts by step, newest step first: the latest attempt leads, its retries sit beneath it. */
+export function groupAttempts<T extends { workPackageId: string; attempt: number }>(execs: T[]): { step: string; latest: T; earlier: T[] }[] {
+  const order: string[] = [];
+  const by = new Map<string, T[]>();
+  for (const e of execs) { if (!by.has(e.workPackageId)) { by.set(e.workPackageId, []); order.push(e.workPackageId); } by.get(e.workPackageId)!.push(e); }
+  return order.map(step => { const tries = [...by.get(step)!].sort((a, b) => b.attempt - a.attempt); return { step, latest: tries[0], earlier: tries.slice(1) }; });
+}
+
 /** The Run tab: what is happening now, anything that needs you pinned at the top, technical detail on request. */
 export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   planId?: string; packages: PackageSummary[]; attention: AttentionItem[]; q: Record<string, string>; go: (to: string) => void; onChanged: () => void;
@@ -86,8 +105,8 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const repoOf = (id: string) => packages.find(p => p.id === id)?.repository;
   const pkgState = (id: string) => packages.find(p => p.id === id)?.state;
   const [picked, setPicked] = useState<string | null>(q.ex ?? null);
-  useEffect(() => { if (q.ex) setPicked(q.ex); }, [q.ex]);
-  useEffect(() => { if (q.pkg) { const latest = execs.filter(e => e.workPackageId === q.pkg).sort((a, b) => b.attempt - a.attempt)[0]; if (latest) setPicked(latest.executionId); } }, [q.pkg, execs.length]);
+  useEffect(() => { if (q.ex) setPicked(q.ex); }, [q.ex, q.interaction]); // a new link to a request in the same attempt selects that attempt again
+  useEffect(() => { if (q.pkg && !q.ex) { const latest = execs.filter(e => e.workPackageId === q.pkg).sort((a, b) => b.attempt - a.attempt)[0]; if (latest) setPicked(latest.executionId); } }, [q.pkg, execs.length]);
   const waitingOn = attention.find(a => (a.kind === "question" || a.kind === "approval") && a.packageId);
   const fallback = !picked && execs.length
     ? (waitingOn && execs.filter(e => e.workPackageId === waitingOn.packageId && LIVE.includes(e.state))[0]) || execs.find(e => LIVE.includes(e.state)) || execs[0]
@@ -105,6 +124,15 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const live = ex && LIVE.includes(ex.state);
   const canSend = ex && ["Running", "Failed", "Interrupted"].includes(ex.state);
   const changed = () => { void reload(); onChanged(); };
+  // a link to one request (from an attention item) brings it into view once its attempt is loaded
+  const pending = ex ? detail?.interactions as AgentInteraction[] | undefined : undefined;
+  const linked = q.interaction && pending?.some(request => request.id === q.interaction);
+  const linkedGone = !!q.interaction && !!pending && !linked && (!q.ex || q.ex === ex?.executionId);
+  useEffect(() => {
+    if (!linked) return;
+    const card = document.getElementById(`interaction-${q.interaction}`);
+    card?.scrollIntoView({ block: "center" }); card?.focus({ preventScroll: true });
+  }, [linked, q.interaction]);
   const send = () => run("Send instruction", () => api<{ delivery: string }>(`/executions/${ex.executionId}/steer`, { instruction: msg.trim() }),
     result => { setMsg(""); changed(); toast(result.delivery === "live" ? "Sent to the running agent" : "Queued for the next attempt", "info"); });
 
@@ -125,23 +153,34 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
           () => api<{ executionId: string }>(`/packages/${blocked.workPackageId}/dispatch`, { planId: blocked.planId, network: blocked.blocked.remedy.network, runnerId: blocked.blocked.remedy.runnerId }),
           next => { setPicked(next.executionId); onChanged(); })}>Run on this machine</Btn>
       </Card>}
+      {linkedGone && <div className="note" role="status">The request this link pointed to is no longer open: it was answered, or the attempt ended.</div>}
       {(detail?.interactions as AgentInteraction[] | undefined)?.map(request =>
-        <InteractionCard key={request.id} request={request} executionId={detail.execution.executionId} reload={changed}
-          canRespond={request.kind === "question" ? detail.interactionPermissions?.reply : detail.interactionPermissions?.approve} />)}
+        <div key={request.id} id={`interaction-${request.id}`} tabIndex={-1} className={request.id === q.interaction ? "linked" : undefined}>
+          <InteractionCard request={request} executionId={detail.execution.executionId} reload={changed}
+            canRespond={request.kind === "question" ? detail.interactionPermissions?.reply : detail.interactionPermissions?.approve} />
+        </div>)}
 
       <div className="grid g-side-l">
         <Card title="Steps" pad={false} extra={<span className="dim">{execs.filter(e => LIVE.includes(e.state)).length} running</span>}>
-          <div className="list-rows flush">{execs.map(e => (
-            <button key={e.executionId} className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} onClick={() => setPicked(e.executionId)}>
-              <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>{repoOf(e.workPackageId) && <span className="chip repo-chip">{repoOf(e.workPackageId)}</span>}
-                <div className="dim">Attempt {e.attempt} · {e.harness}{e.modelTier ? ` · ${e.modelTier.tier} tier${e.modelTier.source === "runner" || e.modelTier.source === "environment" ? ` (${e.modelTier.source} default)` : ""}` : ""} · {ago(e.startedAt)}</div></span>
-              <Badge>{e.state}</Badge>
-            </button>))}
+          <div className="list-rows flush">{groupAttempts(execs).map(({ step, latest: e, earlier }) => (
+            <div key={step} className="step-attempts" role="group" aria-label={`${step} ${title(step)}`}>
+              <button className={`list-row as-btn ${e.executionId === exId ? "active" : ""}`} aria-current={e.executionId === exId ? "true" : undefined} onClick={() => setPicked(e.executionId)}>
+                <span className="grow"><b>{e.workPackageId} {title(e.workPackageId)}</b>{repoOf(e.workPackageId) && <span className="chip repo-chip">{repoOf(e.workPackageId)}</span>}
+                  <div className="dim">Attempt {e.attempt} · {e.harness}{e.modelTier ? ` · ${e.modelTier.tier} tier${e.modelTier.source && !["package", "table"].includes(e.modelTier.source) ? ` (${e.modelTier.source} default)` : ""}` : ""} · {ago(e.startedAt)}</div></span>
+                <Badge>{e.state}</Badge>
+              </button>
+              {earlier.length > 0 && <div className="retries" aria-label={`Earlier attempts of ${step}`}>{earlier.map(r => (
+                <button key={r.executionId} className={`list-row as-btn retry-row ${r.executionId === exId ? "active" : ""}`} aria-current={r.executionId === exId ? "true" : undefined} onClick={() => setPicked(r.executionId)}>
+                  <span className="grow dim">Attempt {r.attempt} · {r.harness} · {ago(r.startedAt)}</span>
+                  <Badge>{r.state}</Badge>
+                </button>))}
+              </div>}
+            </div>))}
           </div>
         </Card>
 
         {!ex ? <Card><Empty>{detail ? "Select a step." : <Loading />}</Empty></Card> : <div className="stack">
-          <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}{repoOf(ex.workPackageId) && <span className="chip repo-chip">{repoOf(ex.workPackageId)}</span>}</>} extra={<span className="row gap dim"><span className={`dot ${connected ? "ok" : ""}`} />{connected ? "Live" : "Offline"}</span>}>
+          <Card title={<>{ex.workPackageId} {title(ex.workPackageId)}{repoOf(ex.workPackageId) && <span className="chip repo-chip">{repoOf(ex.workPackageId)}</span>}</>} extra={<span className="row gap wrap"><StreamIndicator connected={connected} running={!!live} /><Badge>{ex.state}</Badge></span>}>
             <p className="status-line" role="status">{status}</p>
             {ex.error && <div className="errbox" style={{ marginTop: 12, marginBottom: 0 }}>{ex.error}</div>}
             <div className="row gap" style={{ marginTop: 16 }}>
@@ -169,6 +208,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
             <div className="stack" style={{ gap: 8 }}>{checks.map((c: any) => <div key={c.name}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b><div className="dim">{c.detail}</div></div>)}</div>
             <p className="dim" style={{ marginTop: 10 }}>The agent's own claims never decide anything. Only these platform checks do.</p>
           </Card>}
+          <SkillEvidence evidence={ex.skillEvidence} />
           {ex.state === "Succeeded" && detail.evidence?.preview && <BuildPreview key={ex.executionId} executionId={ex.executionId} preview={detail.evidence.preview} />}
 
           <Card><Disclosure summary="Technical details">

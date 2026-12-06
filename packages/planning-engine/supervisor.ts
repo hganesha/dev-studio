@@ -9,6 +9,7 @@ import type { ComponentRegistry } from "../environment-factory/component-registr
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
 import { canonicalCriterion } from "../verification-engine/verify.ts";
 import { DEFAULT_COMPLEXITY } from "./model-tiers.ts";
+import { lockEntry } from "../skills/lock.ts";
 
 /**
  * Pi supervisory intelligence boundary (§3.1): reasoning, planning and adaptation — never durable state.
@@ -116,6 +117,8 @@ export class HeuristicSupervisor implements PiSupervisor {
       const skill = this.registry.skill("workflow." + workflow);
       if (!skill?.verifier || !skill.output || skill.workflow !== workflow) throw new Error(`no implemented verifier for workflow: ${workflow}`);
       const report = skill.output === "report";
+      // wave1-B4: domain skills a workflow composes (review.code for review), locked after the workflow skill
+      const domainSkills = this.registry.listSkills().filter(s => !s.workflow && s.workflows?.includes(workflow));
       if (repo.readOnly && !report) throw new Error(`${repo.name} is read-only; choose review or audit`);
       const checks = { ...sharedChecks, ...byRepository?.[repo.id] };
       if (report && checks.preview) throw new Error(`${repo.name}: a UI preview requires a change-producing workflow`);
@@ -135,7 +138,7 @@ export class HeuristicSupervisor implements PiSupervisor {
       const w = wp("WP-" + String(packages.length + 1).padStart(2, "0"), initiative.id, snapshot.commitSha, repo.id, {
         title: `${workflow} · ${repo.name}`, objective: initiative.objective, role,
         type: report ? "analysis" : workflow === "fix" ? "repair" : workflow === "bootstrap" ? "bootstrap" : "implementation",
-        skills: [skill.id], capabilities: ["git.local", ...checks.services ?? []],
+        skills: [skill.id, ...domainSkills.map(s => s.id)], capabilities: ["git.local", ...checks.services ?? []],
         dependencies: upstream ? [{ package: upstream.metadata.id, kind: "artifact", condition: "integrated" }] : [],
         scope: { writable: report ? [] : ["**"], protected: report ? ["**"] : [] },
         acceptance: [...new Set(["no_scope_violations", ...(verifyCommand ? ["tests_pass"] : []), ...(verifyCommand && ["feature", "fix", "bootstrap"].includes(workflow) ? ["tests_added"] : []), ...(report ? [] : ["no_secrets_added"]), skill.verifier])],
@@ -143,7 +146,7 @@ export class HeuristicSupervisor implements PiSupervisor {
       });
       w.spec.workflow = workflow; w.spec.output = skill.output;
       w.spec.checks = checks;
-      w.spec.skillLock = [ { ...skill, digest: digestOf(skill) } ];
+      w.spec.skillLock = [lockEntry(skill), ...domainSkills.map(s => lockEntry(s))]; // wave1-B3: unchanged for skills without a bundle
       w.spec.repositories[0].snapshotId = snapshot.id;
       const selection = this.selectAgent(w, availability);
       w.spec.execution.preferredHarness = selection.harness;

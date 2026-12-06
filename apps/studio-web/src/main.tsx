@@ -26,7 +26,7 @@ const query = (q: Record<string, string>, drop: string[] = []) => {
 /** Where an old page-level route now lives. Plain strings are known up front; functions look the initiative up first. */
 const LEGACY: Record<string, (q: Record<string, string>) => string | Promise<string>> = {
   launchpad: () => "work",
-  repositories: q => `settings/repositories${query(q)}`,
+  repositories: q => `settings/projects${query(q)}`,
   registry: q => `settings/registry${query(q)}`,
   governance: () => "settings/governance",
   planning: async q => {

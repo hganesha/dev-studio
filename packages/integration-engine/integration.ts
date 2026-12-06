@@ -281,7 +281,7 @@ export class IntegrationEngine {
             }
           } finally { if (check.cleanup) rmSync(check.cleanup, { recursive: true, force: true }); }
         }
-        const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path) : undefined;
+        const target = strategy === "pull-request" ? await this.pullRequests!.target(repo.path, { studioWorkspaceId: this.workspaceOf(batch.initiativeId) }) : undefined;
         delivery = await this.prepareDelivery(batch, scratch, head, base, strategy, branch, target);
         const publishing = items.filter(i => i.wp.spec.publish && (!i.wp.spec.publish.repositories || i.wp.spec.publish.repositories.includes(i.repo.id)));
         delivery.package = await this.preparePackage(publishing.map(i => i.wp.spec.publish!), scratch, publishing.map(i => i.execution.placement));
@@ -311,8 +311,12 @@ export class IntegrationEngine {
       if (delivery.strategy === "pull-request") {
         const target = delivery.pullRequest!;
         const [branch] = delivery.ref!.split("@");
-        const prior = delivered.filter(d => d.strategy === "pull-request" &&
-          d.pullRequest?.owner === target.owner && d.pullRequest?.repository === target.repository).at(-1);
+        // the same GitHub repository: by its numeric ID when both deliveries know it (renames keep it), else by owner and name,
+        // which GitHub compares without case
+        const sameRepository = (pr: NonNullable<DeliveryRecord["pullRequest"]>) => pr.githubRepositoryId && target.githubRepositoryId
+          ? pr.githubRepositoryId === target.githubRepositoryId
+          : pr.owner.toLowerCase() === target.owner.toLowerCase() && pr.repository.toLowerCase() === target.repository.toLowerCase();
+        const prior = delivered.filter(d => d.strategy === "pull-request" && d.pullRequest && sameRepository(d.pullRequest)).at(-1);
         remember({ previousRef: prior?.ref?.split("@")[1] });
         const expected = prior?.ref?.split("@")[1];
         if (batch.groupId && this.pullRequests!.push) {
@@ -377,6 +381,11 @@ export class IntegrationEngine {
   }
 
   /** The repository a batch belongs to, by the name the person registered it under. */
+  /** The Studio workspace of a task: its project's (legacy tasks belong to the default project). */
+  private workspaceOf(initiativeId: string) {
+    const s = this.store.state;
+    return s.projects?.[s.initiatives[initiativeId]?.projectId ?? "default"]?.studioWorkspaceId ?? "default";
+  }
   repositoryName(batch: IntegrationBatch) {
     const s = this.store.state;
     const id = batch.repositoryId ?? this.legacyRepository(batch) ?? batch.destinationRepositoryId ?? "";
@@ -665,6 +674,7 @@ export class IntegrationEngine {
       if (!pr) return;
       if (!this.pullRequests?.rollback) throw new Error("the pull-request publisher cannot undo a delivery");
       const [branch, head] = record.ref!.split("@");
+      // the stored target carries its routing (App binding, personal GitHub account or legacy token), never a credential
       await this.pullRequests.rollback({ target: pr, branch, head, number: pr.number,
         previous: record.undo?.previousRef, created: record.undo?.createdPullRequest });
     }

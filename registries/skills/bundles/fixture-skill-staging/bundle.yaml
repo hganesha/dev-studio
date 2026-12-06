@@ -1,0 +1,14 @@
+# Studio manifest for a skill bundle. SKILL.md and the files listed under references (and approved scripts) are the
+# bundle; this manifest is covered by the bundle digest but is not staged.
+skill: fixture.skill-staging          # canonical dotted ID in registries/skills/skills.yaml
+origin: studio-authored               # bundled | upstream-package | studio-authored
+sourceRevision: devstudio/wave1-b3    # upstream commit or release, or the Studio revision that authored it
+license: Apache-2.0
+references: [references/checklist.md]
+scripts: []                           # approved executables: [{ path, sha256 }]
+bindingPolicy: brief-fallback-allowed # default for new locks; an approver may change it before approval
+bindings:
+  - { harness: claude, integrationId: claude.cli, kind: skill-file, invocation: discovery, requiredTools: [Read] }
+  - { harness: fixture, integrationId: fixture.cli, kind: skill-file, invocation: discovery }
+  - { harness: codex, integrationId: codex.app-server, kind: skill-file, invocation: discovery }
+  - { harness: codex, integrationId: codex.exec, kind: skill-file, invocation: discovery }

@@ -4,6 +4,7 @@ import { resolve, join } from "node:path";
 import { DATA_DIR, checkedGit, ensureDir, git, run } from "../common/fsutil.ts";
 import { newId } from "../common/canonical.ts";
 import type { Repository, RepositorySnapshot } from "../contracts/index.ts";
+import { unlockStaged } from "../skills/stage.ts";
 
 export interface Workspace { workspaceId: string; path: string; repositoryId: string; baseline: string; strategy: "worktree" | "clone" | "snapshot-copy"; owner: string }
 
@@ -50,8 +51,30 @@ export class WorkspaceManager {
     }
   }
 
-  async captureChanges(ws: { path: string }, baseline: string, message?: string, author = "devstudio-agent") {
+  /**
+   * Keeps skill bundles staged into the checkout (packages/skills, B3.4) out of every change: Git ignores them, and the
+   * paths are recorded outside the checkout so captureChanges strips them even if the agent force-adds or commits them.
+   */
+  async excludeStaged(ws: { workspaceId: string; path: string }, paths: string[]) {
+    if (!paths.length) return;
+    const exclude = resolve(ws.path, await checkedGit(ws.path, "rev-parse", "--git-path", "info/exclude"));
+    ensureDir(resolve(exclude, ".."));
+    appendFileSync(exclude, paths.map(p => `\n/${p}/`).join("") + "\n");
+    const file = this.ownerFile(ws.workspaceId);
+    const meta = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...meta, stagedSkills: [...new Set([...(meta.stagedSkills ?? []), ...paths])] }));
+  }
+
+  /** Checkout-relative paths of the skill bundles staged into a workspace. */
+  stagedPaths(workspaceId?: string): string[] {
+    if (!workspaceId || !this.owned(workspaceId)) return [];
+    return JSON.parse(readFileSync(this.ownerFile(workspaceId), "utf8")).stagedSkills ?? [];
+  }
+
+  async captureChanges(ws: { path: string; workspaceId?: string }, baseline: string, message?: string, author = "devstudio-agent") {
     await checkedGit(ws.path, ...STAGE_ALL);
+    const staged = this.stagedPaths(ws.workspaceId);
+    if (staged.length) await checkedGit(ws.path, "rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", ...staged);
     const internal = await git(ws.path, "diff", "--cached", "--quiet", baseline, "--", ".devstudio");
     if (internal.code) throw new Error("workspace contains staged platform-private state");
     const result = await git(ws.path, "diff", "--cached", "--binary", baseline);
@@ -81,6 +104,7 @@ export class WorkspaceManager {
   async cleanup(workspaceId: string, repoPath?: string): Promise<boolean> {
     if (!this.owned(workspaceId)) return false; // never remove resources we do not own
     const meta = JSON.parse(readFileSync(this.ownerFile(workspaceId), "utf8"));
+    for (const rel of meta.stagedSkills ?? []) unlockStaged(meta.path, rel); // staged skills are read-only
     if (meta.strategy === "worktree" && repoPath) { await git(repoPath, "worktree", "remove", "--force", meta.path); await git(repoPath, "worktree", "prune"); }
     if (existsSync(meta.path)) rmSync(meta.path, { recursive: true, force: true });
     rmSync(`${meta.path}.members`, { recursive: true, force: true }); // per-repository results of a shared workspace

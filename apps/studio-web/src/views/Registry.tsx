@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { ago, Badge, Btn, Card, Disclosure, Field, KV, LinkBtn, Page, plural, Segmented, Table, Tabs } from "../ui";
 import { ScannerCatalog } from "./ScannerCatalog";
+import { SkillCatalog } from "./SkillCatalog";
 
 /** The only moves the registry allows from each stage; the registry rejects anything else. */
 const NEXT: Record<string, string[]> = { proposed: ["validated", "retired"], validated: ["certified", "retired"], certified: ["active", "deprecated"], active: ["deprecated"], deprecated: ["retired", "active"], retired: [] };
@@ -15,19 +16,18 @@ const MEANING: Record<string, string> = {
 const ACTION = (from: string, to: string) => to === "validated" ? "Mark validated" : to === "certified" ? "Certify" : to === "active" ? (from === "deprecated" ? "Reactivate" : "Activate") : to === "deprecated" ? "Deprecate" : "Retire";
 
 export function Registry({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
-  const tab = q.tab === "scanners" ? "scanners" : "components";
+  const tab = q.tab === "scanners" || q.tab === "skills" ? q.tab : "components";
   return (
     <Page title="Environment Registry" subtitle="The tools, services and skills an environment can be built from, and who approved them.">
-      <Tabs value={tab} onChange={value => go(value === "scanners" ? "registry?tab=scanners" : "registry")}
-        tabs={[{ id: "components", label: "Components & skills" }, { id: "scanners", label: "Scanners" }]} />
-      {tab === "scanners" ? <ScannerCatalog key={`${q.repo ?? ""}/${q.rkp ?? ""}`} query={q} go={go} /> : <EnvironmentComponents />}
+      <Tabs value={tab} onChange={value => go(value === "components" ? "registry" : `registry?tab=${value}`)}
+        tabs={[{ id: "components", label: "Components" }, { id: "skills", label: "Skills" }, { id: "scanners", label: "Scanners" }]} />
+      {tab === "scanners" ? <ScannerCatalog key={`${q.repo ?? ""}/${q.rkp ?? ""}`} query={q} go={go} /> : tab === "skills" ? <SkillCatalog /> : <EnvironmentComponents />}
     </Page>
   );
 }
 
 function EnvironmentComponents() {
   const [d, , reload] = useApi<any>("/registry/components");
-  const [skills] = useApi<any[]>("/registry/skills");
   const [filter, setFilter] = useState("");
   const [cat, setCat] = useState("all");
   const [stage, setStage] = useState("all");
@@ -89,12 +89,6 @@ function EnvironmentComponents() {
               <div className="sub">{typeof a.actor === "string" ? a.actor : `${a.actor?.type}:${a.actor?.identity}`}{a.at ? ` · ${ago(a.at)}` : ""}</div>
             </div>)}
           </Disclosure>
-            <Disclosure summary={`Skills (${skills?.length ?? 0})`}>
-              {(skills ?? []).map((s) => <div key={s.id ?? s.metadata?.id} style={{ marginBottom: 8 }}>
-                <span className="mono">{s.id ?? s.metadata?.id}</span>
-                <div className="sub">{(s.requires ?? s.capabilities ?? s.spec?.requires ?? []).map((x: any) => typeof x === "string" ? x : x.capability).join(", ") || "needs nothing extra"}</div>
-              </div>)}
-            </Disclosure>
           </Card>
         </div>
       </div>

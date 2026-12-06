@@ -22,7 +22,9 @@ import { LeaseManager } from "../../../packages/execution-runtime/lease-manager.
 import { WorkspaceManager } from "../../../packages/workspace-manager/workspace.ts";
 import { WorkflowEngine } from "../../../packages/workflow-runtime/engine.ts";
 import { createTreeVerifier } from "../../../packages/verification-engine/runtime.ts";
+import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
 import { DesktopGitHubPublisher, PersonalGitHub } from "../../../packages/integration-engine/personal-github.ts";
+import { createGitHubService, GitHubAppPublisher, RoutingPublisher, type GitRunner } from "../../../packages/github-app/index.ts";
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -34,6 +36,7 @@ import { RkpCompiler, usesRkpModels, validateRkpOptions } from "../../../package
 import { branchName, browseLocalFolders, sourceOptions, taskSelections } from "../../../packages/repository-intelligence/selection.ts";
 import { probeHarnessIntegrations } from "../../../packages/runner-transport/integration-probes.ts";
 import { createHarnessRegistry, integrationChoice, resolveHarnessAdapter } from "../../../adapters/harness-common/registry.ts";
+import { keepLockedBundles } from "../../../packages/skills/lock.ts";
 import { NativeRuntimeAdapter } from "../../../adapters/runtime-native/index.ts";
 import { DockerRuntimeAdapter } from "../../../adapters/runtime-docker/index.ts";
 import { RunnerJobs } from "../../../packages/runner-transport/jobs.ts";
@@ -44,6 +47,8 @@ import { SecretStore, defaultSecretsKeyFile, type SecretKind } from "../../../pa
 import { tokenVariable } from "../../../packages/integration-engine/registry.ts";
 import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
+import { createScopeService } from "./scope.ts";
+import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
@@ -56,7 +61,9 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   /** Desktop hosts may supply the profile key directly from their OS credential store. */
   secretsKey?: Buffer;
   /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
-  secretKinds?: Record<string, SecretKind> } = {}) {
+  secretKinds?: Record<string, SecretKind>;
+  /** wave1-B5: GitHub's REST API and git by default; tests pass fixture HTTP and Git transports (no live GitHub) */
+  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number } } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -68,6 +75,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"));
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
+  // Studio workspaces, projects and scoped settings (wave 1, B2)
+  const scope = createScopeService({ store, ledger, prompts });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -141,7 +150,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const supervisor = new HeuristicSupervisor(registry);
   const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
-  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts });
+  const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+    scopedTiers: id => scope.tierTableFor(id) });
   const personal = new PersonalGitHub();
   const githubSelection = () => {
     const account = store.state.settings?.personalGitHubAccount;
@@ -156,7 +166,16 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     store.mutate(s => { if (selected) s.settings.personalGitHubAccount = selected; else delete s.settings.personalGitHubAccount; });
     return githubSettings();
   }
-  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, new DesktopGitHubPublisher(githubSelection, personal), undefined,
+  // wave1-B5: GitHub App connections and bindings. A bound repository delivers through the App with short-lived installation
+  // credentials. Any other GitHub repository uses the selected personal GitHub CLI account on a desktop controller, else
+  // "Legacy token delivery" with DEVSTUDIO_GITHUB_TOKEN; neither reaches a repository the App manages.
+  const github = createGitHubService({ store, ledger, secrets, dataDir, registerRepository: (path, name, projectId) => registerRepository(path, name, { projectId }),
+    projectWorkspace: id => store.state.projects[id]?.studioWorkspaceId, workspaceExists: id => !!store.state.studioWorkspaces[id],
+    fetcher: opts.github?.fetcher, git: opts.github?.git, now: opts.github?.now });
+  const tokenPublisher = new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN, opts.github?.fetcher, opts.github?.git);
+  const pullRequests = new RoutingPublisher(new GitHubAppPublisher(github, store, ledger, dataDir),
+    new DesktopGitHubPublisher(githubSelection, personal, tokenPublisher), github, () => store.state.repositories);
+  const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, pullRequests, undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
   const environments = createEnvironmentService({ store, ledger, secrets, runnerInventory, isLocalRunner: id => localIds.has(id) });
@@ -192,16 +211,18 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   // ───────── repository service ─────────
-  async function registerRepository(path: string, name?: string, flags: { readOnly?: boolean; restricted?: boolean } = {}): Promise<Repository> {
+  async function registerRepository(path: string, name?: string, { projectId, ...flags }: { readOnly?: boolean; restricted?: boolean; projectId?: string } = {}): Promise<Repository> {
+    if (projectId !== undefined) scope.project(projectId); // a repository added from a project joins it
     if (!existsSync(path)) throw new Error(`path not found: ${resolve(path)}`);
     const abs = realpathSync(path);
     if (!statSync(abs).isDirectory()) throw new Error("attach a repository or directory");
     const existing = Object.values(store.state.repositories).find((r) => r.path === abs);
-    if (existing) return existing;
+    if (existing) { if (projectId) scope.adoptRepository(existing.id, projectId); return existing; }
     const top = await git(abs, "rev-parse", "--show-toplevel");
     const isGit = top.code === 0 && realpathSync(top.stdout.trim()) === abs;
     const repo: Repository = { id: newId("REPO"), name: name ?? basename(abs), path: abs, kind: isGit ? "git" : "directory", registeredAt: nowIso(), ...flags };
     store.mutate((s) => { s.repositories[repo.id] = repo; });
+    scope.adoptRepository(repo.id, projectId);
     ledger.emitEvent({ eventType: "repository.registered", initiativeId: "-", payload: { repositoryId: repo.id, path: abs, kind: repo.kind } });
     return repo;
   }
@@ -246,12 +267,13 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
 
   // ───────── planning ─────────
   async function createInitiative(title: string, objective: string, repositoryIds: string[], workflow?: Workflow, checks?: WorkflowChecks,
-      rkpOptions?: RkpOptions, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean) {
+      rkpOptions?: RkpOptions | null, requestedSources?: unknown, requestedTarget?: unknown, decompose?: boolean, requestedProject?: unknown, creator?: Identity) {
     if (!title?.trim() || !objective?.trim() || !repositoryIds?.length || repositoryIds.some(id => !store.state.repositories[id])) throw new Error("title, objective and registered repository IDs required");
     if (workflow && !WORKFLOWS.includes(workflow)) throw new Error("unknown workflow");
     if (decompose !== undefined && typeof decompose !== "boolean") throw new Error("decompose must be true or false");
     validateChecks(checks);
-    const rkp = validateRkpOptions(rkpOptions);
+    // `null` is an explicit "do not study the code", which a project default cannot turn back on
+    const rkp = rkpOptions === null ? null : validateRkpOptions(rkpOptions);
     const { sources, target } = taskSelections(requestedSources, requestedTarget, repositoryIds);
     if (rkp && (workflow === "bootstrap" || workflow === "demo")) throw new Error("RKP analysis requires a brownfield workflow");
     if (workflow === "demo" && (Object.keys(sources ?? {}).length || target)) throw new Error("the conformance demo uses its fixture source and destination");
@@ -260,8 +282,13 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     if ([...Object.keys(checks?.byRepository ?? {}), ...checks?.migrationOrder ?? []].some(id => !requested.has(id))) {
       throw new Error("verification inputs must reference repositories in this initiative");
     }
-    const ini = { id: newId("INIT"), title, objective, workflow, checks, rkp, sources, target, ...decompose ? { decompose } : {},
-      repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const };
+    const projectId = scope.projectForTask(repositoryIds, requestedProject, id => canSee(creator, scope.scopesOf.project(id)));
+    const choices = { projectId, repositoryIds: [...new Set(repositoryIds)] };
+    scope.assertTaskChoice(choices, "decompose", decompose);
+    scope.assertTaskChoice(choices, "rkp", rkp);
+    // an explicit choice (either way) is kept so it wins over the project's default; left out, the task inherits it
+    const ini: Initiative = { id: newId("INIT"), title, objective, workflow, checks, ...rkp !== undefined && { rkp }, sources, target, ...decompose !== undefined ? { decompose } : {},
+      repositoryIds: [...new Set(repositoryIds)], createdAt: nowIso(), status: "draft" as const, projectId };
     store.mutate((s) => { s.initiatives[ini.id] = ini; });
     return ini;
   }
@@ -272,6 +299,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
       const repo = store.state.repositories[rid];
       const profile = store.state.profiles[rid] ?? (await inspectRepository(rid));
       const selected = ini.sources?.[rid];
+      // wave1-B5: a bound repository is fetched from GitHub through the App first, so the plan pins the commit GitHub has
+      if (github.bindingFor(rid)) await github.fetchSource(rid, selected?.branch, scope.workspaceOfTask(ini));
       const snapshot = await snapshotRepository(rid, false, selected?.branch);
       if (selected?.folder && (await checkedGit(snapshot.sourcePath!, "cat-file", "-t", snapshot.commitSha + ":" + selected.folder)) !== "tree") {
         throw new Error(`${repo.name}: source folder is not a directory in the selected snapshot`);
@@ -286,9 +315,14 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
    * active revision (docs/prompt-plan.md §4.5); the plan records it, so plans made with different variants can be compared.
    */
   async function planInitiative(initiativeId: string, by?: string, opts: { planningVariant?: string } = {}) {
-    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
-    const variant = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
-    if (variant && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
+    const stored = store.state.initiatives[initiativeId]; if (!stored) throw new Error("unknown initiative");
+    const ini = scopedInitiative(stored);
+    const explicit = typeof opts.planningVariant === "string" && opts.planningVariant.trim() ? opts.planningVariant.trim() : undefined;
+    if (explicit && !ini.decompose) throw new Error("a planning prompt variant only applies when the request is broken into steps");
+    if (explicit) scope.assertTaskChoice({ initiativeId }, "planningVariant", explicit);
+    // no explicit variant: the repository's, project's or workspace's default, if one is set (else the active revision)
+    const inherited = !explicit && ini.decompose ? scope.value({ initiativeId }, "planningVariant").value ?? undefined : undefined;
+    const variant = explicit ?? inherited;
     const planning = variant ? { prompt: prompts.pick("planning.decompose", variant), variant } : undefined;
     const repos = await planningRepositories(ini);
     const proposed = await (ini.decompose ? decomposer : supervisor).plan({ initiative: ini, repos, availability: await harnessAvailability(), planning });
@@ -322,7 +356,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
         }
       }
     }
-    return publishPlan(ini, proposed);
+    return publishPlan(stored, proposed); // the stored task (the plan id and status land on it), not the copy with inherited settings
   }
 
   /**
@@ -331,7 +365,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
    * changes. `harness` limits the planner to that agent; otherwise it picks as it does for a real plan.
    */
   async function trialPlanning(initiativeId: string, prompt: ResolvedPrompt, harness?: string) {
-    const ini = store.state.initiatives[initiativeId]; if (!ini) throw new Error("unknown initiative");
+    const stored = store.state.initiatives[initiativeId]; if (!stored) throw new Error("unknown initiative");
+    const ini = scopedInitiative(stored);
     const repos = await planningRepositories(ini);
     const availability = await harnessAvailability();
     if (harness) {
@@ -347,10 +382,29 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     return (await decomposer.planningInput({ initiative: ini, repos: await planningRepositories(ini), availability: {} as Record<HarnessId, HarnessCapabilities> })).planningInput;
   }
 
-  /** The task-brief revision a dispatch uses when a named variant is chosen (docs/prompt-plan.md §4.5). */
-  function briefChoice(variant: unknown) {
-    if (typeof variant !== "string" || !variant.trim()) return undefined;
+  /**
+   * The task-brief revision a dispatch uses when a named variant is chosen (docs/prompt-plan.md §4.5). With no explicit
+   * choice, the variant the plan's task inherits from its repository, project or workspace, if any.
+   */
+  function briefChoice(variant: unknown, planId?: unknown) {
+    const initiativeId = typeof planId === "string" ? store.state.plans[planId]?.initiativeId : undefined;
+    if (typeof variant !== "string" || !variant.trim()) {
+      const inherited = initiativeId ? scope.value({ initiativeId }, "briefVariant").value : undefined;
+      return inherited ? { revision: prompts.pick("dispatch.task-brief", inherited).revision, variant: inherited } : undefined;
+    }
+    if (initiativeId) scope.assertTaskChoice({ initiativeId }, "briefVariant", variant.trim());
     return { revision: prompts.pick("dispatch.task-brief", variant.trim()).revision, variant: variant.trim() };
+  }
+
+  /**
+   * A task with the settings it inherits filled in (decomposition and repository study), for planning. Only what the task
+   * left out is inherited; the stored task keeps exactly what the person chose.
+   */
+  function scopedInitiative(ini: Initiative): Initiative {
+    const decompose = scope.value({ initiativeId: ini.id }, "decompose").value === true;
+    const rkp = ini.workflow === "bootstrap" || ini.workflow === "demo" ? undefined : scope.value({ initiativeId: ini.id }, "rkp").value ?? undefined;
+    const { decompose: _d, rkp: _r, ...rest } = ini;
+    return { ...rest, ...decompose && { decompose }, ...rkp && { rkp } };
   }
 
   function publishPlan(ini: Initiative, proposed: Parameters<typeof finalizePlan>[0], by?: string) {
@@ -463,6 +517,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     const digest = approvedPlanDigest({ ...plan, executionTarget: target });
     if (plan.approvedDigest === digest && plan.approved) return plan;
     if (plan.approvedDigest && plan.approvedDigest !== digest) throw new Error("plan changed after approval; create a new revision");
+    const missingBundles = keepLockedBundles(plan.packages, artifacts); // wave1-B3: approved bundles stay stageable by digest
+    if (missingBundles.length) throw new Error(`cannot approve: ${missingBundles.join("; ")}. Plan again to lock the current bundles.`);
     store.mutate(s => { if (target) plan.executionTarget = target; plan.approved = true; plan.approvedBy = by; plan.approvedDigest = digest;
       if (s.initiatives[plan.initiativeId].planId === planId) s.initiatives[plan.initiativeId].status = "approved"; });
     ledger.emitEvent({ eventType: "plan.approved", initiativeId: plan.initiativeId, actor: { type: "human", identity: by }, payload: { planId, revision: plan.revision, digest, ...(target && { executionTarget: target }) } });
@@ -494,13 +550,14 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   function setModelTiers(raw: unknown, by = "studio-user") {
     const table = raw === null ? {} : validateTierTable(raw);
     store.mutate(s => { s.settings = { ...s.settings, modelTiers: table }; });
+    scope.touchInstallation(by);
     ledger.emitEvent({ eventType: "settings.model_tiers.updated", initiativeId: "-", actor: { type: "human", identity: by }, payload: { harnesses: Object.keys(table) } });
     return modelTiers();
   }
   /** What each step's agent would run with on its planned harness, for the plan view. */
   function plannedTiers(planId: string) {
     const plan = store.state.plans[planId]; if (!plan) throw new Error("unknown plan");
-    const table = effectiveTierTable(store.state.settings?.modelTiers);
+    const table = effectiveTierTable(scope.tierTableFor(plan.initiativeId)?.table ?? store.state.settings?.modelTiers);
     return Object.fromEntries(plan.packages.map(w => [w.metadata.id, { harness: w.spec.execution.preferredHarness,
       ...resolveTier(table, w.spec.execution.preferredHarness, w.spec.complexity?.level ?? "medium", { model: w.spec.execution.model, effort: w.spec.execution.effort }) }]));
   }
@@ -655,7 +712,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => clearInterval(hb), githubSettings, selectGitHub,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),

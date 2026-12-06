@@ -1,14 +1,14 @@
 import type { RunEnvironment, RunnerRegistration } from "../../../packages/contracts/index.ts";
 import type { OperationalStore } from "../../../packages/persistence/store.ts";
 import type { EventLedger } from "../../../packages/evidence-ledger/ledger.ts";
-import { type SecretScope, type SecretStore } from "../../../packages/persistence/secrets.ts";
+import { kindAllows, type SecretScope, type SecretStore } from "../../../packages/persistence/secrets.ts";
 import { ENVIRONMENT_RUNTIMES, checkEnvironment } from "../../../packages/environment-factory/run-environments.ts";
 import { TIER_SUPPORT, validateTierLayer } from "../../../packages/planning-engine/model-tiers.ts";
 import { nowIso } from "../../../packages/common/canonical.ts";
 
 /** Who may change secrets: a signed-in person. A runner identity, or a server with no sign-in configured, may not. */
 export interface Actor { id: string; role: string }
-function person(actor: Actor | undefined): string {
+export function person(actor: Actor | undefined): string {
   if (!actor) throw Object.assign(new Error("Secrets can only be changed by a signed-in person. Start the server with DEVSTUDIO_AUTH_FILE and sign in."), { status: 403 });
   if (actor.role === "runner") throw Object.assign(new Error("A runner cannot change secrets"), { status: 403 });
   return actor.id;
@@ -30,7 +30,9 @@ export function createEnvironmentService(d: { store: OperationalStore; ledger: E
     if (kind === "runner" && typeof id === "string" && d.store.state.runners[id] && !d.store.state.runners[id].declaredOnly) return { kind, id };
     throw Object.assign(new Error(kind === "runner" ? "Unknown runner" : "Unknown environment"), { status: 404 });
   };
-  const secretsOf = (scope: SecretScope) => Object.entries(d.secrets.kinds).map(([name, kind]) => {
+  // only the kinds an environment or runner may own (a GitHub App's key belongs to its connection, in Settings → Connections)
+  const ownable = () => Object.entries(d.secrets.kinds).filter(([, kind]) => kindAllows(kind, "environment") || kindAllows(kind, "runner"));
+  const secretsOf = (scope: SecretScope) => ownable().filter(([, kind]) => kindAllows(kind, scope.kind)).map(([name, kind]) => {
     const info = d.secrets.list(scope).find(s => s.name === name);
     return { name, label: kind.label, set: Boolean(info), ...(info && { updatedAt: info.updatedAt, updatedBy: info.updatedBy }) };
   });
@@ -44,7 +46,7 @@ export function createEnvironmentService(d: { store: OperationalStore; ledger: E
       environments: environments().map(e => ({ ...e, modelTiers: e.modelTiers ?? {}, secrets: secretsOf({ kind: "environment", id: e.id }) })),
       runners,
       runtimes: ENVIRONMENT_RUNTIMES,
-      secretNames: Object.entries(d.secrets.kinds).map(([name, s]) => ({ name, label: s.label, use: s.use, reach: s.reach ?? "controller" })),
+      secretNames: ownable().map(([name, s]) => ({ name, label: s.label, use: s.use, reach: s.reach ?? "controller" })),
       tierSupport: TIER_SUPPORT,
     };
   }
