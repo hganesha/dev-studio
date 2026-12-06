@@ -35,10 +35,49 @@ function definition(id: ToolDefinition["id"], description: string, selector: str
     schemaDigest: digestOf({ inputSchema, outputSchema }) });
 }
 
+// wave3-B2: request tools, a pure contract check and one connection-backed read. Inputs are bounded by their schemas.
+const bounded = (maxLength: number, minLength = 1) => ({ type: "string", minLength, maxLength });
+const idempotencyKey = { type: "string", pattern: "^[A-Za-z0-9._:-]{1,64}$", minLength: 1, maxLength: 64,
+  description: "Your own key for this request. Send the same key again to get the first outcome instead of a second request." };
+const requestOutput = objectSchema({ requestId: text, kind: { enum: ["blocker", "expansion", "decision", "feedback"] },
+  outcome: { enum: ["accepted", "pending", "refused", "duplicate"] }, firstOutcome: { enum: ["accepted", "pending", "refused"] }, reason: text,
+  record: { type: "object" } }, ["requestId", "kind", "outcome", "record"]);
+const checkState = { enum: ["queued", "running", "waiting", "passed", "failed", "cancelled", "skipped", "neutral", "timed-out", "action-required", "stale"] };
+export const ciResultsSchema = immutable(objectSchema({
+  repository: text, pullRequest: { type: "integer", minimum: 1 }, headSha: text,
+  state: { enum: ["none", "pending", "passing", "failing", "needs-action"] },
+  total: { type: "integer", minimum: 0 }, failing: texts, waitingOn: texts,
+  checks: { type: "array", items: objectSchema({ name: text, producer: text, state: checkState, url: text, excerpt: text }, ["name", "state"]) },
+  reviews: objectSchema({ approved: { type: "integer", minimum: 0 }, changesRequested: { type: "integer", minimum: 0 } }, ["approved", "changesRequested"]),
+  connection: objectSchema({ id: text, origin: text }, ["id", "origin"]),
+}, ["repository", "pullRequest", "headSha", "state", "total", "failing", "waitingOn", "checks", "reviews", "connection"]));
+
+function tool(id: ToolDefinition["id"], effect: ToolDefinition["effect"], description: string, inputSchema: Record<string, unknown>,
+    outputSchema: Record<string, unknown>): ToolDefinition {
+  return immutable({ id, mcpName: id, version: 1, description, effect, inputSchema, outputSchema, schemaDigest: digestOf({ inputSchema, outputSchema }) });
+}
+
 export const TOOL_REGISTRY = immutable({
   "package.get_spec": definition("package.get_spec", "Read the approved task specification for this package or a direct dependency. Defaults to the current package.", "packageId", packageSchema),
   "contract.get_schema": definition("contract.get_schema", "Read a contract approved for this package. Omit contract for the current package's default schema.", "contract",
     objectSchema({ contract: text, schemas: { type: "array", items: objectSchema({ name: text, schema: { type: "object" } }, ["name", "schema"]) } }, ["contract", "schemas"])),
+  // wave3-B2
+  "package.report_blocker": tool("package.report_blocker", "request", "Tell the people on this task that something blocks this step. Studio records it and shows it to them; it grants nothing.",
+    objectSchema({ summary: bounded(300), detail: bounded(2000, 0), idempotencyKey }, ["summary", "idempotencyKey"]), requestOutput),
+  "environment.request_expansion": tool("environment.request_expansion", "request", "Ask for a capability this step's environment lacks, such as runtime.python. Studio applies its environment policy: a change it can make live gives the environment its next revision; anything else needs a new plan.",
+    objectSchema({ capability: { type: "string", pattern: "^[a-z][a-z0-9.-]{0,79}$" }, reason: bounded(300), idempotencyKey }, ["capability", "reason", "idempotencyKey"]), requestOutput),
+  "decision.record": tool("decision.record", "request", "Record a decision you made or propose, for a person to review. It is a proposal, never an approval.",
+    objectSchema({ title: bounded(200), choice: bounded(500), rationale: bounded(2000, 0), alternatives: { type: "array", maxItems: 5, items: bounded(200) }, idempotencyKey },
+      ["title", "choice", "idempotencyKey"]), requestOutput),
+  "feedback.submit": tool("feedback.submit", "request", "Send feedback about the brief, the tools or the environment of this step.",
+    objectSchema({ category: { enum: ["brief", "tools", "environment", "other"] }, message: bounded(2000), idempotencyKey }, ["category", "message", "idempotencyKey"]), requestOutput),
+  "contract.validate": tool("contract.validate", "read", "Check a value against a contract approved for this package, without changing anything. Omit contract for the current package's default schema.",
+    objectSchema({ contract: { type: "string", minLength: 1, maxLength: 256 }, value: {} }, ["value"]),
+    objectSchema({ contract: text, valid: { type: "boolean" }, errors: { type: "array", maxItems: 20, items: objectSchema({ path: text, message: text }, ["path", "message"]) } },
+      ["contract", "valid", "errors"])),
+  "ci.get_results": tool("ci.get_results", "read", "Read the CI results GitHub reported for this step's own pull request at its current head, through the project's approved GitHub connection.",
+    objectSchema({ repository: { type: "string", minLength: 1, maxLength: 200 }, pullRequest: { type: "integer", minimum: 1 }, headSha: { type: "string", pattern: "^[0-9a-f]{40}$" } }),
+    ciResultsSchema),
 });
 
 export function toolGrant(id: keyof typeof TOOL_REGISTRY) {

@@ -53,6 +53,7 @@ import { createScopeService } from "./scope.ts";
 import { HARNESS_IDS } from "./harness-integrations.ts"; // wave2-B3
 import { createModelConnectionService } from "./model-connections.ts"; // wave2-B2
 import { createPlannerRouteService } from "./planner-route.ts"; // wave3-B3
+import { createToolConnectionService } from "./tool-connections.ts"; // wave3-B2
 import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
@@ -89,6 +90,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
   // wave2-B2: model connections (keys in the secret store) and execution profiles
   const models = createModelConnectionService({ store, ledger, secrets, scope, fetcher: opts.modelFetcher });
+  const toolConnections = createToolConnectionService({ store, ledger }); // wave3-B2
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -747,7 +749,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); }, githubSettings, selectGitHub, githubCi,
     plannerRoutes, // wave3-B3
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,

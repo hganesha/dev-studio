@@ -163,6 +163,12 @@ function scopeChecks(p: Platform): ScopeChecks {
           const view = payload as { connections?: { studioWorkspaceId: string }[] };
           return Array.isArray(view.connections) ? { ...view, connections: view.connections.filter(c => visible(of.workspace(c.studioWorkspaceId))) } : payload;
         }
+        // wave3-B2: tool connections, and the repositories an admin could approve, follow their Studio workspace
+        case "/api/tool-connections": {
+          const view = payload as { connections?: { studioWorkspaceId: string }[]; sources?: { resources: { studioWorkspaceId: string }[] }[] };
+          return { ...view, ...(Array.isArray(view.connections) && { connections: view.connections.filter(c => visible(of.workspace(c.studioWorkspaceId))) }),
+            ...(Array.isArray(view.sources) && { sources: view.sources.map(s => ({ ...s, resources: s.resources.filter(r => visible(of.workspace(r.studioWorkspaceId))) })) }) };
+        }
         default: return payload;
       }
     },

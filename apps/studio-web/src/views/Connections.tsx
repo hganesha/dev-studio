@@ -4,6 +4,7 @@ import { useAction, useApi } from "../hooks";
 import { ago, Badge, Btn, Card, Disclosure, Empty, Field, KV, Page, plural, Table } from "../ui";
 import type { GitHubAppConnection, GitHubInstallationRecord, RepositoryBinding } from "../../../../packages/contracts/index.ts";
 import { ModelProviders } from "./ModelProviders"; // wave2-B2
+import { ToolConnections } from "./ToolConnections"; // wave3-B2
 
 /** What GET /api/github/connections returns. Never a key, a webhook secret or a token: only whether each secret is set. */
 export interface ConnectionsView {
@@ -49,6 +50,7 @@ export function Connections() {
         </Disclosure>}
       </div>}
       <ModelProviders /> {/* wave2-B2 */}
+      <ToolConnections /> {/* wave3-B2 */}
     </Page>
   );
 }

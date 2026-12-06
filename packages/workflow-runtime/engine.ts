@@ -1,6 +1,7 @@
 import { attachClaudeTools } from "../../adapters/harness-claude/index.ts"; // wave2-A
 import { compileToolManifest } from "../studio-tools/registry.ts";
 import { openStudioTools } from "../studio-tools/broker.ts";
+import { connectionBlockers, reconcileToolRequests, type ToolRequestServices } from "../studio-tools/handlers.ts"; // wave3-B2
 import { CodexSkillBindings } from "../../adapters/harness-codex/bindings.ts"; // wave2-A
 import { supportsCodexBindings } from "../skills/discovery.ts"; // wave2-A
 import { credentialGuard, launchSecrets, MODEL_BROKER_INTEGRATIONS, protectLaunchValues } from "../../adapters/harness-common/credentials.ts";
@@ -83,6 +84,7 @@ export class WorkflowEngine {
   private live = new Map<string, Live>();
   // wave3-B4: each running attempt's open permission requests and when they expire (epoch ms); the ledger keeps expiresAt too
   private approvalClocks = new Map<string, Map<string, { expiresAt: number; settling?: boolean }>>();
+  private requestedExpansions = new Set<string>(); // wave3-B2: expansion requests from a tool, still in the policy
   constructor(private d: EngineDeps) {}
 
   // ───────── state helpers ─────────
@@ -536,6 +538,13 @@ export class WorkflowEngine {
       await this.fail(ex, plan, manifest.blockedReasons.join("; "), "Blocked");
       return;
     }
+    // wave3-B2: a required connection-backed tool blocks here too when the project has no active approved connection for it
+    const unconnected = connectionBlockers(this.d.store.state, plan, manifest);
+    if (unconnected.length) {
+      this.d.store.mutate(() => { ex.blocked = { reasons: unconnected }; });
+      await this.fail(ex, plan, unconnected.join("; "), "Blocked");
+      return;
+    }
     if (skills) {
       skills = SkillAttempt.for(wp, ex.harness, integration.id, this.d.artifacts)!;
       skills.harnessVersion = integration.binaryVersion;
@@ -628,6 +637,7 @@ export class WorkflowEngine {
     // wave2-A: the private server configuration is local launch state, outside the hydrated context.
     if (manifest.tools.length) {
       const channel = live.toolChannel = await openStudioTools({ manifest, plan, execution: ex, lease, leases: this.d.leases,
+        requests: this.toolRequests(ex, ws.path, live), // wave3-B2
         artifacts: this.d.artifacts, knownSecrets: () => launchSecrets(runtime), isActive: () => this.live.get(ex.executionId) === live && !live.cancelled &&
           this.d.store.state.plans[plan.id] === plan && this.d.store.state.executions[ex.executionId] === ex &&
           ["Provisioning", "Running"].includes(ex.state),
@@ -1052,6 +1062,44 @@ export class WorkflowEngine {
     } catch (err: any) { this.emit("environment.expansion.failed", ex, { error: err.message }); }
   }
 
+  // wave3-B2: what Studio's request tools may do for one attempt (packages/studio-tools/handlers.ts). An expansion request goes
+  // through the same policy as the fixture's expansion event: a change the policy can make live gives the environment its next
+  // revision and the run continues; anything else becomes a plan change, for a new plan revision and a new attempt.
+  private toolRequests(ex: ExecutionAttempt, wsPath: string, live: Live): ToolRequestServices {
+    const planChange = "This needs the capability in a new plan revision, and a new attempt runs with it.";
+    return { store: this.d.store, inFlight: id => this.requestedExpansions.has(id),
+      expand: record => {
+        if (live.runtimeAdapter instanceof PullRuntimeAdapter) return { outcome: "pending", resolution: "plan-change", reason: `A pull runner cannot change a running environment. ${planChange}` };
+        if (live.envRequest?.workPackage?.spec.output === "report") return { outcome: "refused", resolution: "denied", reason: "A read-only review cannot widen its environment." };
+        const env = this.d.store.state.environments[ex.environmentId ?? ""];
+        if (!env || !live.envRequest) return { outcome: "refused", resolution: "denied", reason: "This attempt has no active environment." };
+        this.requestedExpansions.add(record.id);
+        const settle = (outcome: "accepted" | "pending" | "refused", expansion: Partial<NonNullable<typeof record.expansion>>, reason?: string) =>
+          this.d.store.mutate(() => {
+            record.outcome = outcome;
+            record.expansion = { ...record.expansion!, ...expansion };
+            if (reason) record.reason = reason.slice(0, 500); else delete record.reason;
+            record.updatedAt = nowIso();
+          });
+        void this.expand(ex.executionId, { executionId: ex.executionId, environmentRevision: env.revision, operation: "environment.expand",
+          requirement: { capability: record.expansion!.capability, reason: `${record.summary} (request ${record.id})` } })
+          .then(out => {
+            const replan = out.decision === "approval-required" || out.steps.some(s => s.step === "apply" && !s.ok);
+            if (out.decision === "applied") {
+              settle("accepted", { resolution: "applied", environmentRevision: out.newRevision, steps: out.steps });
+              writeFileSync(join(wsPath, ".devstudio", "expansion-granted"), JSON.stringify({ decision: out.decision, newRevision: out.newRevision, steps: out.steps }));
+            } else if (replan) settle("pending", { resolution: "plan-change", steps: out.steps }, `${out.decision === "approval-required" ? "Environment policy needs a person's approval." : "The running environment cannot add it in place."} ${planChange}`);
+            else settle("refused", { resolution: "denied", steps: out.steps }, out.steps.filter(s => !s.ok).map(s => s.detail).join("; ") || "Environment policy refused it.");
+          })
+          .catch((err: any) => {
+            settle("refused", { resolution: "denied" }, String(err?.message ?? err));
+            this.emit("environment.expansion.failed", ex, { error: String(err?.message ?? err), requestId: record.id });
+          })
+          .finally(() => this.requestedExpansions.delete(record.id));
+        return { outcome: "pending" };
+      } };
+  }
+
   async expand(executionId: string, req: import("../contracts/index.ts").EnvironmentExpansionRequest) {
     const ex = this.d.store.state.executions[executionId];
     const env = this.d.store.state.environments[ex?.environmentId ?? ""];
@@ -1107,6 +1155,7 @@ export class WorkflowEngine {
       notes.push(`${ex.executionId} (${ex.workPackageId}) → Interrupted; resumable from ${ex.checkpointRef ?? "baseline"}`);
     }
     for (const l of this.d.leases.sweep()) notes.push(`lease ${l.leaseId} expired`);
+    for (const n of reconcileToolRequests(this.d.store)) notes.push(`tool request ${n}`); // wave3-B2
     return notes;
   }
 

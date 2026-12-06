@@ -1770,6 +1770,145 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections:
+    get:
+      tags: [Tool connections]
+      operationId: listToolConnections
+      summary: List workspace tool connections, what can be approved, and the tools a connection can back
+      x-studio-roles: [viewer, operator, approver, admin]
+      parameters:
+        - name: studioWorkspaceId
+          in: query
+          description: Limit results to this Studio workspace.
+          schema: {type: string}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListToolConnectionsResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [Tool connections]
+      operationId: createToolConnection
+      summary: Approve a managed connection for a Studio workspace
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateToolConnectionRequest'}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections/{id}/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Tool connections]
+      operationId: refreshToolConnection
+      summary: Check a tool connection's source and resources again
+      x-studio-roles: [admin]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Tool connections]
+      operationId: revokeToolConnection
+      summary: Revoke a tool connection
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeModelConnectionRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/projects/{id}/tool-connections:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    put:
+      tags: [Tool connections]
+      operationId: chooseProjectToolConnections
+      summary: Choose the workspace-approved tool connections a project uses
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                connectionIds:
+                  type: array
+                  items: {type: string}
+              required: [connectionIds]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId: {type: string}
+                  toolConnectionIds:
+                    type: array
+                    items: {type: string}
+                required: [projectId, toolConnectionIds]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/overview:
     get:
       tags: [Controller]
@@ -8721,6 +8860,106 @@ components:
       properties:
         revision: {type: integer, minimum: 0}
       required: [revision]
+    CreateToolConnectionRequest:
+      type: object
+      properties:
+        studioWorkspaceId: {type: string}
+        name: {type: string}
+        provider: {type: string, enum: [github-app]}
+        sourceId: {type: string, description: The connected GitHub App the connection reads through.}
+        resourceIds:
+          type: array
+          description: Repository binding IDs the connection may read.
+          items: {type: string}
+        tools:
+          type: array
+          items: {type: string, enum: [ci.get_results]}
+      required: [name, provider, sourceId, resourceIds, tools]
+    ToolConnectionView:
+      type: object
+      description: A tool connection, its credential state (never a credential), its resources and the projects that chose it.
+      properties:
+        id: {type: string}
+        studioWorkspaceId: {type: string}
+        name: {type: string}
+        provider: {type: string, enum: [github-app]}
+        sourceId: {type: string}
+        origin: {type: string}
+        resourceIds:
+          type: array
+          items: {type: string}
+        tools:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              schemaDigest: {type: string}
+            required: [id, schemaDigest]
+        state: {type: string, enum: [active, suspended, revoked]}
+        probe:
+          type: object
+          properties:
+            at: {type: string}
+            ok: {type: boolean}
+            detail: {type: string}
+          required: [at, ok, detail]
+        revision: {type: integer}
+        credential:
+          type: object
+          properties:
+            state: {type: string, enum: [ready, suspended, missing, revoked]}
+            detail: {type: string}
+          required: [state, detail]
+        resources:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              repository: {type: string}
+              state: {type: string}
+            required: [id, repository, state]
+        projects:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              name: {type: string}
+            required: [id, name]
+      required: [id, studioWorkspaceId, name, provider, sourceId, origin, resourceIds, tools, state, revision, credential, resources, projects]
+    ListToolConnectionsResponse:
+      type: object
+      properties:
+        connections:
+          type: array
+          items: {$ref: '#/components/schemas/ToolConnectionView'}
+        sources:
+          type: array
+          items:
+            type: object
+            properties:
+              sourceId: {type: string}
+              provider: {type: string}
+              origin: {type: string}
+              label: {type: string}
+              resources:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string}
+                    repository: {type: string}
+                    studioWorkspaceId: {type: string}
+        tools:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              description: {type: string}
+      required: [connections, sources, tools]
     RkpOptions:
       type: object
       properties:
