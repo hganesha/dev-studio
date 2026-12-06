@@ -2,6 +2,8 @@
 
 Run one Studio controller under a dedicated unprivileged Linux account with Git and Node.js 22, one separate enrolled Linux Docker worker, and an HTTPS reverse proxy. The controller stores Git mirrors, plans, private workspaces, evidence and encrypted secrets. The worker executes repository checks and harnesses. Desktop clients open the HTTPS origin in a browser or use a hosted profile. They can run the Studio CLI with the same URL plus /api.
 
+For multiple organizations, use the [dedicated hosted installations](../tenants/README.md) profile.
+
 ## Install the controller
 
 1. Mount an encrypted persistent volume at /var/lib/devstudio owned by devstudio with mode 0700. Use a new profile dedicated to hosted operation. Keep controller credentials outside it. Restrict inbound connectivity to the reverse proxy. The controller user needs Git, write access to the volume and a temporary directory.

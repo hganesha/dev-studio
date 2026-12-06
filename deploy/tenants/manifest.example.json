@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "tenants": [
+    {
+      "id": "alpha",
+      "host": "alpha.studio.example.org",
+      "port": 8101,
+      "maxExecutions": 4,
+      "github": { "appId": 4242, "installationId": 17375, "owner": "alpha-org" },
+      "oidc": { "issuer": "https://login.example.org/alpha", "clientId": "studio-alpha" }
+    },
+    {
+      "id": "beta",
+      "host": "beta.studio.example.org",
+      "port": 8102,
+      "maxExecutions": 2,
+      "github": { "appId": 4243, "installationId": 17376, "owner": "beta-org" }
+    }
+  ]
+}

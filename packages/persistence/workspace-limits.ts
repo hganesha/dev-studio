@@ -19,3 +19,12 @@ export function workspaceAdmission(file: string, state: OperationalState, worksp
     if (used >= limit) throw Error("Studio workspace has reached its concurrent execution limit (" + limit + ").");
   };
 }
+
+/** A dedicated installation has one execution budget across all workspaces, including retries. */
+export function tenantAdmission(limit: number, state: OperationalState) {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw Error("Invalid tenant execution limit");
+  return () => {
+    const active = Object.values(state.executions).filter(ex => !EXEC_TERMINAL.includes(ex.state));
+    if (active.length >= limit) throw Error("Tenant concurrent execution limit reached (" + limit + ").");
+  };
+}

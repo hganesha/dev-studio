@@ -45,6 +45,7 @@ export function permissionDetail(permissions: GitHubPermissions): string | undef
 }
 
 export interface GitHubServiceDeps {
+  tenant?: { appId: number; installationId: number; owner: string };
   store: OperationalStore; ledger: EventLedger; secrets: SecretStore; dataDir: string;
   /** Registers a managed clone as a Studio repository (the platform's own registration). */
   registerRepository: (path: string, name?: string, projectId?: string) => Promise<Repository>;
@@ -64,6 +65,12 @@ export interface GitHubServiceDeps {
  */
 export function createGitHubService(d: GitHubServiceDeps) {
   const s = () => d.store.state;
+  const tenant = d.tenant;
+  if (tenant && (Object.values(s().githubApps).some(app => app.host !== "github.com" || app.appId !== tenant.appId || app.expectedOwner !== tenant.owner) ||
+      Object.values(s().githubInstallations).some(i => i.installationId !== tenant.installationId || i.account.login.toLowerCase() !== tenant.owner) ||
+      Object.values(s().repositoryBindings).some(b => b.installationId !== tenant.installationId || b.owner.toLowerCase() !== tenant.owner))) {
+    throw Error("Stored GitHub bindings do not match the installation");
+  }
   const fetcher = d.fetcher ?? fetch;
   const runner = d.git ?? run;
   const now = d.now ?? Date.now;
@@ -131,7 +138,10 @@ export function createGitHubService(d: GitHubServiceDeps) {
     const host = typeof input.host === "string" && input.host.trim() ? input.host.trim().toLowerCase() : "github.com";
     const appId = positive(input.appId);
     const slug = typeof input.slug === "string" ? input.slug.trim().toLowerCase() : "";
-    const expectedOwner = typeof input.expectedOwner === "string" && input.expectedOwner.trim() ? input.expectedOwner.trim() : undefined;
+    if (tenant && (appId !== tenant.appId || host !== "github.com" || (input.expectedOwner && String(input.expectedOwner).toLowerCase() !== tenant.owner))) {
+      throw new GitHubAccessError("This GitHub App is outside the tenant boundary", 403);
+    }
+    const expectedOwner = tenant?.owner ?? (typeof input.expectedOwner === "string" && input.expectedOwner.trim() ? input.expectedOwner.trim() : undefined);
     if (!HOST.test(host)) throw new GitHubAccessError("Give the GitHub host name, for example github.com", 400);
     if (!Number.isSafeInteger(appId) || appId < 1) throw new GitHubAccessError("Give the App ID GitHub shows on the App's settings page", 400);
     if (!SLUG.test(slug)) throw new GitHubAccessError("Give the App's slug (the name in its github.com/apps/ address)", 400);
@@ -189,6 +199,7 @@ export function createGitHubService(d: GitHubServiceDeps) {
       const batch = data.repositories ?? [];
       for (const repo of batch) {
         if (!Number.isSafeInteger(repo.id) || !repo.name || !REPO_NAME.test(repo.name) || !repo.owner?.login || !LOGIN.test(repo.owner.login)) continue;
+        if (tenant && repo.owner.login.toLowerCase() !== tenant.owner) throw new GitHubAccessError("Repository outside the tenant organization", 403);
         repos.push({ id: repo.id!, owner: repo.owner.login, name: repo.name, private: repo.private, defaultBranch: repo.default_branch });
       }
       if (batch.length < 100) break;
@@ -204,6 +215,7 @@ export function createGitHubService(d: GitHubServiceDeps) {
     const app = connection(connectionId);
     if (app.state !== "active") throw new GitHubAccessError("the GitHub connection was revoked");
     const installationId = positive(installationIdInput);
+    if (tenant && installationId !== tenant.installationId) throw new GitHubAccessError("Installation outside the tenant organization", 403);
     if (!Number.isSafeInteger(installationId) || installationId < 1) throw new GitHubAccessError("Give the installation ID (the number at the end of the installation's settings address)", 400);
     const key = installationKey(connectionId, installationId);
     const before = s().githubInstallations[key];
@@ -376,6 +388,7 @@ export function createGitHubService(d: GitHubServiceDeps) {
       const meta = await broker.asInstallation({ connectionId, installationId: installation.installationId, operation: "read", repositoryIds: [githubRepositoryId] }, `/repositories/${githubRepositoryId}`);
       if (!meta.ok) throw new GitHubAccessError(`could not read ${repo.owner}/${repo.name} from GitHub (HTTP ${meta.status})`, meta.status === 404 ? 404 : 502);
       const data = await meta.json() as { id?: number; name?: string; owner?: { login?: string }; default_branch?: string };
+      if (tenant && data.owner?.login?.toLowerCase() !== tenant.owner) throw new GitHubAccessError("Repository outside the tenant organization", 403);
       const defaultBranch = data.default_branch;
       if (data.id !== githubRepositoryId || !defaultBranch) throw new Error("GitHub returned a different repository, or one with no default branch");
       const path = managedPath(app.host, githubRepositoryId);

@@ -62,13 +62,14 @@ import { createPlannerRouteService } from "./planner-route.ts"; // wave3-B3
 import { createToolConnectionService } from "./tool-connections.ts"; // wave3-B2
 import { canSee, type Identity } from "./access.ts";
 
-import { workspaceAdmission } from "../../../packages/persistence/workspace-limits.ts";
+import type { Tenant } from "../../../packages/hosting/tenant.ts";
+import { tenantAdmission, workspaceAdmission } from "../../../packages/persistence/workspace-limits.ts";
 import type { PostgresPersistence } from "../../../packages/persistence/postgres.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
 
 /** Local developer edition composition root (§45): SQLite-equivalent store, local CAS, native/Docker runners. */
-export async function createPlatform(opts: { workspaceLimitsFile?: string; database?: PostgresPersistence;
+export async function createPlatform(opts: { tenant?: Tenant; workspaceLimitsFile?: string; database?: PostgresPersistence;
   hosted?: boolean; desktopTargets?: boolean; desktopGitHub?: boolean; dataDir?: string; reconcile?: boolean; rkpEnvironment?: NodeJS.ProcessEnv;
   /** where model-assisted plans come from; installed harnesses by default (tests pass a fake) */
   planProposer?: PlanProposer;
@@ -85,6 +86,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   /** wave2-B2: the model providers' APIs for connection probes; tests pass a fixture fetcher (no live provider calls) */
   modelFetcher?: typeof fetch } = {}) {
   const hosted = opts.hosted === true;
+  if (opts.tenant && (!hosted || opts.database || opts.workspaceLimitsFile)) throw Error("Tenant requires a dedicated hosted file store and installation quota");
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir, opts.database);
@@ -178,7 +180,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const runnerInventory = (): RunnerRegistration[] => {
     // explicit reservations from active leases (§21), not OS utilization
     const active = Object.values(store.state.leases).filter((l) => l.status === "active");
-    const workers = Object.values(store.state.runners);
+    const workers = Object.values(store.state.runners).filter(r => !opts.tenant || r.poolId === opts.tenant.id);
     // The hosted pilot qualifies only enrolled Linux Docker workers. Never honor an extra runtime from an old registration.
     const eligible = hosted ? workers.filter(r => r.jobTransport === "pull-v1" && r.platform.os === "linux" && r.runtimes.includes("docker"))
       .map(r => ({ ...r, runtimes: ["docker" as const] })) : workers;
@@ -216,7 +218,8 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ hosted, managedPool, workspaceOfTask: scope.workspaceOfTask, verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
-    admitExecution: opts.workspaceLimitsFile ? workspaceAdmission(opts.workspaceLimitsFile, store.state, scope.workspaceOfTask) : undefined,
+    admitExecution: opts.tenant ? tenantAdmission(opts.tenant.maxExecutions, store.state)
+      : opts.workspaceLimitsFile ? workspaceAdmission(opts.workspaceLimitsFile, store.state, scope.workspaceOfTask) : undefined,
     prepareCredential: credentials.prepare,
     scopedTiers: id => scope.tierTableFor(id),
     harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3
@@ -240,7 +243,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   // wave1-B5: GitHub App connections and bindings. A bound repository delivers through the App with short-lived installation
   // credentials. Any other GitHub repository uses the selected personal GitHub CLI account on a desktop controller, else
   // "Legacy token delivery" with DEVSTUDIO_GITHUB_TOKEN; neither reaches a repository the App manages.
-  const github = createGitHubService({ store, ledger, secrets, dataDir, registerRepository: (path, name, projectId) => registerRepository(path, name, { projectId }),
+  const github = createGitHubService({ tenant: opts.tenant?.github, store, ledger, secrets, dataDir, registerRepository: (path, name, projectId) => registerRepository(path, name, { projectId }),
     projectWorkspace: id => store.state.projects[id]?.studioWorkspaceId, workspaceExists: id => !!store.state.studioWorkspaces[id],
     fetcher: opts.github?.fetcher, git: opts.github?.git, now: opts.github?.now });
   const tokenPublisher = new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN, opts.github?.fetcher, opts.github?.git);

@@ -1,3 +1,4 @@
+import { tenantHost, type Tenant } from "../../../packages/hosting/tenant.ts";
 import { databaseProfile, PostgresPersistence } from "../../../packages/persistence/postgres.ts";
 import Fastify, { LogController } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -16,7 +17,7 @@ import { claimProfile } from "./profile-lock.ts";
 import { registerEnrollment } from "./managed-enrollment.ts";
 import { webhookIngress } from "./github-webhook-ingress.ts";
 
-interface StartupOptions { onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; hosted?: boolean; desktop?: boolean; secretsKey?: Buffer }
+interface StartupOptions { tenant?: Tenant; onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; hosted?: boolean; desktop?: boolean; secretsKey?: Buffer }
 
 async function closeListener(server: Server) {
   if (!server.listening) return;
@@ -26,11 +27,15 @@ async function closeListener(server: Server) {
   await closed;
 }
 
-export async function startController({ host, port, dataDir, hosted = false, desktop = false, secretsKey, onDatabaseLoss }: StartupOptions): Promise<LocalSession> {
+export async function startController({ tenant, host, port, dataDir, hosted = false, desktop = false, secretsKey, onDatabaseLoss }: StartupOptions): Promise<LocalSession> {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Choose a port between 0 and 65535.");
   if (desktop && host !== "127.0.0.1") throw new Error("Desktop startup requires IPv4 loopback.");
+  if (!tenant && existsSync(resolve(dataDir, ".tenant-binding"))) throw Error("Start this profile through its tenant installation.");
   const access = loadAccessConfig(host);
   const databaseFile = desktop ? undefined : process.env.DEVSTUDIO_POSTGRES_FILE;
+  if (tenant && (!hosted || databaseFile || host !== "127.0.0.1" || port !== tenant.port || access?.origin !== "https://" + tenant.host)) {
+    throw Error("Tenant startup requires its dedicated hosted loopback listener and HTTPS origin.");
+  }
   if (databaseFile && !access) throw Error("PostgreSQL startup requires an authenticated controller.");
   if (!databaseFile && databaseProfile(dataDir)) throw Error("This profile requires DEVSTUDIO_POSTGRES_FILE.");
   let database: PostgresPersistence | undefined;
@@ -50,6 +55,8 @@ export async function startController({ host, port, dataDir, hosted = false, des
     logger: { level: process.env.LOG_LEVEL ?? "warn" },
     logController: new LogController({ disableRequestLogging: hosted }),
     serverFactory: handler => createServer((req, res) => {
+      // Check the public authority before every handler, including signed webhooks and sign-in.
+      if (tenant && !tenantHost(req, tenant.host)) { res.writeHead(421, { connection: "close" }).end(); return; }
       if (accepting && (!database || database.healthy)) { if (!githubWebhooks(req, res)) handler(req, res); }
       else res.writeHead(503, { "retry-after": "1" }).end("Studio is starting or stopping.");
     }),
@@ -77,7 +84,7 @@ export async function startController({ host, port, dataDir, hosted = false, des
     if (databaseFile) database = new PostgresPersistence(dataDir, databaseFile);
     const studio = platform = await createPlatform({
       database, workspaceLimitsFile: !desktop && access ? process.env.DEVSTUDIO_WORKSPACE_LIMITS_FILE : undefined,
-      dataDir, secretsKey, hosted, desktopTargets: desktop, desktopGitHub: !access,
+      dataDir, secretsKey, hosted, tenant, desktopTargets: desktop, desktopGitHub: !access,
       // wave2-B1: without a public address no webhook arrives, so open drafts' CI is polled through the App (0 turns it off)
       github: { ciPollMs: Math.max(0, Number(process.env.DEVSTUDIO_GITHUB_CI_POLL_SECONDS ?? 60)) * 1000 },
     });
