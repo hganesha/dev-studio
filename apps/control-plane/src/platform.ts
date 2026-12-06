@@ -164,7 +164,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     scopedTiers: id => scope.tierTableFor(id),
     harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3
-    modelRoute: { check: pinned => models.route(pinned), preflight: (pinned, runtime, integrationId) => models.preflight(pinned, runtime, integrationId) } }); // wave2-B2
+    modelRoute: { check: pinned => models.route(pinned), broker: pinned => models.broker(pinned), // model-broker
+      preflight: (pinned, runtime, integrationId, brokered) => models.preflight(pinned, runtime, integrationId, brokered) } }); // wave2-B2
   const personal = new PersonalGitHub();
   const githubSelection = () => {
     const account = store.state.settings?.personalGitHubAccount;

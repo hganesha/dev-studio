@@ -18,6 +18,26 @@ export function codexTierArgs(context?: AgentContextBundle): string[] {
   return [...(model ? ["-c", `model=${JSON.stringify(model)}`] : []), ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : [])];
 }
 
+/**
+ * model-broker: on a run whose model requests Studio's proxy signs, Codex talks to a provider of its own whose `base_url` is
+ * the proxy's broker route (OpenAI's API lives under `/v1`). Its `env_key` holds the placeholder credentials.ts sets (MODEL_BROKER_PLACEHOLDER), which the proxy replaces with the
+ * connection's key, so Codex never holds a key. The same `-c` overrides work for `codex exec` and `codex app-server`.
+ */
+export function codexBrokerArgs(runtime?: RuntimeHandle): string[] {
+  const broker = runtime?.modelBroker;
+  if (!broker) return [];
+  if (broker.provider !== "openai") throw new Error(`Codex cannot use a ${broker.provider} model connection`);
+  const provider = "model_providers.devstudio_broker";
+  return [
+    "-c", 'model_provider="devstudio_broker"',
+    "-c", `${provider}.name="Studio model proxy"`,
+    "-c", `${provider}.base_url=${JSON.stringify(broker.baseUrl.replace(/\/+$/, "") + "/v1")}`,
+    "-c", `${provider}.wire_api="responses"`,
+    "-c", `${provider}.env_key="OPENAI_API_KEY"`,
+    "-c", `${provider}.requires_openai_auth=false`,
+  ];
+}
+
 type CodexIntegrationId = "codex.app-server" | "codex.exec";
 
 /** Studio uses App Server from the first supported Codex CLI release. */
@@ -126,6 +146,7 @@ class CodexCliAdapter extends CliHarnessAdapter {
     // the disposable mock provider serves one fixed model, so only the effort can follow the tier there
     args.push(...codexTierArgs(mockProviderUrl ? { ...context, workPackage: { ...context.workPackage, spec: { ...context.workPackage.spec,
       execution: { ...context.workPackage.spec.execution, model: undefined } } } } : context));
+    if (!mockProviderUrl) args.push(...codexBrokerArgs(runtime)); // model-broker
     if (mockProviderUrl) {
       const provider = "model_providers.devstudio_mock";
       args.push(
@@ -213,7 +234,7 @@ export const codexAdapter = (options: CodexOptions = {}) => new CodexCliAdapter(
     // Codex cannot install a second Seatbelt or bwrap sandbox from inside it.
     const sandbox = report && runtime?.runtime === "native" ? ["--dangerously-bypass-approvals-and-sandbox"] :
       ["--sandbox", report ? "read-only" : "workspace-write"];
-    return ["exec", "--json", ...codexTierArgs(context), ...sandbox, "--skip-git-repo-check", "-C", cwd,
+    return ["exec", "--json", ...codexTierArgs(context), ...codexBrokerArgs(runtime), ...sandbox, "--skip-git-repo-check", "-C", cwd,
       ...(report ? ["--output-last-message", ".devstudio/findings.json"] : []),
       report ? renderCodexReportPrompt(prompt) : prompt];
   },

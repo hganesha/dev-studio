@@ -820,6 +820,11 @@ export interface PhysicalRuntimePlan {
   artifacts: { kind: "dockerfile" | "native-setup" | "kubernetes-job" | "service-topology" | "vm-provisioning"; name: string; content: string }[];
   serviceSpecs?: RuntimeService[];
   modelHosts?: string[];
+  /**
+   * model-broker: Studio's model proxy signs this run's model requests with the bound connection's key, so `modelHosts` are
+   * the connection's hosts only. Set only for a local Docker run of a harness whose integrations take a provider base URL.
+   */
+  modelBroker?: { connectionId: string };
   estimatedProvisioningSeconds: number;
 }
 
@@ -917,8 +922,17 @@ export interface RuntimeHandle {
   serviceImageIds?: Record<string, string>;
   bindings?: ResourceBinding[];
   env: Record<string, string>;
+  /** model-broker: where the harness sends model requests (the proxy's `/broker/<id>` route). Never carries the key. */
+  modelBroker?: { connectionId: string; provider: ModelProvider; baseUrl: string };
 }
-export interface ProvisionOptions { modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string> }
+/**
+ * model-broker: a bound connection's route for the model proxy. It lives in memory only, from the model connection service to
+ * the Docker runtime: the key reaches the proxy container through a mounted file, never the agent's container, events or logs.
+ */
+export interface ModelBrokerGrant { connectionId: string; provider: ModelProvider; origin: string; key: string }
+export interface ProvisionOptions { modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string>;
+  /** model-broker: the bound connection's route, when the physical plan says Studio's proxy signs this run's requests */
+  modelBroker?: ModelBrokerGrant }
 export interface ExecutionPolicy { network: string; allowPaths: string[]; denyPaths: string[]; privileged: boolean; cpu: number; memoryGB: number }
 export interface EnforcementReport { enforced: string[]; unsupported: string[]; boundary: string }
 export interface HydrationBundle { contextBundle: AgentContextBundle; instructionFiles: Record<string, string> }

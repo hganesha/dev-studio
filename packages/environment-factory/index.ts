@@ -29,6 +29,11 @@ export interface EnvironmentRequest {
   environmentId?: string;
   /** wave2-B2: the hosts of the run's bound model connection; they replace the harness's fixed endpoints for model egress */
   modelHosts?: string[];
+  /**
+   * model-broker: Studio's model proxy can sign this run's requests with the bound connection's key on these (local) runners,
+   * so a Docker run there reaches the connection's hosts only.
+   */
+  modelBroker?: { connectionId: string; runnerIds: string[] };
 }
 
 /**
@@ -66,7 +71,7 @@ export class EnvironmentFactory {
       });
       const physicalPlan = bindRuntime({ logicalPlan, lock, graph, policy: this.policy, registry: this.registry, runnerInventory: inventory,
         requireLive: req.requireLive, imageIndex: this.images, preferRuntime: req.preferRuntime, requiredRuntime: req.requiredRuntime,
-        modelHosts: req.modelHosts }); // wave2-B2
+        modelHosts: req.modelHosts, modelBroker: req.modelBroker }); // wave2-B2, model-broker
       return { lock, logicalPlan, physicalPlan };
     };
     let { lock, logicalPlan, physicalPlan } = pin(runners);

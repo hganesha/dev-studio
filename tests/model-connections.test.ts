@@ -16,7 +16,7 @@ import { ComponentRegistry } from "../packages/environment-factory/component-reg
 import { EnvironmentFactory, type EnvironmentRequest } from "../packages/environment-factory/index.ts";
 import { declaredRunners } from "../packages/environment-factory/runner-registry.ts";
 import { loadPolicy } from "../packages/policy-engine/policy.ts";
-import type { ExecutionAttempt } from "../packages/contracts/index.ts";
+import type { ExecutionAttempt, PhysicalRuntimePlan, ProvisionOptions } from "../packages/contracts/index.ts";
 
 /**
  * wave2-B2: model connections. A connection holds a provider, an optional base URL and a key kept by reference in the secret
@@ -133,7 +133,7 @@ test("a connection is saved, probed, rotated and revoked, and its key never reac
     const line = readiness.find(r => r.probe === "model connection");
     assert.ok(line, JSON.stringify(readiness));
     assert.deepEqual([line!.ok, line!.blocking, line!.unsupported], [true, false, true]);
-    assert.match(line!.detail, /Team Anthropic · no egress limit on native runs\. Studio's model proxy cannot sign requests for fixture\.cli yet, so this run uses the key configured on its runner/);
+    assert.match(line!.detail, /Team Anthropic · no egress limit on native runs\. fixture\.cli cannot be pointed at Studio's model proxy, so this run uses the key configured on its runner/);
     assert.ok(ex.briefRef, "the run rendered a brief");
 
     const revoked = await call("POST", `/api/model-connections/${id}/revoke`, { revision: 3 });
@@ -176,6 +176,7 @@ test("Docker egress for a bound run lists its connection's hosts and the harness
     const ex = await p.engine.dispatch(plan.id, "WP-01", { network: "approved-model-endpoints" });
     await waitFor(() => terminal(ex), 30_000, 20);
     assert.deepEqual(requests[0].modelHosts, ["gateway.example.test"], "the engine asks for the connection's hosts");
+    assert.equal(requests[0].modelBroker, undefined, "the fixture harness cannot take a base URL, so Studio's proxy does not broker it");
 
     // the planner binds those hosts, and only those, to a Docker runner
     const registry = new ComponentRegistry();
@@ -207,6 +208,57 @@ test("Docker egress for a bound run lists its connection's hosts and the harness
   } finally {
     await new Promise<void>(resolve => proxy.close(() => resolve()));
   }
+});
+
+test("a bound Claude run on local Docker hands the connection's key to the model proxy only, and egress is the connection's hosts",
+  { timeout: 60_000 }, async () => {
+  const dir = join(DATA, "brokered");
+  const p = await createPlatform({ dataDir: join(dir, "data"), reconcile: false, secretsKeyFile: keyFile(), modelFetcher: fixtureProvider().fetcher });
+  const repo = await repoIn(p, dir, "money");
+  const { app, call, bodies } = await serve(p);
+  // this machine's own Docker runner, whether or not the host has Docker: the run stops at provisioning
+  const local = Object.values(p.store.state.runners).find(r => r.poolId === "local" && r.runtimes.includes("native"))!;
+  const docker = { ...local, runnerId: local.runnerId + "-docker", runtimes: ["docker" as const], installedComponents: [], integrationProbes: undefined,
+    networkProfiles: ["restricted", "approved-registry", "approved-model-endpoints"], capacity: { cpu: 64, memoryGB: 256, diskGB: 500 } };
+  p.store.mutate(s => { s.runners[docker.runnerId] = docker; });
+  const provisioned: { plan: PhysicalRuntimePlan; options?: ProvisionOptions }[] = [];
+  p.runtimes.docker!.provision = async (plan, _path, options) => { provisioned.push({ plan, options }); throw new Error("stopped by the test"); };
+  let ex: ExecutionAttempt;
+  try {
+    const gateway = (await call("POST", "/api/model-connections", { name: "Gateway", provider: "anthropic", key: KEY, baseUrl: "https://gateway.example.test/anthropic" })).body;
+    const profile = (await call("POST", "/api/execution-profiles", { name: "Claude through the gateway", harness: "claude", connectionId: gateway.id })).body;
+    const task = (await call("POST", "/api/initiatives", { title: "Broker", objective: "Broker", repositoryIds: [repo.id], workflow: "feature", checks: { test: "node test.cjs" } })).body;
+    assert.equal((await call("POST", `/api/initiatives/${task.id}/execution-profile`, { profileId: profile.id })).status, 200);
+    const plan = (await call("POST", `/api/initiatives/${task.id}/plan`, {})).body;
+    p.approvePlan(plan.id);
+    ex = await p.engine.dispatch(plan.id, "WP-01", { network: "approved-model-endpoints", runnerId: docker.runnerId });
+    await waitFor(() => terminal(ex), 30_000, 20);
+    assert.equal(provisioned.length, 1, ex.error);
+    const [{ plan: physical, options }] = provisioned;
+    assert.deepEqual(physical.modelHosts, ["gateway.example.test"], "only the connection's hosts: claude never calls api.anthropic.com itself");
+    assert.deepEqual(physical.modelBroker, { connectionId: gateway.id });
+    assert.deepEqual(options?.modelBroker, { connectionId: gateway.id, provider: "anthropic", origin: "https://gateway.example.test/anthropic", key: KEY },
+      "the connection's route and key reach the Docker runtime, in memory");
+    assert.equal(options?.modelAccess, true);
+    assert.equal(p.store.state.environments[ex.environmentId!].compiled.physicalPlan?.modelBroker?.connectionId, gateway.id, "the plan records which connection signs, never its key");
+
+    // the preflight line says whose key signs, and why a run keeps the runner's key where Studio's proxy cannot sign
+    const pinned = p.store.state.plans[plan.id].executionProfile!;
+    const brokered = p.models.preflight(pinned, "docker", "claude.cli", true);
+    assert.deepEqual([brokered.ok, brokered.blocking, brokered.unsupported], [true, false, undefined]);
+    assert.equal(brokered.detail, "Gateway · Docker egress limited to gateway.example.test. Studio's model proxy signs this run's model requests with this connection's key; claude.cli never holds it.");
+    assert.equal(p.models.preflight(pinned, "native", "claude.cli").detail, "Gateway · no egress limit on native runs. Studio's model proxy signs requests for claude.cli on local Docker runs only, " +
+      "so this run uses the key configured on its runner (ANTHROPIC_API_KEY), not this connection's key.");
+    assert.match(p.models.preflight({ ...pinned, harness: "opencode" }, "docker", "opencode.cli").detail,
+      /^Gateway · Docker egress limited to gateway\.example\.test and opencode's own model endpoints\. opencode\.cli cannot be pointed at Studio's model proxy, so this run uses the key configured on its runner/);
+  } finally {
+    await app.close();
+  }
+  assert.match(ex!.error ?? "", /stopped by the test/);
+  const events = JSON.stringify(p.ledger.query({ executionId: ex!.executionId }));
+  assert.ok(!events.includes(KEY), "no event carries the key");
+  for (const body of bodies) assert.ok(!body.includes(KEY), "no API response carries the key");
+  for (const file of filesUnder(join(dir, "data"))) assert.ok(!file.text.includes(KEY), `${file.path} holds the key in clear`);
 });
 
 test("a brokered proxy route signs requests with the connection's key and drops the agent's own credentials", async () => {
