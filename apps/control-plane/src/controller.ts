@@ -13,6 +13,7 @@ import { registerRoutes } from "./routes.ts";
 import { installAccess, installLoopbackAccess, loadAccessConfig } from "./access.ts";
 import { installSignIn, loadOidc } from "./hosted-sign-in.ts";
 import { claimProfile } from "./profile-lock.ts";
+import { registerEnrollment } from "./managed-enrollment.ts";
 import { webhookIngress } from "./github-webhook-ingress.ts";
 
 interface StartupOptions { onDatabaseLoss?: () => void; host: string; port: number; dataDir: string; hosted?: boolean; desktop?: boolean; secretsKey?: Buffer }
@@ -81,10 +82,11 @@ export async function startController({ host, port, dataDir, hosted = false, des
       github: { ciPollMs: Math.max(0, Number(process.env.DEVSTUDIO_GITHUB_CI_POLL_SECONDS ?? 60)) * 1000 },
     });
     if (access && client) installSignIn(app, access, client);
+    await registerEnrollment(app, studio.managedPool);
     if (access) installAccess(app, access, ({ identity, ...operation }) =>
       studio.ledger.emitEvent({ eventType: "control-plane.operation", initiativeId: "-",
         actor: { type: identity.role === "runner" ? "system" : "human", identity: identity.id },
-        payload: { role: identity.role, ...operation } }));
+        payload: { role: identity.role, ...operation } }), studio.managedPool?.authenticate.bind(studio.managedPool));
     else installLoopbackAccess(app);
 
     const activeRequests = new Set<unknown>();

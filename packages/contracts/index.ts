@@ -852,7 +852,21 @@ export interface RuntimeService extends ServiceRecipe {
   componentId: string;
 }
 
+/** The registry manifest, environment lock and Docker daemon image ID are distinct identities. */
+export interface ManagedImage {
+  builder: string;
+  buildId: string;
+  logRef: string;
+  reference: string;
+  platform: Platform;
+  environmentDigest: string;
+  recipeDigest: string;
+  builtAt: string;
+  durationMs: number;
+}
+
 export interface PhysicalRuntimePlan {
+  managedImage?: ManagedImage;
   platform?: Platform;
   id: string;
   environmentDigest: string;
@@ -908,6 +922,7 @@ export interface ComponentRef { componentId: string; version: string }
 
 /** §20.2 */
 export interface RunnerRegistration {
+  managedImages?: boolean;
   runnerId: string;
   poolId: string;
   platform: Platform;
@@ -1290,6 +1305,7 @@ export interface ResourceUsage { wallSeconds: number; cpu: number; memoryGB: num
 
 /** §39 */
 export interface ExecutionEvidence {
+  managedImage?: ManagedImage;
   executionTarget?: ExecutionTarget;
   executionId: string;
   sourceBaseline: string;

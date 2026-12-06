@@ -50,10 +50,12 @@ import { environmentFor } from "../environment-factory/run-environments.ts";
 import { assertEnv, wpTransitionAllowed, EXEC_TERMINAL, TransitionError } from "./state-machines.ts";
 import { hasBundledSkills, integrationFor, lockDigestHolds, SkillAttempt } from "../skills/index.ts"; // wave1-B3
 
-interface Live { closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
+interface Live { build?: AbortController; closingTools?: Promise<void>; toolChannel?: Awaited<ReturnType<typeof openStudioTools>>; harness: CodingHarnessAdapter & { authStatus(runtime?: RuntimeHandle): { ok: boolean; detail: string } }; session?: SessionHandle; runtime?: RuntimeHandle; runtimeAdapter?: RuntimeAdapter; lease?: EnvironmentLease; timers: NodeJS.Timeout[]; cancelled?: boolean; envRequest?: EnvironmentRequest }
 
 export interface EngineDeps {
   admitExecution?: (initiativeId: string) => void;
+  managedPool?: import("../managed-runtime/controller.ts").ManagedRuntime;
+  workspaceOfTask?: (task: Initiative) => string;
   store: OperationalStore; ledger: EventLedger; artifacts: ArtifactStore; factory: EnvironmentFactory; leases: LeaseManager; workspaces: WorkspaceManager;
   hosted?: boolean;
   harnesses: HarnessRegistry; runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>>;
@@ -458,7 +460,20 @@ export class WorkflowEngine {
     this.emit("environment.compiled", ex, { digest: compiled.lock!.environmentDigest, components: compiled.lock!.components.length });
     const pp = compiled.physicalPlan!;
     this.emit("environment.resolved", ex, { runtime: pp.runtime, runner: pp.runnerId, imageKey: pp.imageKey, reuse: pp.reuseStrategy });
-    if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
+    if (this.d.managedPool) {
+      const workspace = this.d.workspaceOfTask!(s.initiatives[ex.initiativeId]);
+      if (live.cancelled) throw new Error("managed build cancelled");
+      live.build = new AbortController();
+      const started = Date.now();
+      const prepared = await this.d.managedPool.prepare(pp, workspace, live.build.signal);
+      if (live.cancelled || !this.d.runnerInventory().some(r => r.runnerId === pp.runnerId && !r.executionUnavailable && r.status === "ready")) {
+        throw new Error("managed worker lost while building the environment image");
+      }
+      const image = prepared.managedImage;
+      this.d.store.mutate(() => { Object.assign(pp, prepared); pp.cacheStatus = Date.parse(image.builtAt) < started ? "hit" : "miss"; });
+      this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex,
+        { imageKey: pp.imageKey, managedImage: image, waitMs: Date.now() - started });
+    } else if (pp.runtime !== "native") this.emit(pp.cacheStatus === "hit" ? "environment.image.cache_hit" : "environment.image.built", ex, { imageKey: pp.imageKey });
     // executions bound to another runner never run in-process: they go through the remote dispatch adapter. A shared
     // workspace travels like any other: it is one Git tree here, shipped whole (read-only members included), and its
     // result comes back as one patch that is split per repository below, exactly as for a local run.
@@ -821,6 +836,7 @@ export class WorkflowEngine {
       executionTarget: { runnerId: pp.runnerId, runtime: pp.runtime, platform: compiled.graph.platform },
       executionId: ex.executionId, sourceBaseline: ws.baseline, resultCommit: changes.commit, workPackageRevision: wp.metadata.revision,
       contextDigest: descriptor.contextDigest, environmentDigest: verifiedEnvironment.lock!.environmentDigest, environmentLockRef: this.d.artifacts.putJson(verifiedEnvironment.lock).uri,
+      ...(pp.managedImage && { managedImage: pp.managedImage }),
       imageDigest: env.runtimeImageId, serviceImageDigests: env.runtimeServiceImages, harnessVersion: `${ex.harness}@${version ?? "unknown"}`, modelIdentifier: ex.harness === "fixture" ? "none (conformance fixture)" : undefined,
       policyDecisionRef: compiled.policy.id, readinessEvidenceRef: readinessRef.uri, changedFiles: changes.files,
       testResults: testRef ? [testRef] : [], workflowEvidence: acc.workflowEvidence ?? acc.report, preview,
@@ -1142,7 +1158,7 @@ export class WorkflowEngine {
   async cancel(executionId: string) {
     const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
     if (!ex) throw new Error("unknown execution");
-    if (live) live.cancelled = true;
+    if (live) { live.cancelled = true; live.build?.abort(); }
     await this.closeTools(live); // wave3-A
     if (!live?.session) { if (!EXEC_TERMINAL.includes(ex.state)) { this.exTo(ex, "Cancelled"); this.wpForce(ex.planId, ex.workPackageId, "Cancelled"); } return ex; }
     this.emit("agent.execution.interrupted", ex, { reason: "cancel requested" }, { actor: { type: "human", identity: "studio-user" } });

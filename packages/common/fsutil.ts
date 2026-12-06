@@ -26,9 +26,9 @@ export function readJson<T>(path: string, fallback: T): T {
 }
 
 export interface ExecResult { code: number; stdout: string; stderr: string }
-export function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: NodeJS.ProcessEnv } = {}): Promise<ExecResult> {
+export function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {}): Promise<ExecResult> {
   return new Promise((res) => {
-    const child = execFile(cmd, args, { cwd: opts.cwd, timeout: opts.timeoutMs ?? 30_000, maxBuffer: 32 * 1024 * 1024, env: opts.env ?? process.env }, (err, stdout, stderr) => {
+    const child = execFile(cmd, args, { cwd: opts.cwd, signal: opts.signal, timeout: opts.timeoutMs ?? 30_000, maxBuffer: 32 * 1024 * 1024, env: opts.env ?? process.env }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as any).code === "number" ? (err as any).code : 127) : 0;
       res({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : "")) });
     });

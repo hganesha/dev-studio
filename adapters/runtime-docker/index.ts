@@ -1,3 +1,4 @@
+import { resolveDockerImage } from "./images.ts";
 import { harnessRedactor, releaseHarnessCredentials } from "../harness-common/credentials.ts";
 import { workerPlatform } from "../../packages/common/platform.ts";
 import { mkdirSync } from "node:fs";
@@ -59,22 +60,7 @@ export class DockerRuntimeAdapter implements RuntimeAdapter {
     // Match bind-mount ownership on Linux. Docker Desktop maps macOS host directory permissions separately.
     const uid = process.platform === "linux" && process.getuid?.() ? process.getuid() : 10001;
     const gid = process.platform === "linux" && process.getgid?.() ? process.getgid() : 10001;
-    const image = options?.imageId ?? `devstudio/env:${plan.imageKey.slice(7, 19)}`;
-    const inspect = () => run("docker", ["image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", image]);
-    let imageInfo = await inspect();
-    if (imageInfo.code) {
-      if (options?.imageId) throw new Error(`locked Docker image unavailable: ${options.imageId}`);
-      const df = plan.artifacts.find(a => a.kind === "dockerfile");
-      if (!df) throw new Error("Docker runtime plan has no image recipe");
-      const b = await run("docker", ["build", ...(plan.platform ? ["--platform", plan.platform.os + "/" + plan.platform.architecture] : []), "-t", image, "-"], { input: df.content, timeoutMs: 30 * 60_000 });
-      if (b.code !== 0) throw new Error(`image build failed: ${b.stderr.slice(-500)}`);
-      imageInfo = await inspect();
-    }
-    const [imageId, imagePlatform] = imageInfo.stdout.trim().split(" ");
-    if (plan.platform && !imageInfo.code && imagePlatform !== plan.platform.os + "/" + plan.platform.architecture) {
-      throw new Error("Docker image platform differs from the approved target");
-    }
-    if (imageInfo.code || !/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("cannot identify provisioned Docker image");
+    const imageId = await resolveDockerImage(plan, options?.imageId);
     const network = await run("docker", ["network", "create", "--internal", net]);
     if (network.code) throw new Error(`network creation failed: ${network.stderr}`);
     try {

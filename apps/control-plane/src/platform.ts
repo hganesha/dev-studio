@@ -2,6 +2,7 @@ import { nativePlatform } from "../../../packages/common/platform.ts";
 import { WorkspaceObjects } from "../../../packages/artifact-store/workspace-objects.ts";
 import { createRunnerCredentials } from "./runner-credentials.ts";
 import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
+import { createManagedRuntime } from "../../../packages/managed-runtime/controller.ts";
 import { validateChecks } from "../../../packages/verification-engine/workflows.ts";
 import { validateRehearsalInventory } from "../../../packages/verification-engine/rehearsal-inventory.ts";
 import { packageKey } from "../../../packages/persistence/store.ts";
@@ -110,6 +111,13 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const objects = new WorkspaceObjects(dataDir);
   const remoteJobs = new RunnerJobs(objects, id => scope.scopesOf.execution(id)[0]);
   remoteJobs.journal = opts.database;
+  const managedPool = createManagedRuntime(dataDir, {
+    runners: () => Object.values(store.state.runners),
+    online: id => remoteJobs.available(id),
+    busy: id => Object.values(store.state.executions).some(ex => ex.placement?.runnerId === id &&
+      !["Succeeded", "Failed", "Interrupted", "Cancelled"].includes(ex.state)) ||
+      Object.values(store.state.leases).some(lease => lease.runnerId === id && lease.status === "active"),
+  });
   const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { remote: new PullRuntimeAdapter(remoteJobs, artifacts,
     // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
     ({ runnerId, poolId }) => secrets.forRunner({ runnerId, environmentId: environmentFor(Object.values(store.state.settings?.environments ?? {}), "remote", poolId)?.id })) };
@@ -185,7 +193,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
       // daemon-backed runners that stop heartbeating are treated as offline (never scheduled)
       const stale = !r.declaredOnly && r.poolId !== "local" && r.lastHeartbeat && Date.now() - Date.parse(r.lastHeartbeat) > 45_000;
       return { ...r, status: stale ? "offline" as const : r.status,
-        executionUnavailable: !r.declaredOnly && !localIds.has(r.runnerId) && (r.jobTransport !== "pull-v1" || !remoteJobs.available(r.runnerId)) ? "runner job channel is offline or disabled" : undefined,
+        executionUnavailable: managedPool ? managedPool.unavailable(r) : !r.declaredOnly && !localIds.has(r.runnerId) && (r.jobTransport !== "pull-v1" || !remoteJobs.available(r.runnerId)) ? "runner job channel is offline or disabled" : undefined,
         reserved: { cpu: mine.reduce((a, b) => a + b.cpu, 0), memoryGB: mine.reduce((a, b) => a + b.memoryGB, 0) } };
     });
   };
@@ -202,7 +210,7 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: planningHarness, fetcher: opts.modelFetcher });
   const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
-  const engine = new WorkflowEngine({ hosted, verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
+  const engine = new WorkflowEngine({ hosted, managedPool, workspaceOfTask: scope.workspaceOfTask, verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     admitExecution: opts.workspaceLimitsFile ? workspaceAdmission(opts.workspaceLimitsFile, store.state, scope.workspaceOfTask) : undefined,
     prepareCredential: credentials.prepare,
     scopedTiers: id => scope.tierTableFor(id),
@@ -802,8 +810,9 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   }
 
   const hb = hosted ? undefined : setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb?.unref();
-  return { hosted, dataDir, store, ledger, artifacts, registry, prompts, secrets, credentials, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
-    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
+  managedPool?.start(message => console.error(message));
+  return { hosted, managedPool, dataDir, store, ledger, artifacts, registry, prompts, secrets, credentials, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+    stopHeartbeat: () => { managedPool?.stop(); clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
     plannerRoutes, // wave3-B3
     githubMerge, mergesReconciled, // wave3-B1
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,

@@ -156,11 +156,15 @@ function authorized(request: FastifyRequest, identity: Identity) {
 }
 
 export function installAccess(app: FastifyInstance, config: AccessConfig,
-  audit?: (entry: { identity: Identity; route: string; method: string; status: number }) => void) {
+  audit?: (entry: { identity: Identity; route: string; method: string; status: number }) => void,
+  workload?: (authorization?: string) => Identity | undefined) {
   app.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "private, no-store").header("X-Content-Type-Options", "nosniff");
     if (config.sessions?.handles(request)) return;
-    const identity = authenticate(request.headers.authorization, config.credentials) ?? config.sessions?.authenticate(request);
+    if (workload && request.method === "POST" && request.routeOptions.url === "/api/runners/enroll") return;
+    const worker = workload?.(request.headers.authorization);
+    const identity = worker ?? authenticate(request.headers.authorization, config.credentials) ?? config.sessions?.authenticate(request);
+    if (identity?.role === "runner" && workload && !worker) return reply.code(401).send({ error: "managed worker enrollment is required" });
     if (!identity && config.sessions) {
       if (request.method === "GET" && request.url === "/" && !request.headers.authorization) return reply.redirect("/auth/login");
       return reply.code(401).send({ error: "Sign in to Studio at /auth/login." });
@@ -174,6 +178,7 @@ export function installAccess(app: FastifyInstance, config: AccessConfig,
   });
   app.addHook("preHandler", async (request, reply) => {
     if (config.sessions?.handles(request)) return;
+    if (workload && request.method === "POST" && request.routeOptions.url === "/api/runners/enroll") return;
     if (!request.studioIdentity || !authorized(request, request.studioIdentity)) return reply.code(403).send({ error: "operation forbidden for this identity" });
   });
   app.addHook("onResponse", async (request, reply) => {

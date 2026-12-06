@@ -172,7 +172,18 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
       executions: Object.values(S().executions).filter((e) => e.planId === id), modelTiers: p.plannedTiers(id) };
   };
   app.get("/api/plans/:id", wrap(async (req) => planView(req.params.id)));
-  app.post("/api/plans/:id/approve", wrap(async (req) => { await p.refreshDocker(); p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by, req.body?.executionTarget); return planView(req.params.id); }));
+  app.post("/api/plans/:id/approve", wrap(async (req) => {
+    await p.refreshDocker();
+    const plan = S().plans[req.params.id];
+    let target = req.body?.executionTarget;
+    if (plan && !plan.approved && p.managedPool) {
+      const workspace = p.scope.workspaceOfTask(S().initiatives[plan.initiativeId]);
+      const runnerId = await p.managedPool.ensureCapacity(workspace, target?.runnerId);
+      target = { ...target, runnerId, runtime: target?.runtime ?? "docker" };
+    }
+    p.approvePlan(req.params.id, req.studioIdentity?.id ?? req.body?.by, target);
+    return planView(req.params.id);
+  }));
   // publishing a step's repository as a package: chosen before approval, never carries a credential value
   app.get("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.publishing(req.params.id, req.params.pkg)));
   app.put("/api/plans/:id/packages/:pkg/publishing", wrap(async (req) => p.setPublishing(req.params.id, req.params.pkg,
@@ -310,6 +321,8 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
     const r = req.body as RunnerRegistration;
     validateRunner(r);
     if (req.studioIdentity?.poolId && req.studioIdentity.poolId !== (r.poolId || "daemon")) return err(reply, "runner is assigned to another pool", 403);
+    if (p.managedPool && (req.studioIdentity?.role !== "runner" || !r.runnerId.startsWith("vm-") ||
+        r.poolId !== p.managedPool.policy.poolId || r.managedImages !== true)) throw new Error("managed worker enrollment required");
     if (r.runnerId === p.local.runnerId || r.runnerId === p.local.runnerId + "-docker") throw new Error("runnerId collides with the in-process local runner");
     if (r.poolId === "local") throw new Error("daemon registration cannot claim the local runner pool");
     const rec: RunnerRegistration = { ...r, declaredOnly: false,
