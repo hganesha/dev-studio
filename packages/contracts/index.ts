@@ -370,6 +370,7 @@ export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTie
   "harnessIntegrations", // wave2-B3
   "skillProfile", // wave2-B4
   "executionProfile", // wave2-B2
+  "plannerRoute", // wave3-B3
 ] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
@@ -389,9 +390,37 @@ export interface ScopedDefaults {
   skillProfile?: SkillProfileEntry[];
   /** wave2-B2: the ID of an execution profile in the scope's Studio workspace */
   executionProfile?: string;
+  /** wave3-B3: where a task's plan comes from when it is broken into steps; unset means an installed harness, as before */
+  plannerRoute?: PlannerRoute;
+}
+// wave3-B3: planner routes (docs/runtime-expansion-plan.md Phase 3)
+/**
+ * Where a project's plans come from, as the scoped setting `plannerRoute`. `harness` runs an installed Pi, Claude or Codex CLI
+ * over a read-only snapshot (one named harness, or the usual preference). `api` sends the planning prompt, with no tools, to
+ * a model connection's Responses (OpenAI) or Messages (Anthropic) API; `allowHarnessFallback` lets a failed API route fall
+ * back to the harness route. `DEVSTUDIO_PLANNER_HARNESS` still overrides either, as an operator setting.
+ */
+export type PlannerRoute = { kind: "harness"; harness?: HarnessId }
+  | { kind: "api"; connectionId: string; model: string; allowHarnessFallback?: boolean };
+/** What a plan records of the route it came from. Never a key. */
+export interface PlanPlannerRoute {
+  kind: "harness" | "api";
+  /** the scope that chose the route, or "operator" for DEVSTUDIO_PLANNER_HARNESS */
+  source: SettingScope | "operator";
+  /** api: the connection, its provider and the origin the prompt was sent to */
+  connectionId?: string;
+  provider?: ModelProvider;
+  origin?: string;
+  /** api: the model asked for, and the model the provider said answered */
+  model?: string;
+  reportedModel?: string;
+  /** the harness that answered (the harness route, or the fallback) */
+  harness?: string;
+  /** an API route that failed, and either fell back to the harness route or left the standard plan: why */
+  fallbackReason?: string;
 }
 // wave2-B3
-export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
+export type HarnessIntegrationSettings =Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
 // wave2-B4: project skill profiles (docs/harness-skills-catalog.md §3)
 /** One skill of a profile: a registered skill ID and, for a bundled skill, the binding policy its lock starts with. */
 export interface SkillProfileEntry { skill: string; bindingPolicy?: SkillBindingPolicy }
@@ -499,6 +528,8 @@ export interface ExecutionPlan {
   promptVariant?: string;
   /** wave2-B2: the execution profile the plan was made with, pinned. The approved digest covers it only when present. */
   executionProfile?: PlanExecutionProfile;
+  /** wave3-B3: the planning route a model-proposed plan came from. Absent on older plans and on plans not broken into steps. */
+  plannerRoute?: PlanPlannerRoute;
 }
 
 /** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */

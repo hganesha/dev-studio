@@ -52,6 +52,7 @@ import { environmentFor } from "../../../packages/environment-factory/run-enviro
 import { createScopeService } from "./scope.ts";
 import { HARNESS_IDS } from "./harness-integrations.ts"; // wave2-B3
 import { createModelConnectionService } from "./model-connections.ts"; // wave2-B2
+import { createPlannerRouteService } from "./planner-route.ts"; // wave3-B3
 import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
@@ -159,7 +160,9 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
-  const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
+  // wave3-B3: each task's plannerRoute picks the installed harness (opts.planProposer in tests) or a model connection's API
+  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: opts.planProposer ?? new HarnessPlanProposer(), fetcher: opts.modelFetcher });
+  const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     scopedTiers: id => scope.tierTableFor(id),
@@ -745,6 +748,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
   return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
     stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); }, githubSettings, selectGitHub, githubCi,
+    plannerRoutes, // wave3-B3
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
