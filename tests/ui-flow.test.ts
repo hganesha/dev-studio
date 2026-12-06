@@ -437,6 +437,40 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await call("PUT", "/scopes/workspace/default/settings", { revision: locked.revision, clear: ["rkp"], unlock: ["rkp"] });
   });
 
+  // wave2-B4: a project skill profile, suggested from the scan, and its skills in the Plan drawer before approval
+  await t.test("skill profile: Projects suggests one from the scan, and the Plan drawer lets an approver drop a profile skill", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "shop-db-"));
+    mkdirSync(join(dir, "migrations"));
+    writeFileSync(join(dir, "migrations", "001_orders.sql"), "CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, total NUMERIC NOT NULL);\n");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "shop-db", scripts: { test: "true" } }) + "\n");
+    for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]]) execFileSync("git", args, { cwd: dir });
+    const repo = await studio.registerRepository(dir, "shop-db", { projectId: "side" });
+    await studio.inspectRepository(repo.id);
+
+    await page.goto(`${base}/#/settings/projects?project=side`);
+    const card = page.locator(".card", { hasText: "Skill profile" });
+    await see(card.getByText("Suggested from the repository scan"));
+    await see(card.getByText(/shop-db: SQL migrations present/).first());
+    await card.getByRole("button", { name: "Use the suggestion" }).click();
+    await see(card.getByRole("list", { name: "Profile skills" }).getByRole("listitem").filter({ hasText: "database.migration" }));
+    await card.getByRole("button", { name: "Save", exact: true }).click();
+    await see(card.getByText("Set here", { exact: true }));
+    await shot("b4-skill-profile");
+
+    // a plan in the project locks the profile's skills; the approver drops the migration before approving
+    const task = await call("POST", "/initiatives", { title: "Orders total", objective: "Add an order total", repositoryIds: [repo.id], workflow: "feature", checks: { test: "true" }, projectId: "side" });
+    await call("POST", `/initiatives/${task.id}/plan`, {});
+    await page.goto(`${base}/#/work/${task.id}/plan`);
+    await page.getByRole("button", { name: /^Open details for .*shop-db/ }).click();
+    const dialog = page.getByRole("dialog");
+    await see(dialog.getByText(/From the project skill profile, step 2 of 2/));
+    await shot("b4-plan-drawer-profile");
+    await dialog.getByRole("button", { name: "Drop from this step" }).nth(1).click();
+    await see(dialog.getByText(/From the project skill profile, step 1 of 1/));
+    assert.equal(await dialog.getByText("database.migration@1.1.0").count(), 0, "the dropped skill leaves the step");
+    await page.keyboard.press("Escape");
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
