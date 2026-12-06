@@ -329,3 +329,59 @@ async function exerciseInteractions(t: import("node:test").TestContext, mode: "n
     assert.equal(await checkedGit(source, "ls-tree", "--name-only", batch.acceptedHead!), "greeting.txt");
   }
 }
+
+// wave3-B4: Codex App Server approvals expire through the engine. A scripted App Server stands in for the `codex` executable
+// (tests/fixtures/codex-app-server-peer.cjs), so this runs with no Codex install: the approval carries its expiry, an
+// unanswered request is declined for Codex, which carries on, a late answer is refused with the reason, and an answer in
+// time still reaches Codex.
+test("Codex App Server approvals expire when no one answers, and a late answer is refused", { timeout: 60_000 }, async t => {
+  const bin = join(DATA, "scripted-codex-bin");
+  mkdirSync(bin, { recursive: true });
+  const peer = fileURLToPath(new URL("./fixtures/codex-app-server-peer.cjs", import.meta.url));
+  writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${peer}" "$@"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = bin + ":" + path;
+  t.after(() => { process.env.PATH = path; });
+
+  for (const answer of ["none", "approve"] as const) await t.test(answer === "none" ? "no one answers" : "an approver answers in time", async t => {
+    const data = join(DATA, "codex-expiry-" + answer);
+    const studio = await createPlatform({ dataDir: data });
+    // a loopback provider URL makes this an App Server session that needs no credential; the scripted peer never calls it
+    studio.harnesses.codex = codexAdapter({ mockProviderUrl: "http://127.0.0.1:9/v1" });
+    const { revision } = studio.scope.readScope("workspace", "default");
+    studio.scope.writeScope("workspace", "default", { revision, set: { approvalTimeoutMinutes: answer === "none" ? 0.01 : 5 } }, "test");
+    const source = join(data, "source");
+    mkdirSync(source);
+    await checkedGit(source, "init", "-q", "-b", "main");
+    const repo = await studio.registerRepository(source);
+    const initiative = await studio.createInitiative("Write notes", "Record the approval decision", [repo.id], "bootstrap", { test: "test -f notes.txt" });
+    const plan = await studio.planInitiative(initiative.id);
+    const wp = plan.packages[0];
+    wp.spec.execution.maxAttempts = 1;
+    studio.approvePlan(plan.id);
+    const execution = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness: "codex", network: "approved-registry" });
+    t.after(async () => { if (studio.engine.activeCount()) await studio.engine.cancel(execution.executionId).catch(() => {}); });
+    const approval = () => studio.engine.pendingInteractions(execution.executionId).find(i => i.kind === "approval");
+    await waitFor(() => !!approval()?.expiresAt || ["Failed", "Succeeded"].includes(execution.state), 20_000, 10);
+    assert.equal(execution.integration?.id, "codex.app-server", execution.error);
+    const pending = approval()!;
+    assert.ok(pending.kind === "approval" && pending.command === "touch approved.txt");
+    assert.ok(Date.parse(pending.expiresAt!) > Date.now() - 1000);
+    if (answer === "approve") await studio.engine.respondToInteraction(execution.executionId, pending.id, { kind: "approval", decision: "approve" }, "approver");
+    await waitFor(() => ["Failed", "Succeeded"].includes(execution.state), 20_000, 25);
+    assert.equal(execution.state, "Succeeded", execution.error);
+    const workspace = join(data, "workspaces", execution.workspaceId!);
+    assert.equal(readFileSync(join(workspace, "notes.txt"), "utf8"), `decision: ${answer === "none" ? "decline" : "accept"}\n`, "Codex received the decision");
+    const expired = studio.ledger.query({ executionId: execution.executionId, type: "agent.interaction.expired" });
+    const responded = studio.ledger.query({ executionId: execution.executionId, type: "agent.interaction.responded" });
+    if (answer === "approve") {
+      assert.equal(expired.length, 0);
+      assert.equal(responded.length, 1);
+      return;
+    }
+    assert.deepEqual(expired.map(e => e.payload), [{ id: pending.id, kind: "approval", decision: "deny", reason: "no one answered in time", expiresAt: pending.expiresAt }]);
+    assert.equal(responded.length, 0, "no person answered");
+    await assert.rejects(studio.engine.respondToInteraction(execution.executionId, pending.id, { kind: "approval", decision: "approve" }),
+      /no one answered in time/);
+  });
+});

@@ -7,11 +7,13 @@ import { ActivityFeed, Timeline } from "./timeline";
 import { SkillEvidence } from "./SkillEvidence";
 import { ToolEvidence } from "./ToolEvidence"; // wave 2 merge: chunk A's tool evidence
 import { Steering } from "./Steering"; // wave2-B3
+import { ChildSessions, groupChildren } from "./ChildSessions"; // wave3-B4
 import type { AgentInteraction, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import type { AttentionItem, PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 
 const LIVE = ["Requested", "Provisioning", "Hydrating", "Running", "Checkpointing", "Verifying"];
-const INTERACTION_EVENTS = new Set(["agent.user_input.requested", "agent.approval.requested", "agent.interaction.resolved"]);
+const INTERACTION_EVENTS = new Set(["agent.user_input.requested", "agent.approval.requested", "agent.interaction.resolved",
+  "agent.interaction.expired"]); // wave3-B4
 const HARNESSES = ["codex", "claude", "opencode", "pi", "fixture"];
 
 function BuildPreview({ executionId, preview }: { executionId: string; preview: NonNullable<ExecutionEvidence["preview"]> }) {
@@ -28,6 +30,13 @@ function BuildPreview({ executionId, preview }: { executionId: string; preview: 
   </details>;
 }
 
+/** wave3-B4: when Studio refuses an unanswered permission request, in words for the approval card. */
+export function expiryWords(expiresAt: string, now = Date.now()): string {
+  const left = Math.round((Date.parse(expiresAt) - now) / 60_000);
+  const when = left < 1 ? "in under a minute" : left < 90 ? `in about ${left} min` : `in about ${Math.round(left / 60)} h`;
+  return `Expires at ${time(expiresAt)} (${when}). If no one answers by then, Studio refuses it and the agent carries on without it.`;
+}
+
 function InteractionCard({ request, executionId, canRespond, reload }: {
   request: AgentInteraction; executionId: string; canRespond: boolean; reload: () => void;
 }) {
@@ -41,6 +50,7 @@ function InteractionCard({ request, executionId, canRespond, reload }: {
       {request.reason && <p>{request.reason}</p>}
       {request.command && <pre className="code" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{request.command}</pre>}
       {request.paths?.length ? <ul>{request.paths.map(path => <li className="mono" key={path}>{path}</li>)}</ul> : null}
+      {request.expiresAt && <p className="dim approval-expiry">{expiryWords(request.expiresAt)}</p>}
       {canRespond ? <div className="row gap" style={{ marginTop: 14 }}>
         <Btn kind="primary" disabled={!!busy} busy={busy === "Approve once"}
           onClick={() => submit("approval", { decision: "approve" }, "Approve once")}>Approve once</Btn>
@@ -123,6 +133,10 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
   const { busy, run } = useAction();
   const ex = detail?.execution?.executionId === exId ? detail.execution : undefined;
   const live = ex && LIVE.includes(ex.state);
+  // wave3-B4: subagent events sit under the parent attempt, apart from its own activity
+  const attemptEvents = events.filter(event => event.executionId === exId);
+  const { own, children } = groupChildren(attemptEvents, !!live);
+  const sessionStarted = children.length > 0 || attemptEvents.some(event => event.eventType === "agent.execution.started");
   const changed = () => { void reload(); onChanged(); };
   // a link to one request (from an attention item) brings it into view once its attempt is loaded
   const pending = ex ? detail?.interactions as AgentInteraction[] | undefined : undefined;
@@ -193,8 +207,9 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
           </Card>
 
           <Card title="What the agent did" extra={<Btn small kind="ghost" onClick={() => setRaw(!raw)}>{raw ? "Hide raw events" : "Show raw events"}</Btn>}>
-            {raw ? <Timeline events={events} max={460} /> : <ActivityFeed events={events} max={320} />}
+            {raw ? <Timeline events={events} max={460} /> : <ActivityFeed events={own} max={320} />}
           </Card>
+          {sessionStarted && <ChildSessions sessions={children} />}
 
           {checks.length > 0 && <Card title="Independent checks">
             <div className="stack" style={{ gap: 8 }}>{checks.map((c: any) => <div key={c.name}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b><div className="dim">{c.detail}</div></div>)}</div>

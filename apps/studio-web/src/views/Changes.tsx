@@ -7,6 +7,7 @@ import type { PackageSummary } from "../../../../packages/workflow-runtime/summa
 import type { ExecutionAttempt, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import { SkillEvidence } from "./SkillEvidence";
 import { ToolEvidence } from "./ToolEvidence"; // wave 2 merge: chunk A's tool evidence
+import { ChildSessions, groupChildren } from "./ChildSessions"; // wave3-B4
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
 
@@ -74,6 +75,8 @@ function StepChange({ exec, title, repository, startOpen }: { exec: any; title: 
       </Disclosure>}
       <SkillEvidence evidence={d.execution?.skillEvidence} card={false} />
       <ToolEvidence attempt={d.execution} card={false} />
+      {/* wave3-B4: the same subagent grouping as Run */}
+      <ChildSessions sessions={groupChildren(d.events ?? [], false).children} card={false} />
       {d.changeSet ? <>
         <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
         {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}

@@ -57,6 +57,7 @@ export function plainEvent(e: any): Activity | null {
     case "agent.approval.requested": return row(`Asked your permission${p.reason ? `: ${clip(String(p.reason), 100)}` : ""}`, "attention");
     case "agent.user_input.requested": return row("Asked you a question", "attention");
     case "agent.interaction.resolved": case "agent.interaction.responded": return row("You answered");
+    case "agent.interaction.expired": return row("No one answered a permission request in time, so it was refused", "attention"); // wave3-B4
     case "policy.network.consent": return row("You allowed network access for this task");
     case "change.scope.violation": return row("Changed files outside its allowed area", "attention");
     case "agent.execution.interrupted": return row("Interrupted", "attention");
@@ -73,7 +74,10 @@ export function plainEvent(e: any): Activity | null {
 /** Short plain-language activity feed derived from events. */
 export function ActivityFeed({ events, max }: { events: any[]; max?: number }) {
   const ref = useRef<HTMLDivElement>(null);
-  const items = events.map(plainEvent).filter((x): x is Activity => !!x);
+  // wave3-B4: a request Studio refused at its expiry was not answered by a person, so its close is not "You answered"
+  const expired = new Set(events.filter(e => e.eventType === "agent.interaction.expired").map(e => e.payload?.id));
+  const items = events.filter(e => !(e.eventType === "agent.interaction.resolved" && expired.has(e.payload?.id)))
+    .map(plainEvent).filter((x): x is Activity => !!x);
   useEffect(() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [items.length]);
   if (!items.length) return <div className="empty">Nothing yet. Updates appear here as the agent works.</div>;
   return <div className="feed" ref={ref} style={{ maxHeight: max }}>

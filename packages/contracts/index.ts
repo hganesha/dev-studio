@@ -370,6 +370,7 @@ export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTie
   "harnessIntegrations", // wave2-B3
   "skillProfile", // wave2-B4
   "executionProfile", // wave2-B2
+  "approvalTimeoutMinutes", // wave3-B4
 ] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
@@ -389,7 +390,16 @@ export interface ScopedDefaults {
   skillProfile?: SkillProfileEntry[];
   /** wave2-B2: the ID of an execution profile in the scope's Studio workspace */
   executionProfile?: string;
+  /**
+   * wave3-B4: minutes an agent's permission request waits for an answer before Studio refuses it. Never later than the
+   * attempt's own time limit. The seed is DEFAULT_APPROVAL_TIMEOUT_MINUTES.
+   */
+  approvalTimeoutMinutes?: number;
 }
+// wave3-B4: approval expiry (docs/workchunk-w3b-merge-requests-planning.md, B4)
+export const DEFAULT_APPROVAL_TIMEOUT_MINUTES = 30;
+/** What Studio records, and answers a late reply with, when nobody answered a permission request before it expired. */
+export const APPROVAL_EXPIRED_REASON = "no one answered in time";
 // wave2-B3
 export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
 // wave2-B4: project skill profiles (docs/harness-skills-catalog.md §3)
@@ -1021,7 +1031,9 @@ export interface AgentQuestion {
 }
 export type AgentInteraction =
   | { id: string; kind: "question"; questions: AgentQuestion[] }
-  | { id: string; kind: "approval"; tool: "command" | "file-change"; reason?: string; command?: string; paths?: string[] };
+  | { id: string; kind: "approval"; tool: "command" | "file-change"; reason?: string; command?: string; paths?: string[];
+      /** wave3-B4: when Studio refuses the request if nobody has answered it. Requests recorded before expiry existed have none and wait as before. */
+      expiresAt?: string };
 export type AgentInteractionResponse =
   | { kind: "question"; answers: Record<string, string> }
   | { kind: "approval"; decision: ApprovalDecision };
@@ -1035,6 +1047,7 @@ export interface AgentEvent {
   text?: string;
   tool?: string;
   data?: unknown;
+  child?: { id: string; label?: string; parentToolCallId?: string }; // wave3-A contract (child events), added early by B4 for the Run view
 }
 
 export interface CodingHarnessAdapter {
