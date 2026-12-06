@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -87,11 +87,23 @@ test("PostgreSQL migration, job fences, outbox replay, controller loss and App r
   assert.deepEqual(readFileSync(p.store.path), previous);
   restarted.stopHeartbeat();
   db.close();
+  const snapshot = join(root, "volume");
+  const volume = (action: string) => execFileSync(process.execPath, ["--import", "tsx", "scripts/hosted-backup.ts", action, snapshot], {
+    encoding: "utf8", stdio: "pipe", env: { ...process.env, DEVSTUDIO_DATA: dir, DEVSTUDIO_POSTGRES_FILE: config, DEVSTUDIO_SECRETS_KEY_FILE: keyFile },
+  });
+  assert.match(volume("backup"), /Backed up/);
   const backup = join(root, "backup");
   pg("pg_dump", "-h", root, "-Fc", "-f", backup, "postgres");
   pg("createdb", "-h", root, "restored");
   pg("pg_restore", "-h", root, "--exit-on-error", "-d", "restored", backup);
+  const old = dir + "-before-recovery";
+  renameSync(dir, old);
+  t.after(() => rmSync(old, { recursive: true, force: true }));
+  // The same database installation at a different point in time is unsafe.
+  select("UPDATE studio.installation SET prompts='{}'");
+  assert.throws(() => volume("restore"), /does not match this volume/);
   use("restored");
+  assert.match(volume("restore"), /Restored/);
   db = new PostgresPersistence(dir, config);
   assert.deepEqual(db.initial.state.deliveries, JSON.parse(JSON.stringify(restarted.store.state.deliveries)));
   assert.equal(db.initial.events.at(-1)?.sequence, restarted.ledger.cursor);

@@ -40,7 +40,7 @@ For the CLI, set DEVSTUDIO_API to the public origin plus /api. Run `npm run cli 
 
 ## Offline backup and recovery
 
-The following commands cover the single-writer file store. Use a coordinated database and volume snapshot when running with PostgreSQL. Drain jobs and publication, stop Studio and verify the service is inactive. As the service account, set DEVSTUDIO_DATA and DEVSTUDIO_SECRETS_KEY_FILE as in the unit. Point the backup command at a new directory on protected storage.
+These commands snapshot the profile. For PostgreSQL, also take a [coordinated database dump](../../docs/deployment-recovery.md) while the service remains stopped. Keep DEVSTUDIO_POSTGRES_FILE configured for both commands. Restore the database first. The volume restore checks its installation ID and logical digest before making the directory visible. Drain jobs and publication, stop Studio and verify the service is inactive. As the service account, set DEVSTUDIO_DATA and DEVSTUDIO_SECRETS_KEY_FILE as in the unit. For a pinned cloud key use DEVSTUDIO_CLOUD_STORE_FILE with access to the same secret versions. Keep the key and all credential files separate from the profile and backup. Point the backup command at a new directory on protected storage.
 
 ```sh
 node --import tsx scripts/hosted-backup.ts backup /mnt/protected/snapshot-1

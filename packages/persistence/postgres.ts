@@ -36,7 +36,7 @@ function readSeed(dir: string): ProfileData {
 
 const marker = ".studio-postgres.json";
 export function databaseProfile(dir: string) {
-  return existsSync(join(dir, marker));
+  return existsSync(join(dir, marker)) || existsSync(join(dir, marker + ".pending"));
 }
 
 export interface JobJournal {
@@ -55,7 +55,7 @@ export class PostgresPersistence implements JobJournal {
 
   constructor(dir: string, configFile: string, migrate = false) {
     const file = join(dir, marker);
-    const existing = databaseProfile(dir);
+    const existing = existsSync(file);
     if (existing && migrate) throw Error("This profile already uses PostgreSQL.");
     if (!existing && !migrate) throw Error("Run the PostgreSQL import on the stopped profile before startup.");
     const pending = file + ".pending";
