@@ -104,6 +104,8 @@ test("the Deliver tab shows a group of repositories, what failed, and that nothi
     setGroup("publishing", "Delivering to 2 repositories together.");
     studio.store.mutate(s => { s.batches["BATCH-API"].state = "published"; s.batches["BATCH-WEB"].state = "validated"; });
     await see(page.getByText("Delivering to 2 repositories together.").first());
+    // the text can match an element already on screen, so wait for the page to drop the previous state's alert
+    await page.getByRole("alert").first().waitFor({ state: "detached", timeout: 15_000 });
     assert.equal(await page.getByRole("alert").count(), 0);
   });
 
