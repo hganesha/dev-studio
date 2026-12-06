@@ -157,7 +157,9 @@ npm run runner -- --api https://studio.example.com/api --id builder-07 --jobs --
 
 Without `--jobs`, the worker only reports inventory. Use `--runtime native` for a trusted native worker. Enroll only machines authorized to read the source and Git history reachable from the approved commit.
 
-Studio can use existing workers. Provisioning cloud fleets requires separate infrastructure. See the [desktop deployment acceptance record](docs/desktop-d1-d5-acceptance.md) for tested configurations and remaining release checks.
+The [deployment options plan](docs/deployment-options-plan.md) compares macOS and Windows desktops, hybrid workers and cloud installations. For a controller that delegates repository commands to workers, follow the [hosted pilot guide](deploy/hosted/README.md). It covers OIDC, the CLI, GitHub App delivery, TLS, backups and monitoring. See [PostgreSQL recovery](docs/deployment-recovery.md) for standby and migration.
+
+The managed Docker pilot has separate [AWS](deploy/aws/README.md), [Azure](deploy/azure/README.md) and [GCP](deploy/gcp/README.md) adapters. Review the [deployment qualification record](docs/deployment-qualification.md) before choosing a target. It distinguishes local checks from release tests that require hardware, credentials or a cloud environment.
 
 ## CLI, API, and development
 
