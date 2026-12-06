@@ -59,6 +59,7 @@ const LABELS: Record<string, string> = {
   "agent.user_input.requested": "Agent asked a question",
   "agent.interaction.resolved": "Agent's request settled",
   "agent.interaction.responded": "You answered",
+  "agent.interaction.expired": "No one answered in time", // wave3-B4
   "agent.execution.interrupted": "Agent interrupted",
   "agent.checkpoint.created": "Progress saved",
   "agent.execution.completed": "Agent finished",

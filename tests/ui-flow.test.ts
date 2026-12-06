@@ -16,7 +16,8 @@ import { compileToolManifest, toolGrant } from "../packages/studio-tools/registr
 import { dispatchable, ELIGIBILITY_LABEL, previewReadiness, runnerCounts, runnerEligibility, smallestWorkload } from "../apps/studio-web/src/runnerReadiness.ts";
 import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
-import { groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
+import { expiryWords, groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
+import { groupChildren } from "../apps/studio-web/src/views/ChildSessions.tsx"; // wave3-B4
 
 /**
  * Browser smoke test for the workflow spine: describe a task, approve the plan, let the work run, review, deliver.
@@ -61,6 +62,21 @@ test("calm baseline: readiness, provenance, check wording and retries read hones
 
   const grouped = groupAttempts([{ workPackageId: "WP-02", attempt: 1 }, { workPackageId: "WP-01", attempt: 2 }, { workPackageId: "WP-01", attempt: 1 }, { workPackageId: "WP-01", attempt: 3 }]);
   assert.deepEqual(grouped.map(g => [g.step, g.latest.attempt, g.earlier.map(e => e.attempt)]), [["WP-02", 1, []], ["WP-01", 3, [2, 1]]]);
+});
+
+// wave3-B4: the subagent tree's read model, and the approval card's expiry words, without a browser
+test("subagents group under their parent attempt in order, and an approval says when it expires", () => {
+  const ev = (eventId: string, payload: object) => ({ eventId, eventType: "agent.message", timestamp: "2026-12-01T10:00:00.000Z", payload });
+  const events = [ev("1", { text: "parent" }), ev("2", { text: "a1", child: { id: "a", label: "Alpha" } }), ev("3", { text: "b1", child: { id: "b" } }),
+    ev("4", { text: "a2", kind: "completed", child: { id: "a" } }), ev("5", { text: "b2", level: "error", child: { id: "b", label: "Beta" } })];
+  const live = groupChildren(events, true);
+  assert.deepEqual(live.own.map(e => e.eventId), ["1"]);
+  assert.deepEqual(live.children.map(c => [c.id, c.label, c.state, c.events.map(e => e.eventId)]), [["a", "Alpha", "done", ["2", "4"]], ["b", "Beta", "failed", ["3", "5"]]]);
+  assert.deepEqual(groupChildren([ev("6", { text: "c", child: { id: "c" } })], false).children.map(c => [c.label, c.state]), [["c", "stopped"]]);
+  assert.deepEqual(groupChildren([ev("7", { text: "only the parent" })], true).children, [], "no child events: no tree to draw");
+  const now = Date.parse("2026-12-01T10:00:00.000Z");
+  assert.match(expiryWords("2026-12-01T10:30:00.000Z", now), /\(in about 30 min\)\. If no one answers by then, Studio refuses it and the agent carries on without it\.$/);
+  assert.match(expiryWords("2026-12-01T10:00:20.000Z", now), /in under a minute/);
 });
 
 test("create a task, approve, run, review and deliver it in the browser", { timeout: 150_000 }, async t => {
@@ -757,6 +773,77 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.locator(".now-line", { hasText: "The last delivery only partly went through." }));
     await shot("b5-attention-partial");
     studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
+  });
+
+  // wave3-B4 (Calm Slice 3): a harness's own subagents under the parent attempt, and the approval card's expiry. No adapter
+  // reports child events yet (chunk A adds them), so the ledger is seeded with what the engine records from AgentEvent.child.
+  await t.test("subagents: Run and Review group a parent's two children under it, a parent with none says so, and an approval shows its expiry", async () => {
+    const task = await studio.createInitiative("Seeded subagents", "Seeded child events for wave 3 B4", ini.repositoryIds, "demo");
+    const plan = await studio.planInitiative(task.id);
+    studio.approvePlan(plan.id);
+    const [first, second] = plan.packages;
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    studio.store.mutate(s => {
+      const add = (executionId: string, wp: typeof first, extra: object = {}) => {
+        s.executions[executionId] = { executionId, attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture", state: "Running",
+          idempotencyKey: executionId, startedAt: iso(60), steering: [], evidenceRef: "artifact://sha256/none", ...extra } as any;
+      };
+      add("EX-B4-TREE", first);
+      add("EX-B4-NONE", second);
+      s.packageStates[packageKey(plan.id, first.metadata.id)].state = "Running";
+      s.packageStates[packageKey(plan.id, second.metadata.id)].state = "Running";
+    });
+    const emit = (executionId: string, wp: typeof first, eventType: string, payload: object) =>
+      studio.ledger.emitEvent({ eventType, initiativeId: task.id, executionId, workPackageId: wp.metadata.id, payload });
+    const research = { id: "research", label: "Research the API", parentToolCallId: "delegate-1" };
+    const review = { id: "review", label: "Review the change" };
+    for (const [ex, wp] of [["EX-B4-TREE", first], ["EX-B4-NONE", second]] as const) emit(ex, wp, "agent.execution.started", { harness: "fixture", attempt: 1 });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Parent is splitting the work" });
+    emit("EX-B4-TREE", first, "agent.tool.started", { tool: "read", text: "docs/api.md", child: research });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Research found two endpoints", child: research });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Reviewer is reading the diff", child: review });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "completed", text: "Research finished", child: research });
+    emit("EX-B4-NONE", second, "agent.message", { level: "info", kind: "message", text: "Working alone" });
+    const expiresAt = new Date(Date.now() + 12 * 60_000).toISOString();
+    const approval = { id: "INT-B4", kind: "approval", tool: "command", command: "npm install", reason: "install dependencies", expiresAt };
+    const pending = studio.engine.pendingInteractions.bind(studio.engine);
+    studio.engine.pendingInteractions = ((id: string) => id === "EX-B4-TREE" ? [approval] : pending(id)) as typeof studio.engine.pendingInteractions;
+    t.after(() => { studio.engine.pendingInteractions = pending; });
+
+    await page.goto(`${base}/#/work/${task.id}/run?pkg=${first.metadata.id}&ex=EX-B4-TREE`);
+    const tree = page.getByRole("list", { name: "Subagents" });
+    await see(tree);
+    const children = tree.getByRole("listitem");
+    assert.equal(await children.count(), 2, "two children under the parent");
+    const researchItem = page.getByRole("listitem", { name: "Subagent Research the API" });
+    await see(researchItem.locator(".badge", { hasText: "Done" }));
+    await see(page.getByRole("listitem", { name: "Subagent Review the change" }).locator(".badge", { hasText: "Working" }));
+    await researchItem.locator("summary").click(); // a finished child starts folded
+    assert.deepEqual(await researchItem.locator(".feed-row > span:last-child").allInnerTexts(), ["Reading docs/api.md", "Research found two endpoints", "Research finished"],
+      "the child's own events, in order");
+    const feed = page.locator(".card", { has: page.getByRole("heading", { name: "What the agent did" }) });
+    await see(feed.getByText("Parent is splitting the work"));
+    assert.equal(await feed.getByText("Research found two endpoints").count(), 0, "a child's events sit under the child, not in the parent's feed");
+    // the approval card says when Studio refuses the request
+    await see(page.getByText(/Expires at .* \(in about 12 min\)\. If no one answers by then, Studio refuses it/));
+    await shot("b4-subagents-run");
+
+    await page.goto(`${base}/#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-B4-NONE`);
+    await see(page.getByText("This agent does not report its subagents."));
+    assert.equal(await page.getByRole("list", { name: "Subagents" }).count(), 0, "no empty tree");
+
+    // Review keeps the same grouping
+    await page.goto(`${base}/#/work/${task.id}/review?ex=EX-B4-TREE`);
+    const reviewTree = page.getByRole("list", { name: "Subagents" });
+    await see(reviewTree);
+    assert.equal(await reviewTree.getByRole("listitem").count(), 2);
+    await see(page.getByRole("listitem", { name: "Subagent Review the change" }).locator(".badge", { hasText: "Stopped with the attempt" }));
+    await shot("b4-subagents-review");
+
+    studio.store.mutate(s => {
+      for (const id of ["EX-B4-TREE", "EX-B4-NONE"]) { s.executions[id].state = "Cancelled"; s.executions[id].endedAt = iso(0); }
+      s.initiatives[task.id].status = "cancelled";
+    });
   });
 
   // a second task left at the plan stage, so the primary button is on screen for the layout checks

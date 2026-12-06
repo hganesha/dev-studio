@@ -1,5 +1,6 @@
 import {
   DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID, SCOPED_SETTING_KEYS,
+  DEFAULT_APPROVAL_TIMEOUT_MINUTES, // wave3-B4
   type ComplexityLevel, type EffectiveSetting, type EngineeringEvent, type HarnessId, type Initiative, type ModelTierTable, type Project,
   type ScopedDefaults, type ScopedSettingKey, type ScopedSettingsRecord, type SettingLock, type SettingScope, type StudioWorkspace,
   type SkillSpec,
@@ -30,7 +31,8 @@ export class ScopeError extends Error {
 }
 
 /** The shipped values: the active prompt revisions, the built-in tier table, no repository study, no decomposition. */
-const SEED: Required<Pick<ScopedDefaults, "modelTiers" | "decompose">> & ScopedDefaults = { modelTiers: {}, rkp: null, decompose: false };
+const SEED: Required<Pick<ScopedDefaults, "modelTiers" | "decompose">> & ScopedDefaults = { modelTiers: {}, rkp: null, decompose: false,
+  approvalTimeoutMinutes: DEFAULT_APPROVAL_TIMEOUT_MINUTES }; // wave3-B4
 const SETTABLE_SCOPES = ["installation", "workspace", "project", "repository"] as const;
 type SettableScope = typeof SETTABLE_SCOPES[number];
 /** Scopes whose policy can lock a key against narrower scopes. */
@@ -292,6 +294,13 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     return entry && { ...entry, ...(resolved.lock && { lock: { scope: resolved.lock.scope, reason: resolved.lock.reason } }) };
   }
 
+  // wave3-B4: how long a task's permission requests wait for an answer, in minutes (the engine caps it at the attempt's limit)
+  function approvalTimeoutFor(initiativeId: string): number {
+    if (!S().initiatives[initiativeId]) return DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+    const resolved = value({ initiativeId }, "approvalTimeoutMinutes").value;
+    return typeof resolved === "number" && resolved > 0 ? resolved : DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+  }
+
   // ───────── writes ─────────
   function record(scope: SettableScope, id: string): ScopedSettingsRecord {
     if (scope === "installation") return { ...installation(), defaults: installationDefaults() };
@@ -323,6 +332,11 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       case "skillProfile": // wave2-B4
         try { return validateSkillProfile(raw, id => d.skills?.(id)); } catch (e: any) { throw new ScopeError(e.message, 400); }
       case "executionProfile": return checkProfileChoice(raw, workspaceOfScope?.(), "executionProfile"); // wave2-B2
+      case "approvalTimeoutMinutes": // wave3-B4: minutes, fractions allowed; the attempt's own time limit still caps it
+        if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > 1440) {
+          throw new ScopeError("approvalTimeoutMinutes is a number of minutes above 0 and at most 1440", 400);
+        }
+        return raw;
     }
   }
   // wave2-B2: an execution profile choice names a profile of the same Studio workspace (any workspace for the installation
@@ -474,6 +488,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
     harnessSettingsFor, // wave2-B3
     chooseTaskProfile, // wave2-B2
+    approvalTimeoutFor, // wave3-B4
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },
     eventVisible,

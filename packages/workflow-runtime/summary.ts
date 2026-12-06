@@ -225,8 +225,11 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
       const newest = lapsed[lapsed.length - 1];
       const timedOut = events.some((e) => e.eventType === "agent.execution.interrupted" && (e.payload as { reason?: unknown } | undefined)?.reason === "timeout budget exceeded");
       const what = `a permission request${newest.reason ? ` (${newest.reason})` : ""}${lapsed.length > 1 ? ` and ${lapsed.length - 1} more` : ""}`;
-      attention.push(item("approval-lapsed", timedOut ? `${p.title}: ${what} expired when the attempt reached its time limit before anyone answered`
-        : `${p.title}: ${what} closed before anyone answered`, "run", { packageId: p.id, executionId: last.executionId, interactionId: newest.id }));
+      // wave3-B4: a single request that reached its own expiry was refused for the agent, which carried on without it
+      const text = newest.expired ? `${p.title}: no one answered ${what} in time, so Studio refused it for the agent`
+        : timedOut ? `${p.title}: ${what} expired when the attempt reached its time limit before anyone answered`
+        : `${p.title}: ${what} closed before anyone answered`;
+      attention.push(item("approval-lapsed", text, "run", { packageId: p.id, executionId: last.executionId, interactionId: newest.id }));
     }
   }
 
@@ -322,16 +325,19 @@ export function attentionList(deps: SummaryDeps): AttentionItem[] {
  * (`agent.approval.requested` with the request's id), each answer (`agent.interaction.responded`) and each close
  * (`agent.interaction.resolved`). A request counts once its attempt has ended, or once the harness closed it as cancelled
  * while the attempt went on; a request still open (`open`) never does.
+ * wave3-B4: a request Studio refused at its expiry (`agent.interaction.expired`) counts at once, marked `expired`.
  */
-export function lapsedApprovals(events: Pick<EngineeringEvent, "eventType" | "payload">[], ended: boolean, open: string[] = []): { id: string; reason?: string }[] {
+export function lapsedApprovals(events: Pick<EngineeringEvent, "eventType" | "payload">[], ended: boolean, open: string[] = []): { id: string; reason?: string; expired?: true }[] {
   const asked = new Map<string, string | undefined>(), answered = new Set<string>(), cancelled = new Set<string>();
+  const expired = new Set<string>(); // wave3-B4
   for (const e of events) {
     const p = (e.payload ?? {}) as { id?: unknown; kind?: unknown; reason?: unknown; decision?: unknown };
     if (typeof p.id !== "string") continue;
     if (e.eventType === "agent.approval.requested" && p.kind === "approval") asked.set(p.id, typeof p.reason === "string" && p.reason ? p.reason : undefined);
     else if (e.eventType === "agent.interaction.responded") answered.add(p.id);
     else if (e.eventType === "agent.interaction.resolved" && p.decision === "cancelled") cancelled.add(p.id);
+    else if (e.eventType === "agent.interaction.expired") expired.add(p.id); // wave3-B4
   }
-  return [...asked].filter(([id]) => !answered.has(id) && !open.includes(id) && (ended || cancelled.has(id)))
-    .map(([id, reason]) => ({ id, ...(reason && { reason }) }));
+  return [...asked].filter(([id]) => !answered.has(id) && (expired.has(id) || !open.includes(id) && (ended || cancelled.has(id))))
+    .map(([id, reason]) => ({ id, ...(reason && { reason }), ...(expired.has(id) && { expired: true as const }) }));
 }

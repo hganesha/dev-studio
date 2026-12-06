@@ -240,6 +240,13 @@ a.list-row:hover, .list-row.as-btn:hover { background: var(--panel2); text-decor
 .feed-row { display: grid; grid-template-columns: 96px 1fr; gap: 10px; padding: 4px 0; overflow-wrap: anywhere; }
 .feed-row.attention { color: var(--tone-attn-fg); } .feed-row.done { color: var(--tone-done-fg); }
 .feed-t { white-space: nowrap; color: var(--dim); font: 12px var(--mono); padding-top: 3px; }
+/* wave3-B4: a harness's own subagents under the parent attempt */
+.child-tree { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.child-session { border-left: 2px solid var(--line); padding-left: 12px; min-width: 0; }
+.child-session > details > summary { cursor: pointer; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.child-session .feed { margin-top: 6px; max-height: 220px; }
+.child-none { margin: 0; }
+.approval-expiry { margin-top: 10px; }
 .step-change { padding: 16px 24px; min-width: 0; }
 .step-change > summary { cursor: pointer; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; list-style-position: inside; }
 
