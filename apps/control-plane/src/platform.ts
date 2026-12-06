@@ -1,4 +1,5 @@
 import { nativePlatform } from "../../../packages/common/platform.ts";
+import { WorkspaceObjects } from "../../../packages/artifact-store/workspace-objects.ts";
 import { createRunnerCredentials } from "./runner-credentials.ts";
 import { SERVICE_RESERVATION, WORKFLOWS, type Workflow, type WorkflowChecks } from "../../../packages/contracts/index.ts";
 import { validateChecks } from "../../../packages/verification-engine/workflows.ts";
@@ -106,7 +107,8 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
   const dockerCaps: Awaited<ReturnType<typeof docker.discover>> = hosted
     ? { runtime: "docker", platform: nativePlatform(), available: false, isolation: [], reason: "Hosted controllers delegate execution to a worker." }
     : await docker.discover();
-  const remoteJobs = new RunnerJobs();
+  const objects = new WorkspaceObjects(dataDir);
+  const remoteJobs = new RunnerJobs(objects, id => scope.scopesOf.execution(id)[0]);
   remoteJobs.journal = opts.database;
   const runtimes: Partial<Record<RuntimeKind, RuntimeAdapter>> = { remote: new PullRuntimeAdapter(remoteJobs, artifacts,
     // a runner's checks get only its own environment's and its own secrets whose reach is "runner-checks" (no shipped kind is)
@@ -786,6 +788,8 @@ export async function createPlatform(opts: { workspaceLimitsFile?: string; datab
 
   async function gc() {
     const removed: string[] = [];
+    const expired = objects.sweep();
+    if (expired) removed.push("expired workspace objects: " + expired);
     for (const ex of Object.values(store.state.executions)) {
       if (!ex.workspaceId || !["Cancelled", "Failed", "Interrupted"].includes(ex.state)) continue;
       const delivered = store.state.packageStates[packageKey(ex.planId, ex.workPackageId)]?.state === "Delivered";

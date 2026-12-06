@@ -9,7 +9,7 @@ type Role = typeof roles[number];
  * "*" means all. Left out, it is the default workspace only, which holds everything made before workspaces existed.
  * `projects`, when given, narrows that further to those projects. An admin sees every workspace.
  */
-export interface Identity { id: string; role: Role; runnerId?: string; workspaces?: string[]; projects?: string[] }
+export interface Identity { id: string; role: Role; runnerId?: string; poolId?: string; workspaces?: string[]; projects?: string[] }
 interface Credential { identity: Identity; digest?: Buffer; oidcSubject?: string }
 export interface AccessConfig {
   origin?: string;
@@ -47,6 +47,10 @@ export function parseCredentials(config: unknown, origin?: string): AccessConfig
   const ids = new Set<string>(), tokens = new Set<string>(), subjects = new Set<string>(), runners = new Set<string>();
   const credentials = config.map(value => {
     const { id, role, runnerId, token, oidcSubject, workspaces, projects } = value ?? {};
+    const poolId = value?.poolId;
+    if (poolId !== undefined && (role !== "runner" || typeof poolId !== "string" || poolId === "local" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(poolId))) {
+      throw new Error("invalid runner pool assignment");
+    }
     const scopeList = (list: unknown) => list === undefined || Array.isArray(list) && list.length > 0 && list.length <= 256 &&
       list.every(entry => typeof entry === "string" && /^(?:\*|[a-zA-Z0-9_.-]{1,64})$/.test(entry));
     if (typeof id !== "string" || !/^[a-zA-Z0-9_.@-]{1,128}$/.test(id) || ids.has(id) || !scopeList(workspaces) || !scopeList(projects) ||
@@ -60,7 +64,7 @@ export function parseCredentials(config: unknown, origin?: string): AccessConfig
     if (token) tokens.add(token);
     if (oidcSubject) subjects.add(oidcSubject);
     if (runnerId) runners.add(runnerId);
-    return { identity: { id, role: role as Role, runnerId, ...(workspaces && { workspaces }), ...(projects && { projects }) }, ...(token && { digest: hash(token) }), ...(oidcSubject && { oidcSubject }) };
+    return { identity: { id, role: role as Role, runnerId, ...(poolId && { poolId }), ...(workspaces && { workspaces }), ...(projects && { projects }) }, ...(token && { digest: hash(token) }), ...(oidcSubject && { oidcSubject }) };
   });
   return { credentials, origin };
 }
@@ -107,7 +111,7 @@ const approverPosts = new Set([
 /** PUT routes an approver may call (any other PUT needs an admin). */
 const approverPuts = new Set(["/api/prompts/:id/variants/:name"]);
 const dispatchPaths = new Set(["/api/packages/:id/dispatch", "/api/plans/:id/dispatch-ready", "/api/environments/provision"]);
-const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbeat", "/api/runners/:id/jobs/claim", "/api/runners/:id/jobs/:jobId/complete", "/api/runners/:id/tools/:executionId"]);
+const runnerPaths = new Set(["/api/runners/register", "/api/runners/:id/heartbeat", "/api/runners/:id/jobs/claim", "/api/runners/:id/jobs/:jobId/complete", "/api/runners/:id/jobs/:jobId/objects", "/api/runners/:id/tools/:executionId"]);
 
 const readOnlyMethod = (request: FastifyRequest) => request.method === "GET" || request.method === "HEAD";
 

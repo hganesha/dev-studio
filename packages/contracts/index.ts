@@ -978,7 +978,7 @@ export interface RuntimeHandle {
  * the Docker runtime: the key reaches the proxy container through a mounted file, never the agent's container, events or logs.
  */
 export interface ModelBrokerGrant { connectionId: string; provider: ModelProvider; origin: string; key: string }
-export interface ProvisionOptions { modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string>;
+export interface ProvisionOptions { executionId?: string; modelAccess?: boolean; readOnlySource?: boolean; imageId?: string; serviceImageIds?: Record<string, string>;
   /** model-broker: the bound connection's route, when the physical plan says Studio's proxy signs this run's requests */
   modelBroker?: ModelBrokerGrant }
 export interface ExecutionPolicy { network: string; allowPaths: string[]; denyPaths: string[]; privileged: boolean; cpu: number; memoryGB: number }

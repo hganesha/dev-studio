@@ -173,6 +173,7 @@ export class WorkflowEngine {
   }
 
   private async fail(ex: ExecutionAttempt, plan: ExecutionPlan, error: string, wpState: WorkPackageState = "Failed") {
+    if (ex.state === "Interrupted") return;
     const live = this.live.get(ex.executionId);
     const env = ex.environmentId ? this.d.store.state.environments[ex.environmentId] : undefined;
     // wave2-A: an unmet required binding is a pre-turn blocker.
@@ -495,7 +496,7 @@ export class WorkflowEngine {
     // model-broker: the connection's key goes from the model connection service to the local Docker runtime, nowhere else
     const modelBroker = pp.modelBroker && !offHost && plan.executionProfile ? this.d.modelRoute?.broker?.(plan.executionProfile) : undefined;
     if (pp.modelBroker && !modelBroker) throw new Error("model connection blocked: Studio's model proxy cannot sign requests for this run's connection");
-    const runtime = await runtimeAdapter.provision(pp, ws.path, { readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length, ...(modelBroker && { modelBroker }) });
+    const runtime = await runtimeAdapter.provision(pp, ws.path, { executionId: ex.executionId, readOnlySource: wp.spec.output === "report", modelAccess: !!pp.modelHosts?.length, ...(modelBroker && { modelBroker }) });
     live.runtime = runtime;
     this.d.store.mutate(() => {
       env.runtimeId = runtime.runtimeId;
@@ -699,6 +700,17 @@ export class WorkflowEngine {
       void harness.cancel(session);
     }, wp.spec.execution.timeoutMinutes * 60_000);
     live.timers.push(agentTimer);
+    if (remote && wp.spec.output !== "report") {
+      let saving = false;
+      const timer = setInterval(async () => {
+        if (saving || ex.state !== "Running") return;
+        saving = true;
+        try { await this.checkpointRemote(ex.executionId); }
+        catch { /* Keep the last complete checkpoint if a transfer is interrupted. */ }
+        finally { saving = false; }
+      }, 60_000);
+      live.timers.push(timer);
+    }
     const attemptEnds = Date.now() + wp.spec.execution.timeoutMinutes * 60_000; // wave3-B4: no approval outlives the attempt's limit
 
     // wave1-A: the ACP adapter normalizes cumulative cost and per-session context occupancy.
@@ -706,6 +718,7 @@ export class WorkflowEngine {
     let lastError: string | undefined; let exitText = "";
     const skillObserver = skills?.observer([ws.path, "/workspace"]); // wave1-B3
     for await (const e of harness.events(session)) {
+      if (ex.state === "Interrupted") return;
       skillObserver?.see(e); // wave1-B3
       const actor = { type: "agent" as const, identity: ex.executionId, harness: ex.harness };
       // wave1-A: ACP metadata belongs to this session and carries child attribution through the ledger.
@@ -747,6 +760,7 @@ export class WorkflowEngine {
     this.stopApprovalClocks(ex.executionId); // wave3-B4
     await this.closeTools(live); // wave3-A
     const status = await harness.inspect(session);
+    if (this.live.get(ex.executionId) !== live) return;
     // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
     // turn cancelled on its own has failed: its changes are verified and the normal retry policy applies.
     if (status.state === "cancelled" && !live.cancelled) {
@@ -1079,6 +1093,52 @@ export class WorkflowEngine {
     for (const [id, expiresAt] of open) if (Date.parse(expiresAt) <= Date.now()) this.recordExpiry(ex, id, expiresAt);
   }
 
+  /** Save only complete, fenced worker snapshots. The controller checkout can still be at the original baseline. */
+  async checkpointRemote(executionId: string) {
+    const live = this.live.get(executionId);
+    const ex = this.d.store.state.executions[executionId];
+    if (!live?.runtime || !live.lease || !(live.runtimeAdapter instanceof PullRuntimeAdapter) || ex?.state !== "Running") return;
+    const wp = this.d.store.state.plans[ex.planId].packages.find(p => p.metadata.id === ex.workPackageId);
+    if (!wp || wp.spec.output === "report" || !ex.sourceBaseline) return;
+    const { artifact } = await live.runtimeAdapter.checkpoint(live.runtime);
+    if (this.live.get(executionId) !== live || ex.state !== "Running" || live.cancelled) return;
+    this.d.leases.assertValid(live.lease.leaseId, live.lease.fencingToken);
+    const diff = this.d.artifacts.get(artifact.uri)?.toString("utf8");
+    if (diff === undefined || diff === this.d.store.state.checkpoints[ex.checkpointRef ?? ""]?.currentDiff) return;
+    const checkpoint = this.makeCheckpoint(ex, wp, ex.sourceBaseline, diff, live.lease.environmentDigest);
+    this.d.store.mutate(s => {
+      s.checkpoints[checkpoint.checkpointId] = checkpoint;
+      ex.checkpointRef = checkpoint.checkpointId;
+    });
+    this.emit("agent.checkpoint.created", ex, { checkpointId: checkpoint.checkpointId, reason: "remote snapshot" }, { artifactRefs: [artifact.uri] });
+  }
+
+  runnerLost(executionId: string) {
+    const live = this.live.get(executionId);
+    const ex = this.d.store.state.executions[executionId];
+    if (!live?.runtime || !live.lease || !(live.runtimeAdapter instanceof PullRuntimeAdapter) || ex?.state !== "Running") return;
+    const reason = "runner disconnected";
+    live.runtimeAdapter.abandon(live.runtime);
+    this.live.delete(executionId);
+    live.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(executionId);
+    void this.closeTools(live).catch(() => {});
+    this.d.store.mutate(s => {
+      const lease = s.leases[live.lease!.leaseId];
+      if (lease?.status === "active") lease.status = "superseded";
+      const key = packageKey(ex.planId, ex.workPackageId);
+      s.fencing[key] = (s.fencing[key] ?? 0) + 1;
+    });
+    const env = this.d.store.state.environments[ex.environmentId ?? ""];
+    if (env?.state === "Running") {
+      this.envTo(env, "Releasing", reason);
+      this.envTo(env, "Released", reason);
+    }
+    this.exTo(ex, "Interrupted", { error: reason });
+    this.wpForce(ex.planId, ex.workPackageId, "Interrupted", reason);
+    this.emit("agent.execution.interrupted", ex, { reason, checkpoint: ex.checkpointRef });
+  }
+
   async cancel(executionId: string) {
     const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
     if (!ex) throw new Error("unknown execution");
@@ -1179,7 +1239,8 @@ export class WorkflowEngine {
       // capture whatever the agent left on disk into a portable checkpoint
       const wsPath = ex.workspaceId ? resolve(dirname(this.d.store.path), "workspaces", ex.workspaceId) : undefined;
       const plan = this.d.store.state.plans[ex.planId]; const wp = plan?.packages.find((p) => p.metadata.id === ex.workPackageId);
-      if (wsPath && existsSync(wsPath) && wp) {
+      const received = ex.placement?.runtime === "remote" && ex.checkpointRef && this.d.store.state.checkpoints[ex.checkpointRef];
+      if (!received && wsPath && existsSync(wsPath) && wp) {
         const g = await import("../common/fsutil.ts");
         const wpBase = ex.sourceBaseline ?? wp.spec.repositories[0].baseline;
         const hasBase = (await g.git(wsPath, "cat-file", "-e", `${wpBase}^{commit}`)).code === 0;

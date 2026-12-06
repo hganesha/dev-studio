@@ -306,9 +306,10 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
   // ── runners, capacity, registry, governance ──
   app.get("/api/runners", async () => { await p.refreshDocker(); return { runners: p.runnerInventory(), leases: Object.values(S().leases).reverse().slice(0, 50), profiles: WORKLOAD_PROFILES }; });
   // runner daemon protocol (§19): register → heartbeat → drain → offline
-  app.post("/api/runners/register", wrap(async (req) => {
+  app.post("/api/runners/register", wrap(async (req, reply) => {
     const r = req.body as RunnerRegistration;
     validateRunner(r);
+    if (req.studioIdentity?.poolId && req.studioIdentity.poolId !== (r.poolId || "daemon")) return err(reply, "runner is assigned to another pool", 403);
     if (r.runnerId === p.local.runnerId || r.runnerId === p.local.runnerId + "-docker") throw new Error("runnerId collides with the in-process local runner");
     if (r.poolId === "local") throw new Error("daemon registration cannot claim the local runner pool");
     const rec: RunnerRegistration = { ...r, declaredOnly: false,
@@ -327,17 +328,22 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
     return { ok: true, status };
   }));
   const jobOwner = (req: any) => req.studioIdentity?.role === "runner" && req.studioIdentity.runnerId === req.params.id &&
+    (!req.studioIdentity.poolId || req.studioIdentity.poolId === S().runners[req.params.id]?.poolId) &&
     S().runners[req.params.id]?.jobTransport === "pull-v1";
   app.post("/api/runners/:id/jobs/claim", wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
-    return p.remoteJobs.claim(req.params.id, req.body?.epoch, req.body?.jobVersion);
+    return p.remoteJobs.claim(req.params.id, req.body?.epoch, req.body?.jobVersion, req.studioIdentity);
+  }));
+  app.post("/api/runners/:id/jobs/:jobId/objects", wrap(async (req, reply) => {
+    if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
+    return p.remoteJobs.transfer(req.params.id, req.params.jobId, req.body?.epoch, req.body, req.studioIdentity);
   }));
   app.post("/api/runners/:id/jobs/:jobId/complete", { bodyLimit: RPC_BODY_LIMIT }, wrap(async (req, reply) => {
     if (!jobOwner(req)) return err(reply, "runner job transport is not assigned to this identity", 403);
     const { epoch, result } = req.body ?? {};
     if (typeof epoch !== "string" || !result || typeof result.ok !== "boolean" ||
         !result.ok && typeof result.error !== "string") return err(reply, "invalid runner job result");
-    if (!p.remoteJobs.complete(req.params.id, req.params.jobId, epoch, result)) return err(reply, "stale or unassigned runner job", 409);
+    if (!p.remoteJobs.complete(req.params.id, req.params.jobId, epoch, result, req.studioIdentity)) return err(reply, "stale or unassigned runner job", 409);
     return { ok: true };
   }));
   app.post("/api/capacity/estimate", wrap(async (req) => estimateCapacity(req.body)));

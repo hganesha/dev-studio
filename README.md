@@ -147,6 +147,8 @@ The default local server listens on loopback without credentials. For shared acc
 
 The file contains an array of identities with `id`, `role`, and a unique random `token` of 32–256 characters. Use `workspaces` and `projects` to limit visibility. The roles are `viewer` for inspecting work, `operator` for running approved tasks, `approver` for authorizing plans and delivery, and `admin` for managing the installation. A `runner` identity also needs a matching `runnerId`.
 
+The [Linux Docker worker guide](docs/worker-enrollment.md) covers enrollment as a service, restricted pool and workspace grants, large workspace transfers, checkpoint recovery and offline backups.
+
 On a provisioned worker with this checkout and its dependencies, set `DEVSTUDIO_TOKEN` to the runner’s token and start the pull daemon. Replace the example URL and runner ID with your own.
 
 ```sh

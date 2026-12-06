@@ -4,10 +4,11 @@
  * platform, installed toolchains, container runtime and capacity, registers with the control plane,
  * heartbeats, and drains gracefully on SIGTERM/SIGINT.
  *
- *   npx tsx apps/runner-daemon/src/daemon.ts --api http://controller:8080/api --pool build-farm --id builder-07
+ *   npx tsx apps/runner-daemon/src/daemon.ts --api https://controller.example.com/api --pool build-farm --id builder-07
  *
  * Use --jobs --runtime native|docker to execute authenticated jobs. Use --once for inventory registration.
  */
+import { readRunnerToken, runnerApi } from "./enrollment.ts";
 import { workerPlatform } from "../../../packages/common/platform.ts";
 import { hostname } from "node:os";
 import { ComponentRegistry } from "../../../packages/environment-factory/component-registry.ts";
@@ -18,12 +19,16 @@ import { run } from "../../../packages/common/fsutil.ts";
 const flags: Record<string, string> = {};
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) if (argv[i].startsWith("--")) { const [k, v] = argv[i].slice(2).split("="); flags[k] = v ?? (argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : "true"); }
-const API = flags.api ?? process.env.DEVSTUDIO_API ?? "http://localhost:8080/api";
+const tokenFile = flags["token-file"];
+const token = process.env.DEVSTUDIO_TOKEN;
+delete process.env.DEVSTUDIO_TOKEN;
+const API = runnerApi(flags.api ?? process.env.DEVSTUDIO_API ?? "http://localhost:8080/api", !!(tokenFile || token || flags.jobs));
 const log = (...a: unknown[]) => console.log(new Date().toISOString(), "[runner-daemon]", ...a);
 
 async function post(path: string, body: unknown) {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (process.env.DEVSTUDIO_TOKEN) headers.authorization = `Bearer ${process.env.DEVSTUDIO_TOKEN}`;
+  const credential = tokenFile ? readRunnerToken(tokenFile) : token;
+  if (credential) headers.authorization = `Bearer ${credential}`;
   const r = await fetch(API + path, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000), redirect: "error" });
   const j: any = await r.json().catch(() => ({}));
   if (!r.ok) throw Object.assign(new Error(j.error ?? `HTTP ${r.status}`), { status: r.status });
@@ -31,6 +36,9 @@ async function post(path: string, body: unknown) {
 }
 
 async function main() {
+  if (tokenFile && token) throw new Error("choose a single runner credential source");
+  if (tokenFile) readRunnerToken(tokenFile);
+  if (flags.jobs && !tokenFile && !token) throw new Error("--jobs requires a runner-scoped DEVSTUDIO_TOKEN or --token-file");
   const details = await run("docker", ["info", "--format", "{{.OSType}} {{.Architecture}} {{.NCPU}} {{.MemTotal}}"], { timeoutMs: 5000 });
   const [dockerOs, dockerArch, dockerCpu, dockerMem] = details.stdout.trim().split(" ");
   const dockerPlatform = workerPlatform(dockerOs, dockerArch);
@@ -38,14 +46,11 @@ async function main() {
   const discovered = await discoverLocalRunner(new ComponentRegistry());
   const jobRuntime = flags.jobs ? flags.runtime ?? "native" : undefined;
   if (jobRuntime && jobRuntime !== "native" && jobRuntime !== "docker") throw new Error("--runtime must be native or docker");
-  if (jobRuntime && !process.env.DEVSTUDIO_TOKEN) throw new Error("--jobs requires a runner-scoped DEVSTUDIO_TOKEN");
-  if (jobRuntime && new URL(API).protocol !== "https:" && !["127.0.0.1", "localhost", "[::1]"].includes(new URL(API).hostname)) {
-    throw new Error("runner jobs require HTTPS outside loopback");
-  }
   if (jobRuntime === "docker" && !docker) throw new Error("Docker runtime requested but unavailable");
   const jobPlatform = jobRuntime === "docker" ? dockerPlatform! : discovered.platform;
   const reg = {
     ...discovered,
+    ...(process.env.DEVSTUDIO_IMAGE_PUBLIC_KEY && { managedImages: true }),
     platform: jobPlatform,
     // The host inventory says nothing about the binaries inside a job-specific image.
     integrationProbes: jobRuntime === "docker" ? undefined : discovered.integrationProbes,

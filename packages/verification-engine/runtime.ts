@@ -50,7 +50,7 @@ export function createTreeVerifier(adapters: Partial<Record<RuntimeKind, Runtime
         }
         await checkedGit(dir, "--literal-pathspecs", "checkout", overlay.commit, "--", ...overlay.paths);
       }
-      runtime = await adapter.provision(plan, dir, { imageId: environment.runtimeImageId, serviceImageIds: environment.runtimeServiceImages });
+      runtime = await adapter.provision(plan, dir, { executionId: environment.executionId, imageId: environment.runtimeImageId, serviceImageIds: environment.runtimeServiceImages });
       await adapter.enforce(runtime, { network: environment.compiled.logicalPlan!.security.network, allowPaths: [dir],
         denyPaths: [source], privileged: false, cpu: plan.resources.cpu, memoryGB: plan.resources.memoryGB });
       if ((runtime.executionRuntime ?? runtime.runtime) === "native" && registry) {

@@ -3571,6 +3571,72 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/runners/{id}/jobs/{jobId}/objects:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string}
+      - name: jobId
+        in: path
+        required: true
+        schema: {type: string}
+    post:
+      tags: [Runners]
+      operationId: transferRunnerObject
+      summary: Read source bytes or upload a collected patch for a claimed job
+      description: |
+        Version 5 workers request a slot in their claimed provision job or append a patch to
+        their claimed collect job. Chunks carry up to 524288 decoded bytes with zero-based
+        byte offsets. Retrying a write at the same offset requires identical bytes.
+        The last write returns the reference to submit as the collected patch in the job result.
+      x-studio-roles: [runner]
+      security:
+        - BearerToken: []
+        - BasicToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [epoch, op, slot, offset]
+                  properties:
+                    epoch: {type: string}
+                    op: {const: read}
+                    slot: {type: string, enum: [bundle, patch]}
+                    offset: {type: integer, minimum: 0}
+                - type: object
+                  required: [epoch, op, offset, size, sha256, data]
+                  properties:
+                    epoch: {type: string}
+                    op: {const: write}
+                    offset: {type: integer, minimum: 0, multipleOf: 524288}
+                    size: {type: integer, minimum: 1, maximum: 33554432}
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+                    data: {type: string, contentEncoding: base64, maxLength: 699052}
+      responses:
+        '200':
+          description: Source chunk or acknowledged upload position.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [data]
+                    properties:
+                      data: {type: string, contentEncoding: base64}
+                  - type: object
+                    required: [received]
+                    properties:
+                      received: {type: integer, minimum: 1}
+                      ref: {$ref: '#/components/schemas/WorkspaceObject'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/scopes/{scope}/{id}/settings:
     parameters:
       - name: scope
@@ -4743,6 +4809,7 @@ components:
           properties:
             epoch: {type: string}
             job: {type: 'null'}
+            reset: {type: boolean, description: Release all previous runtimes after a disconnected assignment.}
           required: [epoch, job]
         - type: object
           properties:
@@ -8601,6 +8668,7 @@ components:
     ProvisionOptions:
       type: object
       properties:
+        executionId: {type: string}
         modelAccess: {type: boolean}
         readOnlySource: {type: boolean}
         imageId: {type: string}
@@ -11146,10 +11214,26 @@ components:
       type: string
       enum: [repository-analysis, standard-implementation, build-intensive, browser-testing, data-engineering, large-monorepo,
         gpu, apple-native]
+    WorkspaceObject:
+      type: object
+      description: A transfer reference expires at the specified Unix time in milliseconds and is usable only inside its assigned job.
+      required: [workspace, kind, sha256, size, expiresAt]
+      properties:
+        workspace: {type: string}
+        kind: {type: string, enum: [bundle, patch, checkpoint]}
+        sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+        size: {type: integer, minimum: 1}
+        expiresAt: {type: integer}
     WorkspaceTransfer:
       type: object
       properties:
-        bundle: {type: string}
+        bundle:
+          oneOf:
+            - {type: string, contentEncoding: base64}
+            - {$ref: '#/components/schemas/WorkspaceObject'}
         head: {type: string}
-        patch: {type: string}
+        patch:
+          oneOf:
+            - {type: string}
+            - {$ref: '#/components/schemas/WorkspaceObject'}
       required: [bundle, head, patch]

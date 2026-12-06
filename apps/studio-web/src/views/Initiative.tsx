@@ -19,8 +19,18 @@ const DUPLICATES_PRIMARY = new Set(["start", "plan-approval", "review"]);
 /** The server's remedy label names a network profile; the button only needs to say what happens. */
 const buttonLabel = (a: NextAction) => a.label.replace(/^Allow \S+ access and continue$/, "Allow and continue");
 
-function RunSettings({ stage, value, onChange, ov, pinned }: { pinned?: string; stage: Stage; value: Overrides & { strategy?: string }; onChange: (v: Overrides & { strategy?: string }) => void; ov: any }) {
-  const [inventory] = useApi<{ runners: { runnerId: string; platform: {os: string; architecture: string}; runtimes: string[]; status: string; declaredOnly?: boolean; executionUnavailable?: string }[] }>("/runners", { poll: 8000 });
+interface Runner {
+  runnerId: string;
+  poolId: string;
+  platform: { os: string; architecture: string };
+  runtimes: string[];
+  status: string;
+  jobTransport?: string;
+  declaredOnly?: boolean;
+  executionUnavailable?: string;
+}
+
+function RunSettings({ stage, value, onChange, ov, pinned, runners }: { pinned?: string; stage: Stage; value: Overrides & { strategy?: string }; onChange: (v: Overrides & { strategy?: string }) => void; ov: any; runners: Runner[] }) {
   const changed = !!(value.network || value.runnerId || value.harness || value.strategy || value.briefVariant);
   const set = (patch: Partial<typeof value>) => onChange({ ...value, ...patch });
   return <Popover label={changed ? "Run settings •" : "Run settings"}>
@@ -35,7 +45,7 @@ function RunSettings({ stage, value, onChange, ov, pinned }: { pinned?: string; 
     <Field label="Runner">
       <select aria-label="Execution runner" disabled={!!pinned} value={pinned ?? value.runnerId ?? ""} onChange={e => set({ runnerId: e.target.value || undefined })}>
         <option value="">Automatic</option>
-        {(inventory?.runners ?? []).filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable).map(r => <option key={r.runnerId} value={r.runnerId}>{r.runnerId} · {r.platform.os}/{r.platform.architecture} · {r.runtimes.join(", ")}</option>)}
+        {runners.map(r => <option key={r.runnerId} value={r.runnerId}>{r.runnerId} · {r.platform.os}/{r.platform.architecture} · {r.runtimes.join(", ")}</option>)}
       </select>
     </Field>
     <Field label="Coding agent">
@@ -73,6 +83,7 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
   const [summary, err, reloadSummary] = useApi<InitiativeSummary>(`/initiatives/${id}/summary`, { poll: 2500 });
   const [plan, , reloadPlan] = useApi<any>(summary?.planId ? `/plans/${summary.planId}` : null, { poll: 3000 });
   const [ov] = useApi<any>("/overview", { poll: 8000 });
+  const [inventory] = useApi<{ runners: Runner[] }>("/runners", { poll: 8000 });
   const [settings, setSettings] = useState<Overrides & { strategy?: string }>({});
   const { busy, run } = useAction();
   const chain = useRef(false);
@@ -119,6 +130,13 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
   const open = (a: AttentionItem) => go(a.link.replace(/^#\//, ""));
   const staleRevision = tab === "plan" && plan && q.plan && q.plan !== plan.id ? q.revision : undefined;
   const { done, total } = summary.progress;
+  const selected = plan?.executionTarget?.runnerId ?? settings.runnerId;
+  const runners = (inventory?.runners ?? []).filter(r => r.status === "ready" && !r.declaredOnly && !r.executionUnavailable);
+  const destinations = (selected ? inventory?.runners ?? [] : runners).filter(r => r.jobTransport === "pull-v1" && (!selected || r.runnerId === selected));
+  const sources = new Set<string>();
+  for (const step of plan?.packages ?? []) {
+    for (const repo of step.spec.repositories) sources.add(repo.id + "@" + repo.baseline.slice(0, 10));
+  }
 
   return (
     <Page title={summary.title} subtitle={plan?.solutionDesign.summary} actions={<a href="#/work" className="btn ghost">← All tasks</a>}>
@@ -131,10 +149,20 @@ export function Initiative({ id, tab: urlTab, q, go }: { id: string; tab?: strin
           {total > 0 && <div className="now-progress"><Bar value={done} max={total} tone="ok" /><span className="muted">{done} of {total} step{total === 1 ? "" : "s"} done</span></div>}
         </div>
         <div className="row gap wrap now-actions">
-          {summary.stage !== "done" && <RunSettings pinned={plan?.executionTarget?.runnerId} stage={summary.stage} value={settings} onChange={setSettings} ov={ov} />}
+          {summary.stage !== "done" && <RunSettings runners={runners} pinned={plan?.executionTarget?.runnerId} stage={summary.stage} value={settings} onChange={setSettings} ov={ov} />}
           {next && <Btn kind="primary" busy={!!busy} onClick={() => perform(next)}>{buttonLabel(next)}</Btn>}
         </div>
       </section>
+
+      {(summary.stage === "plan" || summary.stage === "run") && destinations.length > 0 && (
+        <section className="note" aria-label="Remote source transfer" style={{ marginBottom: 20 }}>
+          <b>{selected ? "Remote worker" : "Automatic placement may use a remote worker"}</b>
+          <p>{destinations.map(r => `${r.runnerId} · ${r.poolId} · ${r.platform.os}/${r.platform.architecture} · ${r.runtimes.join(", ")}`).join(" · ")}</p>
+          {sources.size > 0 && <p>Planned sources · {[...sources].join(", ")}</p>}
+          <p>The worker receives the pinned source, reachable Git history, shared read-only files and any checkpoint changes.
+            It returns patches and check results. Studio publishes from the controller.</p>
+        </section>
+      )}
 
       {showConsent && (settings.network === remedy.network
         ? <div className="note" style={{ marginBottom: 20 }}>This task will run with trusted local access: no network limit is enforced on this machine. <a href="#" onClick={e => { e.preventDefault(); setSettings({ ...settings, network: undefined }); }}>Undo</a></div>
