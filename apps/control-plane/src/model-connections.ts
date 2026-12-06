@@ -54,8 +54,11 @@ export function createModelConnectionService(d: { store: OperationalStore; ledge
   /** the provider's API; tests pass a fixture fetcher (no live provider calls) */ fetcher?: typeof fetch }) {
   const S = () => d.store.state;
   const fetcher = d.fetcher ?? fetch;
-  const record = (eventType: string, by: string, payload: Record<string, unknown>) =>
-    d.ledger.emitEvent({ eventType, initiativeId: "-", actor: { type: "human", identity: by }, payload });
+  /** Records a change. `scope`/`id` name the Studio workspace, so only people who can see it see the event. Never a key. */
+  const record = (eventType: string, by: string, payload: Record<string, unknown>) => {
+    const studioWorkspaceId = payload.studioWorkspaceId ?? S().modelConnections[String(payload.connectionId)]?.studioWorkspaceId;
+    d.ledger.emitEvent({ eventType, initiativeId: "-", actor: { type: "human", identity: by }, payload: { scope: "workspace", id: studioWorkspaceId, ...payload } });
+  };
   const keyScope = (id: string) => ({ kind: "connection" as const, id });
 
   // ───────── connections ─────────
