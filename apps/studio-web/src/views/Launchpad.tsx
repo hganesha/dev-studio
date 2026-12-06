@@ -7,6 +7,7 @@ import type { RepositoryKnowledge, RkpModelOptions, RkpOptions, TaskSource } fro
 import type { AttentionItem, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import { LocalFolderPicker, SourceSelection, TargetBranch, type AttachedRepository } from "./TaskAttachments";
 import { GitHubImportPicker, useGitHubConnected } from "./Connections";
+import { PlannerRouteNotice } from "./PlannerRoute"; // wave3-B3
 import type { EffectiveSetting, ScopedSettingKey } from "../../../../packages/contracts/index.ts";
 
 /** The project last chosen in Work, kept in this browser (a display preference, never sent anywhere else). */
@@ -272,6 +273,7 @@ export function Launchpad({ go }: { go: (to: string) => void }) {
               <span>Break into steps <span className="dim">· split a large request into several smaller steps{decomposeLock ? ` · Policy locked: ${decomposeLock.reason}` : ""}</span></span></label>}
             {decompose && workflow !== "demo" && <PromptVariantSelect promptId="planning.decompose" label="Planning prompt"
               hint="A named variant from Settings → Prompts. The plan records which one it was made with." value={planningVariant} onChange={setPlanningVariant} />}
+            {decompose && workflow !== "demo" && settingsProject && <PlannerRouteNotice path={`/projects/${encodeURIComponent(settingsProject)}/planner-route`} /> /* wave3-B3 */}
             {brownfield && <div className="stack" style={{ gap: 10 }}>
               <label className="chk"><input type="checkbox" checked={enableRkp} disabled={!!rkpLock} onChange={event => { setRkpTouched(true); setEnableRkp(event.target.checked); }} />
                 <span>Study the existing code first <span className="dim">· repository knowledge (RKP){rkpLock ? ` · Policy locked: ${rkpLock.reason}` : ""}</span></span>

@@ -541,6 +541,43 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.keyboard.press("Escape");
   });
 
+  // wave 3, B3: a project plans on a model connection's API; Work says where the snapshot goes, and a plan names its route
+  await t.test("planning route: a project chooses an API route, Work says what is sent, and the plan names the route and model", async () => {
+    const connection = await call("POST", "/model-connections", { name: "Planning gateway", provider: "openai", key: "sk-ui-fixture-0123456789abcdefghij" });
+    // the result of a connection test, as Settings → Connections saves it (the browser suite calls no provider)
+    studio.store.mutate(s => { s.modelConnections[connection.id].probe = { at: new Date().toISOString(), ok: true, models: ["gpt-plan-large", "gpt-plan-small"], detail: "The key works." }; });
+    await page.goto(`${base}/#/settings/projects?project=side`);
+    const defaults = page.locator(".card", { hasText: "Defaults for Side project" });
+    await defaults.getByLabel("Defaults for Side project planning route", { exact: true }).selectOption({ label: "Planning gateway · Responses API" });
+    await see(defaults.getByText(/Plans go to https:\/\/api\.openai\.com \(Responses API\)/));
+    await defaults.getByLabel("Defaults for Side project planning route model").selectOption("gpt-plan-small");
+    await see(defaults.getByRole("button", { name: "Test planning" }));
+    await defaults.getByRole("button", { name: "Save", exact: true }).click();
+    await see(defaults.getByText(/In effect: Planning gateway · gpt-plan-small/));
+    await shot("b3-planning-route-settings");
+
+    await page.goto(`${base}/#/work`);
+    await page.getByLabel("Project", { exact: true }).selectOption("side");
+    await page.getByText("Advanced options").click();
+    const notice = page.getByRole("note", { name: "Where planning sends this task" });
+    await see(notice.getByText(/Planning sends this task to Planning gateway/));
+    await notice.getByText("What is sent").click();
+    await see(notice.getByText(/No file contents/));
+    await shot("b3-work-planning-notice");
+    await page.getByLabel("Project", { exact: true }).selectOption(""); // Work lists every project again for the later checks
+
+    // a plan made on the route names it, and the model that answered
+    const plan = Object.values(studio.store.state.plans).find(p => studio.store.state.initiatives[p.initiativeId]?.projectId === "side" && !p.approved)!;
+    studio.store.mutate(s => { s.plans[plan.id].plannerRoute = { kind: "api", source: "project", connectionId: connection.id, provider: "openai",
+      origin: "https://api.openai.com", model: "gpt-plan-small", reportedModel: "gpt-plan-small-2026-11-01" }; });
+    await page.goto(`${base}/#/work/${plan.initiativeId}/plan`);
+    await see(page.getByText("Planned by", { exact: true }));
+    await see(page.getByText("gpt-plan-small-2026-11-01", { exact: true }));
+    await shot("b3-plan-route");
+    const settings = await (await fetch(`${base}/api/scopes/project/side/settings`)).json() as any;
+    await call("PUT", "/scopes/project/side/settings", { revision: settings.revision, clear: ["plannerRoute"] });
+  });
+
   // wave 2 merge: chunk A's Studio tools in the Plan drawer, Run and Review, and the words for a tool that stopped an attempt
   await t.test("tools: the Plan drawer lists a step's Studio tools, Run and Review show each call, and a blocked tool says what to do", async () => {
     const task = await studio.createInitiative("Read the spec through Studio tools", "Write notes.txt", [ini.repositoryIds[0]], "feature", { test: "true" });

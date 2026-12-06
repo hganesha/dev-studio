@@ -94,6 +94,9 @@ const LABELS: Record<string, string> = {
   "model.connection.revoked": "Model connection revoked",
   "execution.profile.saved": "Execution profile saved",
   "execution.profile.deleted": "Execution profile removed",
+  // wave3-B3
+  "planning.route.used": "Planned on a model API route",
+  "planning.route.tested": "Planning tested on a model connection",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */
