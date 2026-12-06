@@ -6,6 +6,7 @@ import { provenanceRows } from "../provenance";
 import type { PackageSummary } from "../../../../packages/workflow-runtime/summary.ts";
 import type { ExecutionAttempt, ExecutionEvidence } from "../../../../packages/contracts/index.ts";
 import { SkillEvidence } from "./SkillEvidence";
+import { ToolEvidence } from "./ToolEvidence"; // wave 2 merge: chunk A's tool evidence
 
 const hexOf = (ref?: string) => (ref ? ref.replace(/^artifact:\/\/sha256\//, "").replace(/^sha256:/, "") : "");
 
@@ -72,6 +73,7 @@ function StepChange({ exec, title, repository, startOpen }: { exec: any; title: 
         {scopeChecks.filter((c) => c.passed).map((c, i) => <div key={i} style={{ marginBottom: 4 }}><CheckMark check={c} /> <span className="mono">{c.name}</span></div>)}
       </Disclosure>}
       <SkillEvidence evidence={d.execution?.skillEvidence} card={false} />
+      <ToolEvidence attempt={d.execution} card={false} />
       {d.changeSet ? <>
         <div className="row gap wrap">{files.map((f) => <span key={f} className="chip mono">{f}</span>)}</div>
         {diff ? <Diff text={diff} /> : <Empty>Loading the diff…</Empty>}

@@ -40,7 +40,7 @@ export function bindRuntime(a: {
   const modelHosts = plan.security.network === "approved-model-endpoints"
     // wave2-B2: a connection's hosts, plus the harness's own endpoints. No integration can be pointed at the connection's base
     // URL yet, so the harness still calls its provider with the runner's key; without its endpoints every turn would be refused.
-    // TODO(wave2-merge): once the proxy broker signs requests for an integration, use only the connection's hosts for it.
+    // TODO(model-broker): once the proxy broker signs requests for an integration, use only the connection's hosts for it.
     ? [...new Set([...(a.modelHosts ?? []), ...(MODEL_ENDPOINTS[plan.harness?.component ?? ""] ?? [])])]
     : [];
   const candidates: PhysicalRuntimePlan["candidates"] = [];

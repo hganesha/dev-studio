@@ -266,7 +266,7 @@ export function createModelConnectionService(d: { store: OperationalStore; ledge
    * The preflight line for a run bound to a connection: where its model traffic may go, and whose key signs it. Studio's
    * model proxy can sign requests itself only when the harness integration can be pointed at the proxy; none of today's
    * integrations can, so the run uses the key configured on its runner and this says so.
-   * TODO(wave2-merge): when chunk A lets an integration take a provider base URL, pass the connection's key to
+   * TODO(model-broker): when an integration can take a provider base URL (none can after wave 2), pass the connection's key to
    * provisionModelProxy's `brokers` and report "signed by Studio's model proxy" here.
    */
   function preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId): ReadinessResult {

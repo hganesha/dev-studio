@@ -7,7 +7,7 @@ const docker = (args: string[], timeoutMs = 15_000) => run("docker", args, { tim
 
 /**
  * wave2-B2: a brokered route for a bound model connection: the proxy signs requests to `origin` with `key` in `header`.
- * TODO(wave2-merge): the Docker runtime (chunk A's index.ts) passes none yet, because no harness integration can take the
+ * TODO(model-broker): the Docker runtime (index.ts) passes none yet, because no harness integration can take the
  * proxy's `/broker/<id>` address as its provider base URL; until then the connection's preflight line says so.
  */
 export interface BrokeredModelRoute { id: string; origin: string; header: "authorization" | "x-api-key"; key: string }
