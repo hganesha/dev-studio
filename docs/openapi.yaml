@@ -1699,6 +1699,77 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/planner-route:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    get:
+      tags: [Model connections and execution profiles]
+      operationId: getInitiativePlannerRoute
+      summary: Where a task's plan would come from, and what an API route sends
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success. Never a key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlannerRouteView'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/projects/{id}/planner-route:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Project ID.
+        schema: {type: string}
+    get:
+      tags: [Model connections and execution profiles]
+      operationId: getProjectPlannerRoute
+      summary: Where a project's plans would come from, and what an API route sends
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success. Never a key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlannerRouteView'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/model-connections/{id}/test-planning:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Model connections and execution profiles]
+      operationId: testPlanningOnModelConnection
+      summary: Send Studio's sample planning request (no project data) to a connection and model, and validate the reply
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestPlanningRequest'}
+      responses:
+        '200':
+          description: Success, whether or not planning worked; `ok` and `detail` say.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestPlanningResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/overview:
     get:
       tags: [Controller]
@@ -5394,6 +5465,7 @@ components:
           required: [prompt]
         promptVariant: {type: string}
         executionProfile: {$ref: '#/components/schemas/PlanExecutionProfile'}
+        plannerRoute: {$ref: '#/components/schemas/PlanPlannerRoute'}
       required: [id, initiativeId, revision, approved, createdAt, solutionDesign, packages, planner, conflicts]
     ExecutionPolicy:
       type: object
@@ -5557,7 +5629,8 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/EffectiveSetting'}
             skillProfile: {$ref: '#/components/schemas/EffectiveSetting'}
             executionProfile: {$ref: '#/components/schemas/EffectiveSetting'}
-          required: [planningVariant, briefVariant, modelTiers, rkp, decompose, harnessIntegrations, skillProfile, executionProfile]
+            plannerRoute: {$ref: '#/components/schemas/EffectiveSetting'}
+          required: [planningVariant, briefVariant, modelTiers, rkp, decompose, harnessIntegrations, skillProfile, executionProfile, plannerRoute]
         revisions:
           type: object
           properties:
@@ -7520,6 +7593,7 @@ components:
           required: [prompt]
         promptVariant: {type: string}
         executionProfile: {$ref: '#/components/schemas/PlanExecutionProfile'}
+        plannerRoute: {$ref: '#/components/schemas/PlanPlannerRoute'}
       required:
         - layers
         - readiness
@@ -9178,6 +9252,80 @@ components:
           enum: [resource, path, protected, manifest]
         detail: {type: string}
       required: [a, b, kind, detail]
+    PlannerRoute:
+      description: wave3-B3. Where a scope's plans come from.
+      oneOf:
+        - type: object
+          properties:
+            kind: {type: string, enum: [harness]}
+            harness: {type: string, enum: [pi, claude, codex]}
+          required: [kind]
+        - type: object
+          properties:
+            kind: {type: string, enum: [api]}
+            connectionId: {type: string}
+            model: {type: string}
+            allowHarnessFallback: {type: boolean}
+          required: [kind, connectionId, model]
+    PlanPlannerRoute:
+      description: wave3-B3. The planning route a plan came from. Never a key.
+      type: object
+      properties:
+        kind: {type: string, enum: [harness, api]}
+        source: {type: string, enum: [task, repository, project, workspace, installation, seed, operator]}
+        connectionId: {type: string}
+        provider: {type: string, enum: [anthropic, openai]}
+        origin: {type: string}
+        model: {type: string}
+        reportedModel: {type: string}
+        harness: {type: string}
+        fallbackReason: {type: string}
+      required: [kind, source]
+    PlannerRouteView:
+      type: object
+      properties:
+        kind: {type: string, enum: [harness, api]}
+        source: {type: string}
+        detail: {type: string}
+        harness: {type: string}
+        off: {type: boolean}
+        overridden: {$ref: '#/components/schemas/PlannerRoute'}
+        model: {type: string}
+        allowHarnessFallback: {type: boolean}
+        blocked: {type: string}
+        connection:
+          type: object
+          properties:
+            id: {type: string}
+            name: {type: string}
+            provider: {type: string}
+            providerLabel: {type: string}
+            origin: {type: string}
+            api: {type: string}
+          required: [id, name, provider, providerLabel, origin, api]
+        sends: {type: array, items: {type: string}}
+        withheld: {type: array, items: {type: string}}
+      required: [kind, source, detail]
+    TestPlanningRequest:
+      type: object
+      properties:
+        model: {type: string}
+      required: [model]
+    TestPlanningResult:
+      type: object
+      properties:
+        connectionId: {type: string}
+        model: {type: string}
+        origin: {type: string}
+        api: {type: string}
+        ok: {type: boolean}
+        sent: {type: boolean}
+        detail: {type: string}
+        reportedModel: {type: string}
+        packages: {type: number}
+        durationMs: {type: number}
+        at: {type: string}
+      required: [connectionId, model, origin, api, ok, sent, detail, durationMs, at]
     ScopedDefaults:
       type: object
       properties:
@@ -9246,6 +9394,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/SkillProfileEntry'}
         executionProfile: {type: string}
+        plannerRoute: {$ref: '#/components/schemas/PlannerRoute'}
     ScopedSettingsRecord:
       type: object
       properties:
@@ -9261,6 +9410,7 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/SettingLock'}
             skillProfile: {$ref: '#/components/schemas/SettingLock'}
             executionProfile: {$ref: '#/components/schemas/SettingLock'}
+            plannerRoute: {$ref: '#/components/schemas/SettingLock'}
         revision: {type: number}
         updatedAt: {type: string}
         updatedBy: {type: string}
@@ -9280,6 +9430,7 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/SettingLock'}
             skillProfile: {$ref: '#/components/schemas/SettingLock'}
             executionProfile: {$ref: '#/components/schemas/SettingLock'}
+            plannerRoute: {$ref: '#/components/schemas/SettingLock'}
         revision: {type: number}
         updatedAt: {type: string}
         updatedBy: {type: string}
