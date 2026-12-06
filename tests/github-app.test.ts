@@ -67,7 +67,8 @@ test("registration is checked with GitHub, an installation of another owner is r
 
   fx.install(79, "acme", [102], { metadata: "read", contents: "read" });
   const thin = await p.github.addInstallation(connection.id, 79, ALICE);
-  assert.deepEqual(thin.missingPermissions, ["contents:write", "pull_requests:write"]);
+  // wave2-B1: the CI read permissions are asked for too; delivery comes first in the sentence
+  assert.deepEqual(thin.missingPermissions, ["contents:write", "pull_requests:write", "actions:read", "checks:read", "statuses:read"]);
   assert.match(thin.detail!, /does not grant contents:write, pull_requests:write/);
 
   // an environment or runner cannot own the App's secrets, and does not list them

@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { ago, Badge, Btn, Card, Disclosure, Empty, humanState, Loading, short, Table, Verdict } from "../ui";
 import type { DeliveryView, InitiativeSummary } from "../../../../packages/workflow-runtime/summary.ts";
+import { CiTimeline } from "./CiTimeline"; // wave2-B1
 
 const STEPS: [string, string][] = [["collect", "Gather"], ["verify", "Verify"], ["reconcile", "Reconcile"], ["integrate", "Combine"], ["validate", "Re-check"], ["review", "Review"], ["publish", "Publish"], ["deliver", "Deliver"]];
 const STRATEGY: Record<string, string> = { "local-commit": "Local branch", "patch-bundle": "Patch file", "pull-request": "Draft pull request", "findings-report": "Findings report" };
@@ -105,5 +106,7 @@ export function Integration({ summary: outer }: { summary: InitiativeSummary }) 
           : <span className="dim">{d.destinationPath ?? d.detail}</span> },
         { k: "createdAt", h: "When", r: (d) => ago(d.createdAt) }]} />
     </Card>}
+    {/* wave2-B1: each delivered draft's timeline on GitHub: pushed, opened, checks for its current head, reviews */}
+    {delivered.some(d => d.strategy === "pull-request") && <CiTimeline initiativeId={outer.initiativeId} />}
   </div>;
 }

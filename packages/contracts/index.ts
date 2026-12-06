@@ -1383,6 +1383,118 @@ export interface GitHubOperation {
   updatedAt: string;
 }
 
+// wave2-B1 ───────── GitHub CI and review visibility (docs/github-integration-plan.md §4 "Observe CI", Phase 3) ─────────
+
+/** The GitHub webhook events Studio accepts; anything else is answered and dropped without being stored. */
+export const GITHUB_WEBHOOK_EVENTS = ["check_run", "check_suite", "status", "workflow_run", "pull_request", "pull_request_review",
+  "installation", "installation_repositories", "installation_target"] as const;
+export type GitHubWebhookEvent = typeof GITHUB_WEBHOOK_EVENTS[number];
+
+/**
+ * One check result for one exact head, normalized from a webhook or a poll (both produce the same shape, so both reach the same
+ * state). `key` names one producer's run or context: a check run by its ID, a commit status by its context, a workflow run by
+ * workflow and run. Free text (`excerpt`) is bounded and redacted before it is stored.
+ */
+export interface GitHubCheckEntry {
+  key: string;
+  kind: "check-run" | "check-suite" | "status" | "workflow-run";
+  name: string;
+  /** Who reported it: the check's App slug (`github-actions`, …), or `status` for commit statuses. */
+  producer?: string;
+  /** missing, cancelled, skipped, failed and awaiting approval are distinct (plan §4) */
+  state: "queued" | "running" | "waiting" | "passed" | "failed" | "cancelled" | "skipped" | "neutral" | "timed-out" | "action-required" | "stale";
+  /** GitHub's own numbers: the check run or workflow run ID, the run number and attempt. */
+  id?: number;
+  runNumber?: number;
+  attempt?: number;
+  /** When the described thing last changed, from GitHub's payload (orders observations, whatever order they arrive in). */
+  describedAt: string;
+  url?: string;
+  /** A short, redacted excerpt: the check's own summary, or the failing lines of a job log. */
+  excerpt?: string;
+  /** Set once Studio has read this failed job's log for an excerpt (so it is read once). */
+  logChecked?: boolean;
+}
+
+export interface GitHubReviewEntry { id: number; reviewer: string; state: "approved" | "changes-requested" | "commented" | "dismissed" | "pending"; submittedAt: string; url?: string }
+
+/** CI and review state for one repository at one exact head commit. A run for another head never changes this record. */
+export interface GitHubCiRecord {
+  /** `${host}:${githubRepositoryId}:${headSha}` */
+  id: string;
+  host: string;
+  githubRepositoryId: number;
+  headSha: string;
+  checks: Record<string, GitHubCheckEntry>;
+  /** Reviews submitted while this commit was the pull request's head. */
+  reviews: Record<string, GitHubReviewEntry>;
+  /** How Studio learned it: the last webhook and the last poll that described this head. */
+  seen: { webhookAt?: string; pollAt?: string };
+  /** The last finished CI result Studio recorded as an event for this head (so each result is recorded once). */
+  reported?: "passing" | "failing";
+  updatedAt: string;
+}
+
+/** A pull request Studio tracks, as GitHub last described it (by `updated_at`, not by arrival). */
+export interface GitHubPullRequestRecord {
+  /** `${host}:${githubRepositoryId}:${number}` */
+  id: string;
+  host: string;
+  githubRepositoryId: number;
+  number: number;
+  headSha: string;
+  headRef?: string;
+  baseRef?: string;
+  state: "open" | "closed" | "merged";
+  draft?: boolean;
+  /** GitHub's `updated_at` of the description this record holds. */
+  describedAt: string;
+  /** Every head this pull request has had, oldest first, with when Studio saw it. */
+  heads: { sha: string; at: string }[];
+  /** What the base branch's rules require, when GitHub reports it (Metadata read on the rules endpoint). */
+  requiredChecks?: string[];
+}
+
+/**
+ * The signed webhook inbox. A delivery is stored under GitHub's delivery ID before it is processed, so a replay is a no-op.
+ * Only normalized, redacted facts are kept: never the raw payload.
+ */
+export interface GitHubWebhookDelivery {
+  deliveryId: string;
+  connectionId: string;
+  event: GitHubWebhookEvent;
+  action?: string;
+  installationId?: number;
+  githubRepositoryId?: number;
+  /** sha256 of the raw body: a replay with a different body is noted, never applied */
+  bodyDigest: string;
+  receivedAt: string;
+  /** When what it describes happened, from the payload; the worker applies entries in this order. */
+  describedAt: string;
+  state: "received" | "processed" | "ignored" | "failed";
+  detail?: string;
+  processedAt?: string;
+  /** Times GitHub sent this delivery ID again after it was stored. */
+  replays?: number;
+  /** The normalized facts the worker applies (checks, a pull request, reviews, an installation change). */
+  facts: GitHubWebhookFacts;
+}
+
+export interface GitHubWebhookFacts {
+  host?: string;
+  headSha?: string;
+  checks?: GitHubCheckEntry[];
+  pullRequest?: Omit<GitHubPullRequestRecord, "id" | "heads" | "requiredChecks">;
+  review?: GitHubReviewEntry & { headSha: string; pullRequest: number };
+  /** the branches the event names for its head (a check suite's or run's head branch, a status's branches) */
+  branches?: string[];
+  /** the numbers of the pull requests a check or workflow run names (GitHub lists them on the run) */
+  pullRequests?: number[];
+  /** an installation change: what happened, for the installation the delivery names */
+  installation?: { change: string; repositoriesAdded?: number; repositoriesRemoved?: number };
+}
+// wave2-B1 end
+
 // ───────────────────────── Events (§37) ─────────────────────────
 export interface EngineeringEvent {
   eventId: string;

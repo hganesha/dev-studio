@@ -110,6 +110,38 @@ export class CredentialBroker {
     return this.request(`${app.apiBase}${path}`, { ...init, bearer: await this.token(scope) });
   }
 
+  /**
+   * wave2-B1: a bounded download that GitHub answers with a redirect to a signed address (a job log). The installation credential
+   * goes to the API host only; the signed address is fetched without it, over HTTPS, and at most `maxBytes` of the end are kept.
+   * Undefined when GitHub has nothing to download.
+   */
+  async download(scope: TokenScope, path: string, maxBytes = 256 * 1024): Promise<string | undefined> {
+    const app = this.credentials(scope.connectionId);
+    const first = await this.fetcher(`${app.apiBase}${path}`, { redirect: "manual", signal: AbortSignal.timeout(15_000),
+      headers: { accept: "application/vnd.github+json", authorization: `Bearer ${await this.token(scope)}`, "x-github-api-version": API_VERSION } });
+    let response = first;
+    if (first.status >= 300 && first.status < 400) {
+      const location = first.headers.get("location");
+      if (!location || !/^https:\/\//.test(location)) return undefined;
+      response = await this.fetcher(location, { redirect: "error", signal: AbortSignal.timeout(15_000) });
+    }
+    if (!response.ok || !response.body) return undefined;
+    // keep the tail (where a job's failure is), and stop reading a very large log after 16 MiB
+    const chunks: Buffer[] = [];
+    let kept = 0, read = 0;
+    const reader = response.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      chunks.push(chunk); kept += chunk.length; read += chunk.length;
+      while (kept - chunks[0].length >= maxBytes) kept -= chunks.shift()!.length;
+      if (read > 16 * 1024 * 1024) { await reader.cancel(); break; }
+    }
+    const all = Buffer.concat(chunks);
+    return all.subarray(Math.max(0, all.length - maxBytes)).toString("utf8");
+  }
+
   private request(url: string, init: { method?: string; bearer: string; body?: object }) {
     return this.fetcher(url, {
       method: init.method ?? (init.body ? "POST" : "GET"),

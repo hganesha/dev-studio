@@ -735,3 +735,84 @@ test("create a task, approve, run, review and deliver it in the browser", { time
 
   assert.deepEqual(problems, [], "the browser reported no script errors");
 });
+
+// wave2-B1 (GitHub Phase 3, Calm Slice 4): CI and reviews on a delivered draft, from fixture webhooks, in the browser
+test("a delivered draft's GitHub timeline, its failing CI in attention, and the binding's permissions and required checks", { timeout: 240_000 }, async t => {
+  const { checkCounts } = await import("../apps/studio-web/src/views/CiTimeline.tsx");
+  const counts = { passed: 2, failed: 1, failing: ["test"], pending: 0, waiting: 1, waitingOn: ["Deploy preview"], other: 0, requested: [] } as any;
+  assert.equal(checkCounts(counts), "2 passed, 1 failed (test), 1 waiting (Deploy preview)");
+  assert.equal(checkCounts({ ...counts, passed: 0, failed: 0, waiting: 0 }), "No checks reported for this commit yet");
+
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); }
+  catch (e: any) { return t.skip(`Chromium could not start here: ${String(e.message).split("\n")[0]}`); }
+  const out = mkdtempSync(join(tmpdir(), "devstudio-web-ci-"));
+  t.after(async () => { await browser.close(); rmSync(out, { recursive: true, force: true }); });
+  await build({ configFile: join(root, "apps/studio-web/vite.config.ts"), logLevel: "silent", build: { outDir: out, emptyOutDir: true } });
+
+  const { connectedStudio, deliveredDraft } = await import("./github-fixture.ts");
+  const { fx, p, connection } = await connectedStudio(join(DATA, "ui-ci"));
+  const { initiative, binding, head, branch, number } = await deliveredDraft(p, connection.id, "Show CI on the draft");
+  fx.ci.rules.set("101:main", [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "test" }] } }]);
+  for (const [event, payload] of [
+    ["pull_request", await fx.pullPayload(number, "opened")],
+    ["check_run", fx.checkRun(101, { head_sha: head, name: "test", conclusion: "failure", branch, output: { title: "1 failing", summary: "expected 2, got 3" } })],
+    ["check_run", fx.checkRun(101, { head_sha: head, name: "lint", conclusion: "success", branch })],
+    ["pull_request_review", await fx.pullPayload(number, "submitted", fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: head }))],
+  ] as const) p.githubCi.receive(fx.webhook(event, payload));
+  await p.githubCi.drain();
+
+  const app = Fastify({ forceCloseConnections: true });
+  await registerRoutes(app, p);
+  await app.register(fastifyStatic, { root: out, prefix: "/" });
+  app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(() => app.close());
+  const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" })).newPage();
+  const problems: string[] = [];
+  page.on("pageerror", (e: Error) => problems.push(e.message));
+  const see = (locator: any, timeout = 15_000) => locator.waitFor({ state: "visible", timeout });
+
+  // attention: a finished task still needs a person while its draft's CI fails, and the item opens the Deliver tab
+  await page.goto(base);
+  const item = page.getByRole("link", { name: /CI is failing on the draft pull request for acme\/widgets: test/ });
+  await see(item);
+  await item.click();
+  await page.waitForURL(new RegExp(`#/work/${initiative.id}/deliver`));
+
+  // Deliver: the timeline per repository
+  const timeline = page.getByLabel("GitHub timeline for acme/widgets");
+  await see(timeline);
+  for (const words of [/^Pushed/, /^Draft opened as #1 against/, "Checks: 1 passed, 1 failed (test)", "Reviews: approved by reviewer-b"]) await see(timeline.getByText(words).first());
+  await see(timeline.getByText("Checks failing", { exact: true }));
+  await timeline.getByText("Check details (2)").click();
+  await see(timeline.getByText("1 failing: expected 2, got 3"));
+  await page.getByRole("button", { name: "Check GitHub now" }).click();
+  await see(timeline.getByText("Required by main's rules: test"));
+  await see(timeline.getByText(/checked/).first());
+
+  // the head moves on GitHub: the old failure becomes history and the attention item goes away
+  const moved = await fx.commitOnGitHub(101, branch, "fix.txt", "fixed");
+  fx.touchPull(number);
+  p.githubCi.receive(fx.webhook("pull_request", await fx.pullPayload(number, "synchronize")));
+  p.githubCi.receive(fx.webhook("check_run", fx.checkRun(101, { head_sha: moved, name: "test", conclusion: "success", branch })));
+  await p.githubCi.drain();
+  await see(timeline.getByText(/^The branch moved to/), 20_000);
+  await see(timeline.getByText("Checks passed", { exact: true }));
+  await see(timeline.getByText("Earlier commits on this draft (1)"));
+
+  // repository detail: what the binding grants and the branch's required checks
+  await page.goto(`${base}/#/settings/projects?id=${binding.repositoryId}`);
+  await page.getByText("GitHub permissions and required checks").click();
+  await see(page.getByText("Seeing CI").first());
+  await see(page.getByText(/^Required checks on/));
+  assert.match(await page.getByText(/^Required checks on/).innerText(), /main: test/);
+
+  // Connections: event health beside the connection
+  await page.goto(`${base}/#/settings/connections`);
+  await see(page.getByText(/events? received, last/));
+  await see(page.getByText("Polling only when asked"));
+  assert.deepEqual(problems, [], "the browser reported no script errors");
+});
