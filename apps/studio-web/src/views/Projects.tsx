@@ -4,6 +4,7 @@ import { useAction, useApi } from "../hooks";
 import { Badge, Btn, Card, ErrorBox, Field, LinkBtn, Loading, Page, plural } from "../ui";
 import { usePromptVariants } from "./PromptVariants";
 import { Repositories } from "./Repositories";
+import { SkillProfile } from "./SkillProfile"; // wave2-B4
 import type { EffectiveSetting, ScopedDefaults, ScopedSettingKey, ScopedSettingsRecord, SettingScope } from "../../../../packages/contracts/index.ts";
 
 interface ProjectView { id: string; studioWorkspaceId: string; name: string; repositoryIds: string[]; revision: number; repositories: { id: string; name: string }[] }
@@ -237,6 +238,7 @@ export function Projects({ q, go }: { q: Record<string, string>; go: (to: string
           </div>)}</div>
         </Card>
         {selected && <ProjectMembers key={`${selected.id}:${selected.revision}`} project={selected} repositories={repositories ?? []} saved={() => void reload()} />}
+        {selected && <SkillProfile key={`skills:${selected.id}:${selected.revision}`} project={selected} /> /* wave2-B4 */}
         {selected && <ScopeDefaults key={`project:${selected.id}`} scope="project" id={selected.id} title={`Defaults for ${selected.name}`} />}
         {selected && <ScopeDefaults key={`workspace:${selected.studioWorkspaceId}`} scope="workspace" id={selected.studioWorkspaceId} title="Defaults for every project in this workspace" lockable />}
       </div>}
