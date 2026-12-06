@@ -1,259 +1,174 @@
-# SDLC Dev Studio — Multi-Harness Orchestration & Dynamic Agent Execution Environment (v1.0)
+# Dev Studio
 
-Local-first developer edition of the specification. The local supervisor analyses repositories, plans dependency-aware work packages, and selects a coding harness for each package (Codex, Claude Code, OpenCode, Pi). The **Environment Factory** compiles a deterministic environment for each package. Each package then runs in its own isolated workspace. The platform verifies the results independently, integrates them in a controlled way, and delivers them.
+Dev Studio is a local-first workspace for planning, running, and reviewing coding tasks across one or more repositories. Describe a change, choose a coding agent, and approve the plan. Studio runs the work in private checkouts, verifies the result independently, and delivers a branch, a patch, or a GitHub pull request.
 
-```
-npm install
-npm start            # builds the Studio UI, then serves UI + API on http://127.0.0.1:8080
-npm test             # unit, integration and end-to-end tests
-npm run conformance  # harness and runtime adapter conformance checks
-npm run demo         # runs the node-service scenario on native fixture.acp, including approval and steering
-npm run cli -- help  # CLI over the same API
-```
+You can use **Codex, Claude Code, OpenCode, or Pi**. The built-in demo runs without an agent account, a model API key, Docker, or a GitHub connection.
 
-Requires Node ≥ 20 and git. Docker, the harness CLIs and cloud runners are optional. When they are missing, the platform tells you so and does not fake success (see *Honest capability gaps*).
+## Quick start
 
-Harness components in `registries/components/03-harnesses.yaml` select an integration per harness. The defaults are `integration: auto` and `protocol: cli`. Codex uses App Server when the executing runtime has Codex 0.171 or later and its App Server command is available. To force an integration for live checks, set `DEVSTUDIO_HARNESS_INTEGRATION=codex:exec,claude:cli`. To exercise ACP on the verified fixture, set `DEVSTUDIO_HARNESS_PROTOCOL=fixture:acp`. The standalone demo selects ACP automatically and prints the workspace containing its evidence. Set `B` to an existing Studio API URL to run the demo using that server's settings.
+From the repository root, use Node.js 20 or later, npm, and Git. On Windows, run the source commands in WSL2.
 
-The desktop harness guide covers selecting developer credentials and independently qualifying Codex, Claude Code, Pi and OpenCode on macOS and WSL2. [Desktop harness execution](docs/desktop-harness-execution.md)
-
-## HTTP API contracts
-
-The [control-plane OpenAPI specification](docs/openapi.yaml) covers the HTTP API shared by the web UI, CLI, desktop launchers and runners, including the signed GitHub webhook. The [Docker model proxy specification](docs/model-proxy.openapi.yaml) covers the private sidecar’s health check and provider forwarding routes. Provider-specific request and response formats come from the selected model provider.
-
-Run `node --import tsx --test tests/openapi.test.ts tests/model-egress.test.ts tests/model-connections.test.ts` to check controller route coverage, sample live responses and proxy behavior.
-
-## Try it in the Studio
-
-1. **Launchpad → Load conformance fixtures.** This registers 7 repositories from `fixtures/`, each copied into `.devstudio-data/repos` as a real git repo. `node-service` is deliberately left *dirty*: it has an uncommitted README note and an untracked `scratch.txt`.
-2. **Start an initiative** on `node-service`, select **Conformance demo**, and choose **Analyse & plan**. The planner produces two dependency layers.
-   - Layer 1: WP-01 and WP-02.
-   - Layer 2: WP-03 (blocked until WP-01 and WP-02 are *integrated*).
-3. **Approve plan → Dispatch ready.**
-   - WP-01 and WP-02 run in parallel, each in its own Git checkout.
-   - WP-02 crashes on purpose after its first edit. It then asks for `runtime.python` mid-run, which creates environment **revision 2**. Finally it resumes from its **portable checkpoint** on its fallback harness.
-4. **Integrate.** The batch runs through Collect → Verify → Reconcile → Integrate (cherry-pick `-x`) → Validate (re-runs tests on the combined tree) → Review → Publish → Deliver.
-   - The result is a local branch `devstudio/delivery/<initiative>`.
-   - Your checkout, branch and uncommitted changes are left alone.
-5. WP-03 now becomes **Ready**. Dispatch it, then integrate again. The second batch extends the same integration branch.
-6. **Environment Center:** choose any repository, profile, harness and isolation level, then compile the environment *without provisioning anything*. You can inspect:
-   - the 8 layers, requirement provenance, runtime candidates and why each was rejected
-   - the Dockerfile / compose / k8s / cloud-init artifacts
-   - the lock, and the policy decisions
-
-   **Copy proposed environment specification** copies all of it.
-
-## Studio surfaces (§40–42)
-
-| Surface | What it shows |
-|---|---|
-| Launchpad | Overview, fixture bootstrap, initiative creation, harness availability, local runner inventory, restart-recovery notices |
-| Repositories | Scanner output (§9): every DependencyFact with its classification and file:line provenance, conflicts with resolution options, git state, workspace/delivery strategy |
-| Design & Planning | Solution design, a dependency-layer canvas, readiness reasons, scope conflicts, WorkPackage specs, approve / dispatch / harness override |
-| Environment Center | Compile-only preview (§42): profile presets, harness picker, Standard/Dedicated isolation, network profile, approvals for inferred requirements, live environments with **Expand** |
-| Agent Cockpit | Executions, live SSE event stream, steer, cancel, resume on any harness, lease and fencing token, checkpoint, environment revisions, verification |
-| Changes & Evidence | Diff for each change set and the full ExecutionEvidence bundle (§39) |
-| Integration & Delivery | Batch pipeline per step, retry, deliveries (local-commit / patch-bundle / pull-request) |
-| Runner Center | Inventory (live and declared pools), lease reservations, the §21 capacity estimator (20 agents → 3/VM, 7 VMs, 21 slots, 95%), workload profiles |
-| Registry | Component lifecycle governance. Agents may *propose*; certifying them is rejected. Also: audit trail, skills |
-| Governance | Append-only event ledger (live), harness capability matrix, policy |
-
-## Repository layout (§44)
-
-```
-apps/
-  control-plane/      Fastify API (§36) + composition root (platform.ts) + CLI (cli.ts)
-  runner-daemon/      registers a host as a runner, heartbeats, drains on SIGTERM (§19)
-  studio-web/         React + Vite Studio UI (served from apps/studio-web/dist)
-packages/
-  contracts/          canonical devstudio/v1 types, EVENT_CATALOG
-  common/             canonical JSON + sha256 digests, semver/constraint engine, globbing, git/exec helpers
-  persistence/        operational store (atomic JSON snapshot; SQLite-equivalent for the local edition)
-  evidence-ledger/    append-only, duplicate-safe engineering event ledger
-  artifact-store/     content-addressed store with corruption detection
-  repository-intelligence/  multi-ecosystem scanner, git analysis, workspace strategy, snapshots
-  environment-factory/      requirement scanner · component registry · deterministic resolver · compiler ·
-                            image materializer · runtime planner · readiness engine · expansion controller ·
-                            runner registry
-  policy-engine/      allow / deny / require-approval rules (privileged, network, lifecycle, sources)
-  execution-runtime/  workload profiles, capacity estimator, fenced lease manager
-  workspace-manager/  per-attempt Git checkouts from immutable source
-  dependency-scheduler/  readiness (7 dependency kinds), scope-conflict detection, layering, cycle detection
-  planning-engine/    Pi supervisor contract and workflow-aware heuristic planner
-  context-compiler/   AgentContextBundle (instructions, scope, skills, MCP capabilities)
-  verification-engine/  scope validation + acceptance checks (agent claims are never trusted)
-  integration-engine/   batches, cherry-pick integration, aggregate validation, delivery
-  workflow-runtime/   state machines (§30), WorkflowEngine (dispatch, retry, checkpoint, expand, reconcile)
-adapters/
-  harness-{codex,claude,opencode,pi}  CLI adapters (structured JSON output → AgentEvents)
-  harness-fixture     deterministic conformance agent (stdio JSONL)
-  runtime-{native,docker,remote}      RuntimeAdapter implementations
-registries/           components (with install recipes), skills, capability aliases, policies, runner pools, agents
-fixtures/             conformance repositories (§52) — see fixtures/README.md
-conformance/          adapter conformance suite
-tests/                node:test suites
+```sh
+npm ci
+npm start
 ```
 
-In this edition, install recipes live inside each component definition (`registries/components/*.yaml`), so there is no separate `recipes/` tree. The Pi supervisor contract is in `packages/planning-engine`.
+Open [Dev Studio](http://127.0.0.1:8080). The server builds the web app and serves it alongside the API. It stores local state and evidence in `.devstudio-data/`. Set `PORT` or `DEVSTUDIO_DATA` before startup to change those defaults.
 
-## How the main guarantees are enforced
+### Try a complete task without credentials
 
-- **Deterministic environments (§11–15).**
-  - Requirements from the 6 sources (repo, WP, harness, skill, capability, policy) are resolved against the registry, with default-version preference, platform conditions, alternatives and cycle detection.
-  - The resolved set is pinned into a lock: compiler version, registry revision, and per-component recipe digests.
-  - `imageKey` is the sha256 of the canonicalised `{base, components, recipes, platform, compiler}`. `dependencyCacheKey` adds the lockfiles and the tenant.
-  - The same inputs always produce the same digests (tested).
-- **Inferred requirements are never installed automatically.** They show up as `pendingApprovals` until someone approves them. Privileged components are denied by policy.
-- **Runtime selection** happens in two steps. First an eligibility filter: platform, hardware, security profile, network profile, capacity, live toolchains. Then an optimiser. The rejection reasons for every candidate are kept. Security is never traded for cost: dedicated isolation only binds to dedicated VMs.
-- **Isolation and user changes.** Every attempt gets a private Git checkout from the approved snapshot and accepted dependency commits. Platform-private state in `.devstudio/` stays out of delivery diffs.
-- **Leases and fencing.** Every execution holds a TTL lease with a monotonically increasing fencing token. A superseded holder is rejected.
-- **Restart recovery.** On startup, `reconcile()` marks orphaned executions *Interrupted* and records the event. **Resume** continues from the last portable checkpoint, on the same harness or a different one.
-- **Evidence-gated integration.** Only platform-run checks count: scope validation, the verify command, and a secret scan of added lines.
-  - Integration re-validates the combined tree.
-  - It refuses to publish a batch that fails structural review.
-  - Delivery is idempotent.
-- **Delivery controls.** Only the integration engine publishes a delivery ref. Native execution is for trusted local work. Docker isolates the workspace mount, and review runs enforce read-only source access.
+Run this in a shell with Bash after `npm ci`. You can leave the web app running.
 
-## API (§36)
+```sh
+npm run demo
+```
 
-All routes are under `/api`:
+The demo starts its own temporary controller and prints the workspace path. A scripted agent works on the sample `node-service` repository. Two steps run in parallel, one recovers from an intentional failure, and a third waits for their integrated changes. The script answers an approval request, steers the agent, and checks the result.
 
-- **Repositories:** `repositories/register`, `/:id/inspect`, `/:id/snapshot`
-- **Planning:** `initiatives`, `initiatives/:id/plan`, `plans/:id/approve`, `plans/:id/contracts/approve`, `plans/:id/dispatch-ready`, `packages/:id/dispatch`
-- **Environments:** `environments/compile|resolve|provision`, `environments/:id/expand`
-- **Executions:** `executions/:id` (plus `/steer`, `/cancel`, `/resume`)
-- **Events:** `executions/:id/events` (SSE), `events/stream` (SSE), `events`
-- **Integration and delivery:** `integration/enqueue`, `integration/batches`, `delivery/:id/publish`, `deliveries`
-- **Runners:** `runners`, `runners/register`, `runners/:id/heartbeat`, `capacity/estimate`
-- **Governance:** `harnesses`, `registry/components` (plus `/propose`, `/:id/transition`), `registry/skills`, `policy`, `artifacts/:hex`, `gc`
+Look for two `Delivered` lines and a final line ending in `completed with 4 attempts on fixture.acp`. The temporary workspace holds the evidence. To see the scenario in your own Studio, follow the steps below.
 
-## Remote runners
+1. In **Work → Developer**, choose **Load conformance fixtures**.
+2. Select only **node-service** and enter “Add farewell and emphasis helpers to the greeting service.”
+3. Under **Advanced options → Kind of work**, select **Conformance demo**. Choose **Make a plan**, then **Approve and start**.
+4. Review the first two steps and choose **Deliver changes**. Studio starts the final step after integration. Review and deliver it, then look for **3 of 3 steps done**.
 
-Configure a runner-scoped identity in the controller's auth file. Set `DEVSTUDIO_TOKEN` on the worker to that identity's token. The worker needs a copy of Dev Studio and its Node dependencies. Use HTTPS outside loopback.
+The sample checkout includes an uncommitted README edit and an untracked `scratch.txt`. Both should still be there after delivery.
+
+## Run a task on your code
+
+Install and authenticate a coding agent on the machine that will run the task. Check **Runners** for available machines and **Settings → Agents** for supported integrations. The [harness setup guide](docs/desktop-harness-execution.md) covers login files, environment variables, and live checks for each agent.
+
+| Stage | What to do |
+| --- | --- |
+| **Work** | Choose **Add a folder** or **Import from GitHub**. Describe the change and select one or more repositories. Under **Advanced options**, choose a source branch, limit work to a subfolder, set a delivery target, or supply an acceptance command. |
+| **Plan** | Inspect the proposed steps, dependencies, writable paths, skills, and checks. Review the runner and network policy in **Run settings** before choosing **Approve and start**. |
+| **Run** | Follow each attempt and its child sessions. Answer questions, approve or deny individual actions, send instructions, or resume from a checkpoint. **Work → Needs your attention** collects outstanding decisions across tasks. |
+| **Review** | Inspect diffs, verification results, tool calls, and any captured HTML preview. For changes, choose **Run settings → Deliver as** to override the repository default. Read-only tasks produce reports with source citations. |
+| **Deliver** | Follow the combined checks and see the branch, patch file, or draft pull request for each repository. Integration can unlock dependent steps. |
+
+For example, choose **Fix a bug** and give Studio a regression command such as `node test.cjs` plus a distinctive failure message such as `wrong total`. Studio checks that the approved baseline fails for that reason and the candidate passes. An acceptance command such as `npm test` checks the rest of the project.
+
+### Choose what Studio verifies
+
+The **Kind of work** setting controls which evidence Studio requires. Leave **Work it out for me** selected to infer the workflow from your request.
+
+| Workflow | Verification |
+| --- | --- |
+| Add a feature or start a new project | Run the supplied or inferred acceptance command in a fresh checkout. A new Git repository can receive its first commit on a delivery branch. |
+| Fix a bug | Reproduce the expected failure on the baseline and verify the fix on the candidate. |
+| Read-only review or audit | Check that source files stayed unchanged and validate findings against the pinned source. An audit accounts for each requested control. |
+| Modernization or conversion | Compare JSON observations from the original and candidate implementations. Modernization also checks compatibility commands. |
+| Performance | Check correctness, alternate baseline and candidate measurements, and compare the medians against a required improvement. |
+| Migration | Seed disposable state, run the migration, compare normalized records, then recover and check the original state. |
+
+<details>
+<summary>Advanced verification inputs and UI previews</summary>
+
+Enter verification JSON in **Advanced options** or pass a file to `npm run cli -- initiative` with `--checks-file`. Plan approval pins these inputs.
+
+- **Modernization** uses `probe` and a `compatibility` list of objects with `name` and `command`. The commands must pass on both trees.
+- **Conversion** compares `probe` on the source with `targetProbe` on the candidate. Set `tolerance` for absolute numeric differences.
+- **Performance** uses `test`, `probe`, `metricUnit`, `direction`, `minimumImprovementPct`, and 3–15 `samples`. The probe emits a value and unit, for example `{"value":42,"unit":"ms"}`.
+- **Migration** uses `prepare`, `sourceProbe`, `probe`, `targetProbe`, and `recover`. Use `migrationOrder` and `byRepository` for ordered, repository-specific stages.
+- **Audit** takes a list of control IDs in `controls`. Unassessed controls need an explanation.
+
+For a static preview, set `checks.preview` to `{"path":"dist/index.html"}` in the API request. If your project generates the page, add its build command in `checks.preview.build`. The verifier captures the page from a fresh checkout. The preview supports inline CSS and embedded images, with scripts, forms, and external resources disabled. Try **Work → Developer → Run UI preview fixture**.
+
+</details>
+
+## Configure a project
+
+A project groups repositories and their defaults. **Settings → Projects and repositories** shows where each value came from. Unless policy locks it, a task setting takes precedence over its repository, project, workspace, installation, and finally Studio’s built-in default.
+
+### Planning and repository context
+
+Enable **Break into steps** for a larger request. Choose the planning route in **Projects and repositories**. An installed agent can inspect a read-only snapshot. Alternatively, add a model provider in **Settings → Connections** and select the OpenAI Responses or Anthropic Messages API for planning.
+
+The API planner receives the rendered planning prompt with the request and scoped file list. It has no tools or checkout access. Review **What is sent** before planning. The plan records the route, model, and any fallback to an installed agent. Executing the plan still requires a compatible coding agent.
+
+- **Settings → Prompts** lets you edit versioned templates, test planning prompts, and compare named variants. Evidence records which prompt produced a plan or task brief.
+- **Study the existing code first** adds repository knowledge tied to the pinned commit. This optional scan uses the `gh-model` compiler at `../gh-model/repo-intelligence`. Set `DEVSTUDIO_RKP_ENGINE` and `DEVSTUDIO_RKP_PYTHON` for another installation. Rules run locally. Model-assisted analysis is opt-in, and restricted repositories use rules only.
+- **Skill profiles** let a project or repository select domain skills alongside the workflow skill. Bundles cover code review, UI design, database work, and browser testing. Review scanner suggestions before saving. The plan pins the skill versions and records how the agent receives each bundle.
+
+### Agents and tools
+
+In **Settings → Agents**, choose integrations, configure model tiers, or create an execution profile that combines an agent, integration, model connection, and tier choices. Assign the profile to a project or workspace. A plan retains its selected profile.
+
+| Agent | Integration choices |
+| --- | --- |
+| Codex | Automatic selection uses App Server when Codex CLI 0.171 or later exposes the command. App Server supports live steering, replies, and one-time approvals. The headless fallback uses `exec`. |
+| Claude Code | Streaming CLI or the Claude Agent bridge for the Agent Client Protocol (ACP). |
+| OpenCode | Headless CLI or its ACP stdio agent. |
+| Pi | JSON CLI or the opt-in Pi ACP bridge. Pi ACP cannot run steps that require Studio tools. |
+
+The runner checks the selected integration before dispatch. **Run** shows which steering options it supports, from sending an instruction immediately to saving it for the next attempt. Unanswered tool approvals expire after 30 minutes by default, or sooner if the attempt reaches its time limit.
+
+Studio can expose approved tools over the Model Context Protocol (MCP) for a single attempt on a native, Docker, or remote runner. An agent can report a blocker, request an environment change, record a decision, submit feedback, or validate a contract. A project with an approved GitHub tool connection can also let a step read CI results for its own pull request. Studio keeps the GitHub token on the controller and records tool activity for review.
+
+## Execution and delivery
+
+### Workspaces, environments, and recovery
+
+- **Source isolation.** Studio pins a Git commit and creates private checkouts for execution. A shared step can work across several repositories, with separate read and write scopes. Studio splits the result by repository and checks the combined changes before delivery.
+- **Environments.** Preview dependencies, version locks, policy decisions, and runner eligibility before provisioning. Inferred requirements can require approval. Docker supports disposable PostgreSQL and Redis services, with fresh state for verification.
+- **Runtime selection.** Use native execution for trusted work. Select Linux Docker for container isolation. A desktop plan pins the selected target for execution, retries, and verification. Changing that target requires a new plan revision.
+- **Model access.** Compatible Docker runs can use a proxy that signs provider requests with the bound model connection’s key. Host login files stay on the native machine. Configure credentials on the executing worker for integrations that use runner credentials.
+- **Recovery.** Studio records interrupted work after a restart. Resume from the last available checkpoint. An expired or replaced execution lease prevents a stale worker from submitting results.
+
+### GitHub and local delivery
+
+For local Git delivery, choose a branch that is free of active checkouts or let Studio create a delivery branch. A folder destination receives a patch file. Neither option requires GitHub.
+
+For a multi-repository delivery, Studio checks every repository before publishing. If publication fails partway through, Studio tries to undo the writes and lists anything that still needs manual cleanup.
+
+To publish an npm package, open an eligible step in **Plan → Publish as a package** before approval. Choose the registry and credential variable. Studio verifies that the version increased and publishes the package after all repositories in the group have been delivered.
+
+To use GitHub, register a GitHub App in **Settings → Connections**, add its installation, and import or bind the repository. Studio uses short-lived credentials scoped to that repository. For unbound repositories, select a personal GitHub CLI account or configure `DEVSTUDIO_GITHUB_TOKEN` on the controller.
+
+For pull requests Studio delivered through the App, **Deliver** shows CI checks, reviews, and merge requirements. An approver can mark a draft ready and, once GitHub’s requirements are met, merge it or join the required merge queue. If the head or base changes, recheck before authorizing. A queued request remains pending until GitHub confirms the merge.
+
+### Desktop and shared installations
+
+| Deployment | Setup |
+| --- | --- |
+| macOS | The [Apple silicon launcher](apps/desktop-macos/README.md) starts a local backend or opens a team Studio. |
+| Windows | The [Windows 11 x64 launcher](docs/windows-desktop.md) runs the local backend in a WSL2 distribution. Install Git and configure agent credentials inside that distribution. Hosted mode opens a team Studio directly. |
+| Source or team controller | See the [desktop startup contract](docs/desktop-startup.md) for profiles and readiness, and [execution targets](docs/desktop-targets.md) for runner selection. |
+
+The default local server listens on loopback without credentials. For shared access, terminate TLS at a reverse proxy, set `DEVSTUDIO_PUBLIC_ORIGIN` to the public HTTPS origin, and set `DEVSTUDIO_AUTH_FILE` to a private JSON file outside the checkout. Set `DEVSTUDIO_HOST` to the intended listening address.
+
+The file contains an array of identities with `id`, `role`, and a unique random `token` of 32–256 characters. Use `workspaces` and `projects` to limit visibility. The roles are `viewer` for inspecting work, `operator` for running approved tasks, `approver` for authorizing plans and delivery, and `admin` for managing the installation. A `runner` identity also needs a matching `runnerId`.
+
+On a provisioned worker with this checkout and its dependencies, set `DEVSTUDIO_TOKEN` to the runner’s token and start the pull daemon. Replace the example URL and runner ID with your own.
 
 ```sh
 npm run runner -- --api https://studio.example.com/api --id builder-07 --jobs --runtime docker
-npm run cli -- dispatch WP-01 --plan <planId> --runner builder-07
 ```
 
-Use **Execution runner** in Planning to pick an online runner. `--runtime native` is available for trusted workers. `--jobs` enables the authenticated pull channel. A runner that only registers inventory is ineligible for execution. Plan approval and dispatch stay on the controller.
+Without `--jobs`, the worker only reports inventory. Use `--runtime native` for a trusted native worker. Enroll only machines authorized to read the source and Git history reachable from the approved commit.
 
-The controller sends a Git bundle for the locked commit and any approved checkpoint patch to a private runner workspace. The bundle can include history reachable from that commit. Use workers authorized to read the repository. The transport currently accepts source bundles up to 16 MiB and patches up to 8 MiB. The worker streams output, returns a patch or report, and executes package and aggregate checks in fresh workspaces. Configure model credentials on the executing worker. Controller credentials are outside the job payload.
+Studio can use existing workers. Provisioning cloud fleets requires separate infrastructure. See the [desktop deployment acceptance record](docs/desktop-d1-d5-acceptance.md) for tested configurations and remaining release checks.
 
-A controller restart interrupts in-flight remote jobs. Workers discard runtimes from a previous controller epoch or after losing contact. Resumes use the last checkpoint received by the controller.
+## CLI, API, and development
 
-## Isolated model access
-
-Select **Isolated model endpoints** in Planning or pass `--network approved-model-endpoints`. The Docker agent stays on its internal network. A separate HTTPS CONNECT proxy permits the model domains bound to the selected harness and checks that TLS names the approved destination. The proxy does not terminate TLS. Verification containers stay offline from model endpoints. The bundled recipes allow `api.openai.com` for Codex and `api.anthropic.com` for Claude. Configure the harness API credential on the executing runner. The Docker harness does not import host login files.
-
-## Greenfield and user input
-
-Choose **New project** in Launchpad or `--workflow bootstrap` in the CLI. Supply an acceptance command such as `npm test` or `node app.cjs`. Dev Studio can bootstrap an unborn Git repository, verify a fresh checkout, and publish its first commit to a delivery branch.
-
-Use **Send instruction** in Agent Cockpit to steer an active Codex App Server turn, including greenfield work and read-only reviews. Codex questions appear as reply forms. Command approval cards for writable work show the command and let an approver authorize one invocation or deny it. The CLI lists pending requests in execution details and accepts `reply` and `tool-approval`. When control-plane authentication is configured, operators can steer and reply, and approvers can also decide tool requests. Approvals are scoped to the execution and keep the selected runtime boundary in force.
-
-Codex packages use App Server with Codex CLI 0.171 or newer. Set `DEVSTUDIO_CODEX_APPROVAL_COMMANDS` on the executing runner to a comma-separated list of executable names that require approval in writable packages, for example `npm,git`. Older native Codex installations use the headless CLI, which queues steering in the next attempt’s task brief. The fixture harness supports live steering.
-
-## Fix and review pilots
-
-In **Launchpad**, choose **Bug fix** and supply the regression command and a distinctive message from the expected baseline failure. Enter an acceptance command when the repository test command cannot be inferred. The verifier runs the same regression on the approved baseline and candidate using freshly provisioned environments. The CLI also accepts `--test-files` to overlay explicitly approved candidate test files onto the baseline.
-
-Choose **Read-only review** for findings against a repository snapshot. Codex App Server passes the final reply to the independent verifier. The verifier requires zero source edits and checks each finding’s line number and excerpt against the approved commit. Clean reports use an empty findings array. Open the verified artifact in **Integration & Delivery**, or read the report with `npm run cli -- execution <executionId>`.
+With Studio running, use a second terminal to inspect the same controller.
 
 ```sh
-npm run cli -- initiative "Fix the total" --repos <repoId> --workflow fix --probe "node test.cjs" --expected-failure "wrong total"
-npm run cli -- initiative "Review the total" --repos <repoId> --workflow review
+npm run cli -- startup
+npm run cli -- repos
+npm run cli -- runners
+npm run cli -- help
 ```
 
-Approve the generated plan before dispatch. The Studio lets you select the `approved-registry` policy for trusted native execution where the default restricted policy cannot bind to a native runner. Read-only native execution requires Seatbelt on macOS or bubblewrap on Linux. Docker provides a read-only workspace mount with a separate writable report directory.
+Set `DEVSTUDIO_API` to the controller URL including `/api` and `DEVSTUDIO_TOKEN` for authenticated access. The [control-plane OpenAPI specification](docs/openapi.yaml) covers the UI, CLI, desktop launchers, runner routes, and GitHub webhook. The [model proxy specification](docs/model-proxy.openapi.yaml) describes the private Docker sidecar.
 
-## Brownfield repository knowledge
-
-Select repositories in **Launchpad** and enable **Brownfield repository knowledge (RKP)**. Use **Analyze selected repositories** to run a scan or **Analyse & plan** to attach the scan to work packages. Repository Explorer shows the commit, inventory, component classifications, source citations, coverage, and abstentions. A work package receives the RKP summary only when the execution uses its pinned commit. The full verified bundle is stored under `DEVSTUDIO_DATA/rkp/<analysis-id>/.rkp/knowledge`.
-
-Dev Studio calls the `gh-model` Python compiler. The default engine is a sibling checkout at `../gh-model/repo-intelligence` with its `.venv/bin/python`. Set `DEVSTUDIO_RKP_ENGINE` and, if needed, `DEVSTUDIO_RKP_PYTHON` on the control plane for another installation.
-
-- **Rules only** runs the extractors and classification rules locally.
-- **Decision model** allows a configured Jev, Microsoft Decision, Cohere Rerank, or Azure OpenAI choice model to resolve ambiguous decisions. The compiler records the result or abstention with the evidence.
-- **LLM hypotheses** enables behavior candidates, business-rule and workflow candidates, or both, using the configured Azure OpenAI LLM deployment. The compiler retains these as hypotheses.
-
-Models are opt-in per run. Configure credentials on the control plane using the engine's provider settings, such as `RKP_MSDECISION_ENDPOINT`, `RKP_MSDECISION_DEPLOYMENT`, and `RKP_MSDECISION_API_KEY` for Microsoft Decision, or `RKP_AZURE_OPENAI_ENDPOINT`, `RKP_LLM_DEPLOYMENT`, and `RKP_AZURE_OPENAI_API_KEY` for the LLM. Set `RKP_ALLOW_PROVIDERS` to explicitly allow the chosen providers. In a shared control plane, model-backed analysis requires an approver or admin. Restricted repositories use rules-only analysis.
-
-### Source and delivery selection
-
-In **Start a task**, choose a task type such as **Greenfield project**, **Brownfield feature**, or **Migration**. Attach a registered source or browse for a folder on the Studio host. Set `DEVSTUDIO_FOLDER_ROOT` to change the folder browser's starting root. In a shared control plane, folder browsing and registration are admin operations.
-
-For each Git source, select a branch and optionally a repository-relative folder. Planning pins the commit from that branch. A source folder limits writable paths and review citations. RKP analyzes the pinned repository tree.
-
-For change-producing tasks, choose the source repository or a separate repository or local folder as the delivery destination. For Git, choose an existing or new target branch or let Studio name one. Choose a branch that is free of active checkouts when delivering. Integration validates the combined tree before publishing. A plain folder receives a verified patch file under its own unique name.
-
-## UI previews
-
-Choose **Run UI preview fixture** in Launchpad and open **UI preview** in Agent Cockpit once the execution succeeds. The panel opens at a compact height and can expand.
-
-For your own change-producing workflow, enter **Static HTML preview** and an optional **Preview build command** in Launchpad. The API accepts the same inputs in `checks.preview`, for example `{"path":"dist/index.html","build":"npm run build:preview"}`. The verifier captures the HTML from a fresh checkout of the accepted candidate in the selected runtime. The preview supports pre-rendered HTML with inline CSS and embedded images. The frame disables scripts, forms, and external resources.
-
-## Advanced workflow evidence
-
-Select a workflow in **Launchpad** and enter its verification inputs as JSON. The CLI accepts the same JSON through `--checks-file`. The approval pins these inputs. Integration reruns the workflow verifier on the combined tree before delivery.
-
-| Workflow | Verification inputs and evidence |
+| Command | Purpose |
 | --- | --- |
-| Modernization | `probe` emits JSON observations from the supported corpus. `compatibility` lists `{ "name", "command" }` entries. Each command passes on both trees and the observations match. |
-| Conversion | `probe` runs on the pinned source and `targetProbe` runs on the candidate. Both emit comparable JSON, including any expected error outcomes as case data. Specify `tolerance` for an absolute numerical tolerance. |
-| Performance | `test` checks correctness on both trees. `probe` emits `{ "value": 42, "unit": "ms" }`. Supply `metricUnit`, `direction`, and `minimumImprovementPct`. The verifier alternates baseline and candidate measurements and compares medians. Set `samples` between 3 and 15. |
-| Migration | `prepare` seeds disposable state. `sourceProbe` and `targetProbe` emit the same normalized JSON record array. `probe` migrates the state and `recover` restores it. The verifier checks the target and recovered source against the seed. |
-| Audit | `controls` pins the control IDs. The read-only report records one assessment per ID and cites source for each passed or failed control. Unassessed controls carry a reason. |
+| `npm run dev` and `npm run dev:web` | Start the controller and Vite development server in separate terminals. |
+| `npm run typecheck` | Check TypeScript across the repository. |
+| `npm run build:web` | Build the production web app. |
+| `npm test` | Run the unit, integration, and end-to-end suites. Some tests skip when optional tools or credentials are unavailable. |
+| `npm run conformance` | Check harness and runtime adapter contracts. |
+| `npm run harness-check -- --harness codex` | Run a live edit and regression check with an authenticated agent. This can incur model charges. |
 
-For comparison, benchmark and migration workflows, `inputFiles` can pin dataset or harness files from the baseline. Use `migrationOrder` to list repository IDs in producer-to-consumer order and `byRepository` to override checks for individual stages. A consumer receives the producer's accepted commit and verification artifact.
-
-Set `services` to capabilities such as `["database.postgresql", "cache.redis"]` when a workflow needs them. Docker starts disposable services and health-checks them before granting the lease. Verification recreates the exact service images with fresh state. The runtime exports connection parameters under `DEVSTUDIO_POSTGRESQL_` and `DEVSTUDIO_REDIS_` prefixes. Service credentials live in the container environment.
-
-## Shared control plane
-
-For the shared macOS and Windows launcher interface, profile selection, readiness, and shutdown, see the [desktop startup contract](docs/desktop-startup.md).
-
-Loopback mode works without credentials. For shared access, terminate TLS at a reverse proxy and set `DEVSTUDIO_PUBLIC_ORIGIN` to the browser-facing HTTPS origin. Set `DEVSTUDIO_AUTH_FILE` to a JSON array of identities. Each entry has `id`, `role`, and a unique random `token` of at least 32 characters. Runner identities also specify `runnerId`. An identity may also list `workspaces` (Studio workspace IDs, or `"*"` for all) and `projects`; left out, it sees the `default` workspace, which holds everything made before workspaces existed. Tasks, plans, attempts, artifacts, usage lookups and event streams outside those answer 404, and lists leave them out. Admins see every workspace. Keep the file outside the workspace. Non-loopback mode requires both settings. Roles apply within the identity's workspaces.
-
-- `viewer` reads workspace state and evidence.
-- `operator` plans and dispatches approved work under the default policy.
-- `approver` also approves plans and contracts, grants execution overrides, and publishes deliveries.
-- `admin` also registers repositories and manages the registry.
-- `runner` registers and heartbeats for its assigned runner ID.
-
-Browsers sign in using the identity ID and token. The CLI and runner daemon use `DEVSTUDIO_TOKEN`. The ledger records the authenticated identity for approvals and API mutations.
-
-## GitHub delivery
-
-Configure `DEVSTUDIO_GITHUB_TOKEN` on the controller and use a GitHub `origin` on the registered repository. The token needs repository Contents and Pull Requests write access. Choose **GitHub draft pull request** under Integration & Delivery or pass `--strategy pull-request` to the CLI. Dev Studio publishes the validated head to its delivery branch, then creates or reuses the open draft against the default branch. [GitHub pull request permissions](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)
-
-## Local edition limits
-
-- Normal workflows need an installed, authenticated coding harness. The fixture runs only when explicitly selected for conformance.
-- PostgreSQL and Redis have live Docker service recipes. Other registered services need a health-checked runtime recipe before dispatch.
-- The pull transport runs jobs on existing native or Docker workers. VM and Kubernetes provisioning require a separate infrastructure adapter.
-
-## Tests
-
-- `npm test` covers:
-  - semver / constraint engine
-  - §21 capacity reference values
-  - lock determinism
-  - §53 environment differentiation (backend / frontend / E2E)
-  - conflict reporting with provenance
-  - inferred-requirement approval gating
-  - privileged denial
-  - Mac / Windows platform binding
-  - dedicated isolation
-  - image hygiene
-  - registry governance
-  - lease fencing
-  - conflict-aware scheduling and cycles
-  - scope validation
-  - state machines
-  - ledger idempotency and CAS tamper detection
-  - failed and overlapping integration, plan revision identity, approved contract hydration, native verifier credential isolation, fix and report evidence, and unborn and directory snapshots
-  - a full end-to-end run: plan → parallel run → crash and checkpoint recovery → dynamic expansion → integration → idempotent delivery → user-change preservation → controller restart and reconciliation → resume → second integration batch
-- `npm run conformance` checks every harness and runtime adapter against its contract.
-- `DEVSTUDIO_TEST_DOCKER=1 node --import tsx --test tests/docker-services.test.ts` checks service isolation and image reuse with live containers.
-- `DEVSTUDIO_TEST_MODEL_EGRESS=1 node --import tsx --test tests/model-egress.test.ts` checks the isolated proxy with a synthetic model response and an unauthenticated OpenAI connectivity check.
+Start with the [controller](apps/control-plane/src/platform.ts), [web app](apps/studio-web/src/main.tsx), or [runner daemon](apps/runner-daemon/src/daemon.ts). The [packages](packages/) implement planning, execution, verification, and delivery. [Adapters](adapters/) connect agents and runtimes. [Registries](registries/) define components, skills, and policies.
