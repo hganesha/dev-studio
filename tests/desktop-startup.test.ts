@@ -32,7 +32,7 @@ function workspace(t: TestContext) {
 
 function launch(t: TestContext, dir: string, port = 0, authFile = "") {
   const child = spawn(process.execPath, ["--import", "tsx", desktop, "local", "--data-dir", dir, "--port", String(port)], {
-    cwd: root, env: { ...process.env, DEVSTUDIO_AUTH_FILE: authFile, DEVSTUDIO_DATA: join(dir, "unused-default") },
+    cwd: root, env: { ...process.env, DEVSTUDIO_AUTH_FILE: authFile, DEVSTUDIO_CLOUD_STORE_FILE: join(dir, "absent-hosted-config"), DEVSTUDIO_DATA: join(dir, "unused-default") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(child, "exit");

@@ -97,7 +97,7 @@ export async function createPlatform(opts: { tenant?: Tenant; workspaceLimitsFil
   // prompt revisions saved in the Studio (docs/prompt-plan.md §3.3); the seeds stay in git under registries/prompts
   const prompts = new PromptStore(resolve(dataDir, "prompts.json"), undefined, opts.database);
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
-  const cloud = CloudStore.fromEnvironment();
+  const cloud = opts.desktopTargets ? undefined : CloudStore.fromEnvironment();
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey ?? await cloud?.key());
   await cloud?.bindSecrets(secrets);
   // Studio workspaces, projects and scoped settings (wave 1, B2)

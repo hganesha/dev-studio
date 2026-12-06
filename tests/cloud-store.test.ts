@@ -143,6 +143,9 @@ test("operator migration needs an explicit matching value, and provider errors a
   await assert.rejects(new CloudStore(config, cli).bindSecrets(store), /already bound/);
   assert.equal(store.read(owner, "model-provider-key"), "other");
   store.set(owner, "model-provider-key", secret, "admin");
+  const before = readFileSync(store.path);
+  await assert.rejects(new CloudStore(config, cli).bindSecrets(store, { allowMigration: false }), /already bound/);
+  assert.deepEqual(readFileSync(store.path), before, "a backup check must not migrate source credentials");
   await new CloudStore(config, cli).bindSecrets(store);
   assert.equal(store.read(owner, "model-provider-key"), secret);
   assert.deepEqual(JSON.parse(readFileSync(store.path, "utf8")).entries, {});

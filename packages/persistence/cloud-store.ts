@@ -107,10 +107,10 @@ export class CloudStore {
     return key;
   }
 
-  async bindSecrets(store: SecretStore) {
+  async bindSecrets(store: SecretStore, { allowMigration = true } = {}) {
     for (const { scope, name, ref, adoptExisting } of this.config.secrets ?? []) {
       const pin = digestOf(ref);
-      if (!store.isRevoked(scope, name, pin)) store.bindExternal(scope, name, await this.resolve(ref), pin, adoptExisting);
+      if (!store.isRevoked(scope, name, pin)) store.bindExternal(scope, name, await this.resolve(ref), pin, allowMigration && adoptExisting);
     }
   }
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -42,6 +42,9 @@ test("PostgreSQL migration, job fences, outbox replay, controller loss and App r
   const dir = p.dataDir;
   const previous = readFileSync(p.store.path);
   db = new PostgresPersistence(dir, config, true);
+  chmodSync(config, 0o644);
+  assert.throws(() => new PostgresPersistence(dir, config), /private configuration file/);
+  chmodSync(config, 0o600);
   assert.throws(() => new PostgresPersistence(dir, config), /busy/);
   assert.throws(() => new PostgresPersistence(dir, config, true), /already/);
   const open = () => createPlatform({ dataDir: dir, database: db, secretsKeyFile: keyFile,

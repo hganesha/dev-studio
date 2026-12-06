@@ -31,7 +31,8 @@ const material = await cloud?.key();
 if (!material && !key) throw Error("Specify an external secrets key or pinned cloud key.");
 async function verifySecrets(path: string) {
   const secrets = new SecretStore(path, key, undefined, material);
-  await cloud?.bindSecrets(secrets);
+  // Never let an adoption setting rewrite the source or a verified snapshot.
+  await cloud?.bindSecrets(secrets, { allowMigration: false });
   secrets.values();
 }
 function checkDatabase(path: string) {

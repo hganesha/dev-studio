@@ -1,7 +1,7 @@
 // The platform's mutation/lease APIs are synchronous. Keep one PostgreSQL session on
 // a dedicated thread so every call has a commit acknowledgement before returning.
 import { workerData } from "node:worker_threads";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import pg from "pg";
 
 const { port, signal, configFile } = workerData;
@@ -35,6 +35,10 @@ async function transaction(fn) {
 }
 
 async function open({ id, seed }) {
+  const info = lstatSync(configFile);
+  if (!info.isFile() || info.size > 1024 * 1024 || (process.platform !== "win32" && (info.mode & 0o077))) {
+    throw Error("private configuration file required");
+  }
   const config = JSON.parse(readFileSync(configFile, "utf8"));
   if (!config.host || !config.database || !config.user) throw Error("configuration");
   if (!config.host.startsWith("/") && !["localhost", "127.0.0.1", "::1"].includes(config.host) &&
@@ -134,7 +138,7 @@ port.on("message", async command => {
     reply({ ok: true, value: await execute(command) });
   } catch (error) {
     // PostgreSQL error details may include row data or credentials.
-    const known = ["busy", "identity", "ownership", "configuration", "tls"];
+    const known = ["busy", "identity", "ownership", "configuration", "tls", "private configuration file required"];
     const reason = known.includes(error.message) ? error.message : /^[0-9A-Z]{5}$/.test(error.code) ? error.code : "connection or query failed";
     reply({ ok: false, reason });
   }
