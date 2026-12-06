@@ -1117,7 +1117,7 @@ export interface ToolInvocation {
 }
 
 export interface ExecutionAttempt {
-  tools?: { manifestDigest: string; attached: { server: string; transport: "stdio"; probe: { ok: boolean; at: string; detail: string } }[];
+  tools?: { manifestDigest: string; attached: { server: string; transport: "stdio"; relay?: "docker" | "runner"; probe: { ok: boolean; at: string; detail: string } }[];
     invocations: ToolInvocation[] };
   executionId: string;
   attempt: number;
