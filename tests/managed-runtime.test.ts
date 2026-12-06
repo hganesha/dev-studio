@@ -1,7 +1,7 @@
 import { DATA } from "./helpers.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
@@ -216,7 +216,7 @@ test("mature workers can re-enroll after controller restart and recover from a s
     observe: async () => ({ desired: 1, instances: [mature] }),
     scale: async () => assert.fail("should reuse warm worker"),
     remove: async ids => { removed.push(...ids); },
-    authenticate: async () => ({ vmId: mature.vmId, expiresAt: now + 30_000 }),
+    authenticate: async () => ({ vmId: mature.vmId, expiresAt: now + 180_000 }),
   };
   const pool = new WorkerPool(policy, driver, { busy: () => false, online: () => online,
     runners: () => [{ ...worker, lastHeartbeat: new Date(now).toISOString() }] });
@@ -239,4 +239,70 @@ test("mature workers can re-enroll after controller restart and recover from a s
   now += policy.startupMs;
   await pool.reconcile();
   assert.deepEqual(removed, [mature.id]);
+});
+
+test("proof expiry, slow challenges, revocation and ticket rotation bound access independently of inventory refresh", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let state: PoolInstance["state"] = "ready";
+  const driver: PoolDriver = {
+    observe: async () => ({ desired: 1, instances: [{ ...vm, state }] }),
+    scale: async () => {}, remove: async () => {},
+    authenticate: async proof => {
+      if (proof === "slow") now += 60_001;
+      return { vmId: vm.vmId, expiresAt: proof === "invalid" ? Infinity : now + 50_000 };
+    },
+  };
+  const pool = new WorkerPool(policy, driver, { busy: () => false, online: () => true, runners: () => [worker] });
+  await pool.reconcile();
+  const grant = (proof: string) => pool.enroll(proof, pool.challenge().nonce);
+  assert.equal(await grant("slow"), undefined);
+  assert.equal(await grant("invalid"), undefined);
+  await pool.reconcile();
+  const first = (await grant("fresh"))!;
+  const allowed = (token: string) => !!pool.authenticate("Bearer " + token);
+  assert.equal(first.expiresAt, now + 50_000);
+  now += 15_000;
+  const second = (await grant("renew"))!;
+  assert.ok(allowed(first.token) && allowed(second.token));
+  now += 10_001;
+  assert.equal(allowed(first.token), false);
+  assert.ok(allowed(second.token));
+  now = second.expiresAt;
+  await pool.reconcile();
+  assert.equal(allowed(second.token), false);
+  const third = (await grant("fresh"))!;
+  assert.ok(allowed(third.token));
+  state = "starting";
+  await pool.reconcile();
+  state = "ready";
+  await pool.reconcile();
+  assert.equal(allowed(third.token), false);
+});
+
+test("Azure IMDS checks a real CMS signature, signer name, subscription and challenge offline", async t => {
+  const version = await run("openssl", ["version"]);
+  if (!version.stdout.includes("OpenSSL 3.")) return t.skip("OpenSSL 3 required to generate test certificates");
+  async function openssl(...args: string[]) {
+    const result = await run("openssl", args, { cwd: DATA });
+    assert.equal(result.code, 0, result.stderr);
+  }
+  await openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem", "-days", "1",
+    "-subj", "/CN=fixture", "-addext", "subjectAltName=DNS:eastus.metadata.azure.com");
+  const nonce = "9876543210";
+  const timeStamp = { createdOn: new Date(Date.now() - 5000).toISOString(), expiresOn: new Date(Date.now() + 30_000).toISOString() };
+  writeFileSync(join(DATA, "document"), JSON.stringify({ nonce, vmId: vm.vmId, subscriptionId: "example", timeStamp }));
+  await openssl("cms", "-sign", "-binary", "-nodetach", "-in", "document", "-signer", "cert.pem", "-inkey", "key.pem",
+    "-outform", "DER", "-out", "proof");
+  const cfg = { subscription: "example", region: "eastus", resourceGroup: "pilot", scaleSet: "workers",
+    imageVersion: "/subscriptions/123/images/1", caFile: join(DATA, "cert.pem") };
+  const proof = readFileSync(join(DATA, "proof"));
+  const encoded = proof.toString("base64");
+  const driver = new AzureScaleSet(cfg);
+  assert.equal((await driver.authenticate(encoded, nonce))?.vmId, vm.vmId);
+  assert.equal(await driver.authenticate(encoded, "0123456789"), undefined);
+  assert.equal(await new AzureScaleSet({ ...cfg, subscription: "different" }).authenticate(encoded, nonce), undefined);
+  assert.equal(await new AzureScaleSet({ ...cfg, region: "westus" }).authenticate(encoded, nonce), undefined);
+  proof[proof.length - 1] ^= 1;
+  assert.equal(await driver.authenticate(proof.toString("base64"), nonce), undefined);
 });

@@ -29,11 +29,12 @@ async function enroll(provider: string, origin: string) {
   }
   const { nonce } = await post({});
   if (!/^\d{10}$/.test(nonce)) throw new Error("invalid worker challenge");
-  const { token, runnerId, poolId } = await post({ nonce, proof: await instanceProof(provider, origin, nonce) });
+  const { token, runnerId, poolId, expiresAt } = await post({ nonce, proof: await instanceProof(provider, origin, nonce) });
   if (!/^[0-9a-f]{64}$/.test(token) || !/^vm-[a-zA-Z0-9_.-]{1,110}$/.test(runnerId) || !/^[a-z0-9-]{1,50}$/.test(poolId)) {
     throw new Error("invalid worker enrollment");
   }
-  return { runnerId, poolId, token };
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error("invalid worker ticket expiry");
+  return { runnerId, poolId, token, expiresAt };
 }
 
 const origin = process.env.DEVSTUDIO_PUBLIC_ORIGIN;
@@ -49,18 +50,26 @@ function rotate(token: string) {
   renameSync(ticket + ".new", ticket);
 }
 try {
-  const first = await enroll(provider, origin);
+  const requestTicket = () => enroll(provider, origin);
+  const first = await requestTicket();
   rotate(first.token);
   const daemon = spawn(process.execPath, ["--import", "tsx", join(ROOT, "apps/runner-daemon/src/daemon.ts"), "--api", origin + "/api",
     "--jobs", "--runtime", "docker", "--id", first.runnerId, "--pool", first.poolId, "--token-file", ticket], { cwd: ROOT, stdio: "inherit" });
-  const timer = setInterval(async () => {
+  let stopped = false;
+  const renewAfter = (expiresAt: number) => Math.max(1000, Math.min(120_000, Math.floor((expiresAt - Date.now()) / 2)));
+  let timer = setTimeout(renew, renewAfter(first.expiresAt));
+  async function renew() {
+    let retryMs = 5000;
     try {
-      const next = await enroll(provider, origin);
+      const next = await requestTicket();
       if (next.runnerId !== first.runnerId || next.poolId !== first.poolId) throw new Error("worker assignment changed");
+      if (stopped) return;
       rotate(next.token);
+      retryMs = renewAfter(next.expiresAt);
     } catch { console.error("worker ticket renewal failed"); }
-  }, 120_000);
+    if (!stopped) timer = setTimeout(renew, retryMs);
+  }
   for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => daemon.kill(signal));
   try { process.exitCode = (await once(daemon, "exit"))[0] ?? 1; }
-  finally { clearInterval(timer); }
+  finally { stopped = true; clearTimeout(timer); }
 } finally { rmSync(dir, { recursive: true, force: true }); }

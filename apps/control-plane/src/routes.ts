@@ -323,7 +323,7 @@ export async function registerRoutes(app: FastifyInstance, p: Platform, localCon
     validateRunner(r);
     if (req.studioIdentity?.poolId && req.studioIdentity.poolId !== (r.poolId || "daemon")) return err(reply, "runner is assigned to another pool", 403);
     if (p.managedPool && (req.studioIdentity?.role !== "runner" || !r.runnerId.startsWith("vm-") ||
-        r.poolId !== p.managedPool.policy.poolId || r.managedImages !== true)) throw new Error("managed worker enrollment required");
+        p.managedPool.registrationError(r))) return err(reply, "managed worker enrollment or pool policy mismatch", 403);
     if (r.runnerId === p.local.runnerId || r.runnerId === p.local.runnerId + "-docker") throw new Error("runnerId collides with the in-process local runner");
     if (r.poolId === "local") throw new Error("daemon registration cannot claim the local runner pool");
     const rec: RunnerRegistration = { ...r, declaredOnly: false,

@@ -50,12 +50,17 @@ export class WorkerPool {
     this.issued.delete(nonce);
     if (!until || until <= Date.now()) return;
     const identity = await this.driver.authenticate(proof, nonce);
-    if (!identity || !(identity.expiresAt > Date.now())) return;
+    const now = Date.now();
+    if (until <= now || !identity || !Number.isSafeInteger(identity.expiresAt) || identity.expiresAt <= now) return;
     const id = "vm-" + identity.vmId;
     const vm = this.observed.get(id);
     if (!vm || vm.state !== "ready" || this.observedAt < Date.now() - 90_000) return;
     const token = randomBytes(32).toString("hex");
-    const expiresAt = Date.now() + 10 * 60_000;
+    const expiresAt = Math.min(identity.expiresAt, now + 10 * 60_000);
+    // Keep only a brief overlap while the worker atomically replaces its ticket.
+    for (const ticket of this.tickets.values()) {
+      if (ticket.id === id) ticket.expiresAt = Math.min(ticket.expiresAt, now + 10_000);
+    }
     this.tickets.set(sha256(token), { id, expiresAt });
     return { runnerId: id, poolId: this.policy.poolId, token, expiresAt };
   }
@@ -67,12 +72,17 @@ export class WorkerPool {
     return { role: "runner" as const, id: ticket.id, runnerId: ticket.id, poolId: this.policy.poolId, workspaces: [this.policy.workspaceId] };
   }
 
-  unavailable(r: RunnerRegistration) {
+  registrationError(r: RunnerRegistration) {
     if (r.poolId !== this.policy.poolId || r.platform.os !== this.policy.platform.os ||
         r.platform.architecture !== this.policy.platform.architecture || r.runtimes.length !== 1 || r.runtimes[0] !== "docker" ||
-        !r.managedImages || r.jobTransport !== "pull-v1" || r.securityProfiles.length !== 1 || r.securityProfiles[0] !== this.policy.trust) {
+        r.managedImages !== true || r.jobTransport !== "pull-v1" || r.securityProfiles.length !== 1 || r.securityProfiles[0] !== this.policy.trust) {
       return "worker does not match the managed Docker pool policy";
     }
+  }
+
+  unavailable(r: RunnerRegistration) {
+    const error = this.registrationError(r);
+    if (error) return error;
     if (this.draining.has(r.runnerId)) return "managed worker is draining";
     if (this.observedAt < Date.now() - 90_000 || this.observed.get(r.runnerId)?.state !== "ready" ||
         ![...this.tickets.values()].some(t => t.id === r.runnerId && t.expiresAt > Date.now())) return "managed worker enrollment unavailable";
@@ -97,7 +107,7 @@ export class WorkerPool {
     }
     this.observed = new Map(instances.map(vm => [runnerId(vm), vm]));
     this.observedAt = now;
-    for (const [key, t] of this.tickets) if (t.expiresAt <= now || !this.observed.has(t.id)) this.tickets.delete(key);
+    for (const [key, t] of this.tickets) if (t.expiresAt <= now || this.observed.get(t.id)?.state !== "ready") this.tickets.delete(key);
     for (const id of this.draining) if (!this.observed.has(id)) this.draining.delete(id);
     for (const id of this.idle.keys()) if (!this.observed.has(id)) this.idle.delete(id);
     for (const id of this.disconnectedSince.keys()) if (!this.observed.has(id)) this.disconnectedSince.delete(id);

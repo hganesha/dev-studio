@@ -35,7 +35,7 @@ Use the hosted controller and its persistent encrypted disk, HTTPS ingress and b
 }
 ```
 
-For a dedicated build subnet add `"agentPool": "privatebuild"` under `build`. Refresh ACR logins before expiry for long-lived workers. Keep cloud-init settings free of tokens. At startup the worker exchanges a signed, nonce-bound IMDS document for a private ten-minute ticket, refreshed every two minutes. A current scale-set record, pinned image, fresh heartbeat, expected worker identity and active pull channel are all required. A job that loses its approved worker needs fresh approval for a replacement.
+For a dedicated build subnet add `"agentPool": "privatebuild"` under `build`. Refresh ACR logins before expiry for long-lived workers. Keep cloud-init settings free of tokens. At startup the worker exchanges a signed, nonce-bound IMDS document for a private ticket valid for up to ten minutes, bounded by proof expiry. The worker renews halfway through the remaining validity period or after two minutes, whichever comes first. A current scale-set record, pinned image, fresh heartbeat, expected worker identity and active pull channel are all required. A job that loses its approved worker needs fresh approval for a replacement.
 
 ## Qualification and recovery
 
