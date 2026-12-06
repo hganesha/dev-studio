@@ -88,9 +88,13 @@ export async function startController({ host, port, dataDir, desktop = false, se
     };
     app.get("/api/startup", async (_req, reply) => reply.header("cache-control", "no-store").send(ready));
     await registerRoutes(app, studio, !access && ["127.0.0.1", "::1", "localhost"].includes(host));
+    // Keep the authenticated controller's private, no-store header on static responses.
     if (hasWeb) {
-      await app.register(fastifyStatic, { root: web, prefix: "/" });
+      await app.register(fastifyStatic, { root: web, prefix: "/", cacheControl: !access });
       app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));
+    } else if (existsSync(resolve(web, "api-docs/index.html"))) {
+      // In Vite development the controller serves the docs through the existing /api proxy.
+      await app.register(fastifyStatic, { root: resolve(web, "api-docs"), prefix: "/api-docs", redirect: true, cacheControl: !access });
     }
     await app.ready();
     const receipt = { mode: "local" as const, origin, api: origin + "/api", ready };

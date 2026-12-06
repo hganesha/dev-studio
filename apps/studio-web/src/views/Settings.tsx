@@ -42,7 +42,10 @@ export function Settings({ section, q, go }: { section?: string; q: Record<strin
   return (
     <div className="settings">
       <div className="settings-head tabs-wrap">
-        <h1>Settings</h1>
+        <div className="row between gap wrap">
+          <h1>Settings</h1>
+          <a href="/api-docs/" target="_blank" rel="noopener noreferrer">API documentation ↗</a>
+        </div>
         <Tabs value={tab} onChange={id => go(`settings/${id}`)} tabs={TABS} />
       </div>
       <div className="settings-body"><EmbeddedPage.Provider value={true}>

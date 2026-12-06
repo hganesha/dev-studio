@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>API documentation · Dev Studio</title>
+  <link rel="stylesheet" href="/api-docs/docs.css">
+</head>
+<body class="portal">
+  <main>
+    <nav><a href="/#/settings"><b aria-hidden="true">DS</b> Dev Studio</a><span>/</span>Settings</nav>
+    <h1>API documentation</h1>
+    <p>Read the reference, explore endpoints in Swagger UI, or download the OpenAPI 3.1 definitions.</p>
+    <section>
+      <span class="label">Controller</span>
+      <h2>Control plane API</h2>
+      <p>Manage projects, plan tasks, run agents, and review deliveries. Swagger requests run against this Studio instance with your permissions.</p>
+      <div class="links">
+        <a class="primary" href="/api-docs/control-plane.html">Read reference</a>
+        <a class="secondary" href="/api-docs/swagger.html">Open Swagger UI</a>
+        <a href="/api-docs/openapi.yaml" download>Download YAML ↓</a>
+      </div>
+    </section>
+    <section>
+      <span class="label">Private Docker network</span>
+      <h2>Model proxy API</h2>
+      <p>Inspect the health check and provider routes used inside a Docker job. This proxy is private to the job, so Swagger UI is read-only.</p>
+      <div class="links">
+        <a class="primary" href="/api-docs/model-proxy.html">Read reference</a>
+        <a class="secondary" href="/api-docs/swagger.html?spec=model-proxy">Open Swagger UI</a>
+        <a href="/api-docs/model-proxy.openapi.yaml" download>Download YAML ↓</a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

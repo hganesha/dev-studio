@@ -8,7 +8,7 @@ See the [requirements and implementation status](docs/requirements-and-status.md
 
 ## Quick start
 
-From the repository root, use Node.js 20 or later, npm, and Git. On Windows, run the source commands in WSL2.
+From the repository root, use Node.js 20.19+ on the 20.x line or 22.12+ on newer lines, npm 10+, and Git. On Windows, run the source commands in WSL2.
 
 ```sh
 npm ci
@@ -170,11 +170,21 @@ npm run cli -- help
 
 Set `DEVSTUDIO_API` to the controller URL including `/api` and `DEVSTUDIO_TOKEN` for authenticated access. The [control-plane OpenAPI specification](docs/openapi.yaml) covers the UI, CLI, desktop launchers, runner routes, and GitHub webhook. The [model proxy specification](docs/model-proxy.openapi.yaml) describes the private Docker sidecar.
 
+### Browse and test the APIs
+
+Open **Settings → API documentation** or visit [the local API docs](http://127.0.0.1:8080/api-docs/) on the running controller. Each API has a searchable Redoc reference, Swagger UI, and a YAML download. Studio serves the assets locally. Shared controllers require the same sign-in and permissions as the rest of Studio.
+
+To try a read-only request, open **Control plane API → Open Swagger UI**, filter for `/api/startup`, expand **GET**, and choose **Try it out → Execute**. Requests go to the current controller. Write operations can change real data or start work. Swagger UI does not persist tokens across reloads. The model proxy is private to each Docker job, so its Swagger page is browse-only.
+
+After editing either specification, run `npm run docs:api` to refresh the files under `apps/studio-web/dist/api-docs/`. The web build and development controller generate them automatically. CI validates both definitions and checks the control-plane contract against registered routes and sample responses.
+
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` and `npm run dev:web` | Start the controller and Vite development server in separate terminals. |
 | `npm run typecheck` | Check TypeScript across the repository. |
-| `npm run build:web` | Build the production web app. |
+| `npm run docs:lint` | Validate both OpenAPI 3.1 specifications. |
+| `npm run docs:api` | Validate and rebuild the API reference and Swagger UI. |
+| `npm run build:web` | Build the production web app and API documentation. |
 | `npm test` | Run the unit, integration, and end-to-end suites. Some tests skip when optional tools or credentials are unavailable. |
 | `npm run conformance` | Check harness and runtime adapter contracts. |
 | `npm run harness-check -- --harness codex` | Run a live edit and regression check with an authenticated agent. This can incur model charges. |
