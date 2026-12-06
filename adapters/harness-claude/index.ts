@@ -63,7 +63,7 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: credentialVariables.claude, credentialFiles: [".claude/.credentials.json"],
-  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
+  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: {} }), ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
   sessionRef: (e) => (e.data as any)?.session_id,
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();
