@@ -32,5 +32,12 @@ export async function registerModelRoutes(app: FastifyInstance, p: Platform) {
   app.delete("/api/execution-profiles/:id", wrap(async (req) => p.models.deleteProfile(req.params.id, req.query?.revision, by(req))));
 
   /** A task's explicit profile (`{ profileId }`, or `null` to inherit again), before its plan is approved. */
+  app.post("/api/initiatives/:id/planner-route", wrap(async (req) => p.scope.chooseTaskPlannerRoute(req.params.id, req.body?.route ?? null, by(req)))); // wave3-B3 (review fix)
   app.post("/api/initiatives/:id/execution-profile", wrap(async (req) => p.scope.chooseTaskProfile(req.params.id, req.body?.profileId ?? null, by(req))));
+
+  // wave3-B3: where a task's or a project's plans would come from, and what would be sent (never a key); and Settings'
+  // "Test planning", one small request from Studio's sample request (no project data). Testing needs an admin, as a probe does.
+  app.get("/api/initiatives/:id/planner-route", wrap(async (req) => p.plannerRoutes.describe({ initiativeId: req.params.id })));
+  app.get("/api/projects/:id/planner-route", wrap(async (req) => p.plannerRoutes.describe({ projectId: req.params.id })));
+  app.post("/api/model-connections/:id/test-planning", wrap(async (req) => p.plannerRoutes.test(req.params.id, req.body?.model, by(req))));
 }

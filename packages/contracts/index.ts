@@ -254,7 +254,9 @@ export interface WorkPackage {
         /** keep working after session/cancel, so an interrupt is never acknowledged */ ignoreCancel?: boolean };
         edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
-        recordPrompt?: { prompt?: string; task?: string } };
+        recordPrompt?: { prompt?: string; task?: string };
+        /** the arguments the fixture agent sends to each Studio tool it calls, by tool name; a tool not listed gets `{}` */
+        toolArguments?: Record<string, Record<string, unknown>> };
     };
     delivery: { strategy: "integration-queue" | "independent-pr" | "local-commit" | "patch"; approvalRequired: boolean };
     /** optional: a command that validates the package (e.g. "npm test") */
@@ -353,6 +355,8 @@ export interface Initiative {
   projectId?: string;
   /** wave2-B2: an execution profile chosen for this task, over its project's and workspace's defaults */
   executionProfile?: string;
+  /** wave3-B3 (review fix): a planning route chosen for this task, over its repository's, project's and workspace's */
+  plannerRoute?: PlannerRoute;
 }
 
 // ───────────────────────── Studio scope (wave 1, track B2) ─────────────────────────
@@ -370,6 +374,8 @@ export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTie
   "harnessIntegrations", // wave2-B3
   "skillProfile", // wave2-B4
   "executionProfile", // wave2-B2
+  "approvalTimeoutMinutes", // wave3-B4
+  "plannerRoute", // wave3-B3
 ] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
@@ -389,7 +395,44 @@ export interface ScopedDefaults {
   skillProfile?: SkillProfileEntry[];
   /** wave2-B2: the ID of an execution profile in the scope's Studio workspace */
   executionProfile?: string;
+  /**
+   * wave3-B4: minutes an agent's permission request waits for an answer before Studio refuses it. Never later than the
+   * attempt's own time limit. The seed is DEFAULT_APPROVAL_TIMEOUT_MINUTES.
+   */
+  approvalTimeoutMinutes?: number;
+  /** wave3-B3: where a task's plan comes from when it is broken into steps; unset means an installed harness, as before */
+  plannerRoute?: PlannerRoute;
 }
+// wave3-B3: planner routes (docs/runtime-expansion-plan.md Phase 3)
+/**
+ * Where a project's plans come from, as the scoped setting `plannerRoute`. `harness` runs an installed Pi, Claude or Codex CLI
+ * over a read-only snapshot (one named harness, or the usual preference). `api` sends the planning prompt, with no tools, to
+ * a model connection's Responses (OpenAI) or Messages (Anthropic) API; `allowHarnessFallback` lets a failed API route fall
+ * back to the harness route. `DEVSTUDIO_PLANNER_HARNESS` still overrides either, as an operator setting.
+ */
+export type PlannerRoute = { kind: "harness"; harness?: HarnessId }
+  | { kind: "api"; connectionId: string; model: string; allowHarnessFallback?: boolean };
+/** What a plan records of the route it came from. Never a key. */
+export interface PlanPlannerRoute {
+  kind: "harness" | "api";
+  /** the scope that chose the route, or "operator" for DEVSTUDIO_PLANNER_HARNESS */
+  source: SettingScope | "operator";
+  /** api: the connection, its provider and the origin the prompt was sent to */
+  connectionId?: string;
+  provider?: ModelProvider;
+  origin?: string;
+  /** api: the model asked for, and the model the provider said answered */
+  model?: string;
+  reportedModel?: string;
+  /** the harness that answered (the harness route, or the fallback) */
+  harness?: string;
+  /** an API route that failed, and either fell back to the harness route or left the standard plan: why */
+  fallbackReason?: string;
+}
+// wave3-B4: approval expiry (docs/workchunk-w3b-merge-requests-planning.md, B4)
+export const DEFAULT_APPROVAL_TIMEOUT_MINUTES = 30;
+/** What Studio records, and answers a late reply with, when nobody answered a permission request before it expired. */
+export const APPROVAL_EXPIRED_REASON = "no one answered in time";
 // wave2-B3
 export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
 // wave2-B4: project skill profiles (docs/harness-skills-catalog.md §3)
@@ -429,6 +472,8 @@ export interface Project {
   /** guards changes to the name and membership */
   revision: number;
   settings: ScopedSettingsRecord;
+  /** wave3-B2: the workspace-approved tool connections this project's steps may read through (`ToolConnection.id`) */
+  toolConnectionIds?: string[];
 }
 
 /** One resolved setting, with where it came from (`GET /api/effective-settings`). */
@@ -499,6 +544,8 @@ export interface ExecutionPlan {
   promptVariant?: string;
   /** wave2-B2: the execution profile the plan was made with, pinned. The approved digest covers it only when present. */
   executionProfile?: PlanExecutionProfile;
+  /** wave3-B3: the planning route a model-proposed plan came from. Absent on older plans and on plans not broken into steps. */
+  plannerRoute?: PlanPlannerRoute;
 }
 
 /** One revision of a prompt template: revision 0 is the seed in git, later ones are saved in the Studio. */
@@ -1022,7 +1069,9 @@ export interface AgentQuestion {
 }
 export type AgentInteraction =
   | { id: string; kind: "question"; questions: AgentQuestion[] }
-  | { id: string; kind: "approval"; tool: "command" | "file-change"; reason?: string; command?: string; paths?: string[] };
+  | { id: string; kind: "approval"; tool: "command" | "file-change"; reason?: string; command?: string; paths?: string[];
+      /** wave3-B4: when Studio refuses the request if nobody has answered it. Requests recorded before expiry existed have none and wait as before. */
+      expiresAt?: string };
 export type AgentInteractionResponse =
   | { kind: "question"; answers: Record<string, string> }
   | { kind: "approval"; decision: ApprovalDecision };
@@ -1075,13 +1124,13 @@ export interface ExecutionRequest {
 export type ExecutionState =
   | "Requested" | "Provisioning" | "Running" | "Checkpointing" | "Verifying" | "Succeeded" | "Failed" | "Interrupted" | "Cancelled";
 
-/** The native MCP host currently provides only curated, read-only tools. */
+/** Studio tools: curated reads, and (wave3-B2) requests that make a typed record and nothing more. */
 export interface ToolDefinition {
-  readonly id: "package.get_spec" | "contract.get_schema";
+  readonly id: "package.get_spec" | "contract.get_schema" | StudioRequestToolId | "contract.validate" | "ci.get_results"; // wave3-B2
   readonly mcpName: string;
   readonly description: string;
   readonly version: 1;
-  readonly effect: "read";
+  readonly effect: "read" | "request"; // wave3-B2
   readonly inputSchema: Readonly<Record<string, unknown>>;
   readonly outputSchema: Readonly<Record<string, unknown>>;
   readonly schemaDigest: string;
@@ -1117,6 +1166,13 @@ export interface ToolInvocation {
   reason?: string;
   inputBytes: number;
   outputBytes: number;
+  // wave3-B2
+  /** a request tool's idempotency key, as the agent sent it (a short token) */
+  idempotencyKey?: string;
+  /** a request tool's typed outcome and the record it made */
+  request?: ToolRequestResult;
+  /** the tool connection a connection-backed call read through, or was refused by */
+  connectionId?: string;
 }
 
 export interface ExecutionAttempt {
@@ -1522,6 +1578,105 @@ export interface GitHubPullRequestRecord {
   heads: { sha: string; at: string }[];
   /** What the base branch's rules require, when GitHub reports it (Metadata read on the rules endpoint). */
   requiredChecks?: string[];
+  /** wave3-B1: GitHub's own view of whether it can merge, as Studio last read it (refreshed at each merge request). */
+  mergeability?: GitHubMergeability;
+}
+
+// wave3-B1 ───────── Governed merge and queue (docs/github-integration-plan.md §5 "Merge policy", Phase 5) ─────────
+
+export type GitHubMergeMethod = "merge" | "squash" | "rebase";
+/** `queue` when the base branch's rules require a merge queue; `direct` otherwise. */
+export type GitHubMergeMode = "direct" | "queue";
+
+/** One thing GitHub requires before a merge, met or outstanding, in plain words. Studio verification and harness output never count. */
+export interface GitHubMergeRequirement {
+  key: string;
+  kind: "open" | "ready-for-review" | "mergeable" | "check" | "review" | "rule" | "permission";
+  label: string;
+  met: boolean;
+  detail?: string;
+}
+
+/**
+ * Whether a pull request can merge, read from GitHub (the pull request, the base branch, its rules, the checks and reviews on the
+ * exact head) at the moment Studio was asked. `policyRevision` digests the rules, mode and methods, so a rule change is a change.
+ */
+export interface GitHubMergeability {
+  pullRequestNodeId: string;
+  headSha: string;
+  baseBranch: string;
+  /** the base branch's tip when Studio read it */
+  baseSha: string;
+  /** GitHub's `mergeable` (null while GitHub is still working it out) and `mergeable_state` */
+  mergeable: boolean | null;
+  mergeableState: string;
+  mode: GitHubMergeMode;
+  /** the methods the rules and the repository allow; in queue mode, the queue's one method */
+  methods: GitHubMergeMethod[];
+  requirements: GitHubMergeRequirement[];
+  /** every requirement is met */
+  ready: boolean;
+  policyRevision: string;
+  checkedAt: string;
+  /** what changed since the read before this one (the head, the base, the rules), in plain words */
+  changed?: string[];
+}
+
+/**
+ * An approver's authorization of one merge, bound to what they saw. At submission Studio reads GitHub again; any difference
+ * makes it `stale` and a fresh authorization is needed. It is used at most once.
+ */
+export interface GitHubMergeAuthorization {
+  id: string;
+  actor: string;
+  role?: string;
+  initiativeId: string;
+  deliveryId: string;
+  githubRepositoryId: number;
+  pullRequestNodeId: string;
+  pullRequestNumber: number;
+  headSha: string;
+  baseBranch: string;
+  baseSha: string;
+  method: GitHubMergeMethod;
+  mode: GitHubMergeMode;
+  policyRevision: string;
+  authorizedAt: string;
+  state: "authorized" | "used" | "stale" | "refused";
+  /** why it was not used: what changed on GitHub, or what is still outstanding */
+  reasons?: string[];
+}
+
+/**
+ * The merge write journal: recorded under its key before GitHub is asked, settled from GitHub's answer, and, when the answer was
+ * lost, reconciled by reading GitHub (never by asking again). `requested` is sent with no confirmed outcome; `queued`, `rejected`
+ * and `merged` are GitHub's. A ready-for-review operation ends `done` or `rejected`.
+ */
+export interface GitHubMergeOperation {
+  key: string;
+  kind: "merge" | "ready-for-review";
+  initiativeId: string;
+  deliveryId: string;
+  bindingId: string;
+  githubRepositoryId: number;
+  pullRequestNumber: number;
+  pullRequestNodeId: string;
+  headSha: string;
+  baseBranch: string;
+  baseSha?: string;
+  method?: GitHubMergeMethod;
+  mode?: GitHubMergeMode;
+  authorizationId?: string;
+  actor: string;
+  state: "requested" | "queued" | "rejected" | "merged" | "done";
+  /** GitHub's merge commit, once GitHub confirms the merge */
+  mergeCommitSha?: string;
+  /** the merge queue entry and its merge-group commit, as GitHub last reported them */
+  queue?: { entryId?: string; state?: string; position?: number; mergeGroupSha?: string };
+  detail?: string;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**
@@ -1658,3 +1813,76 @@ export interface PlanExecutionProfile {
   /** where the profile choice came from: the task, a repository, the project, the workspace or the installation */
   source: SettingScope;
 }
+
+// ───────── wave3-B2: request tools and tool connections (docs/workchunk-w3b-merge-requests-planning.md "B2") ─────────
+export type StudioRequestToolId = "package.report_blocker" | "environment.request_expansion" | "decision.record" | "feedback.submit";
+/** `duplicate`: this attempt already sent this tool and idempotency key; the first outcome is in `firstOutcome`. */
+export type ToolRequestOutcome = "accepted" | "pending" | "refused" | "duplicate";
+export type ToolRequestKind = "blocker" | "expansion" | "decision" | "feedback";
+/** What a request tool returns, and what its invocation records. */
+export interface ToolRequestResult {
+  requestId: string;
+  kind: ToolRequestKind;
+  outcome: ToolRequestOutcome;
+  firstOutcome?: Exclude<ToolRequestOutcome, "duplicate">;
+  reason?: string;
+}
+/**
+ * The record a request tool makes, journaled before it is handled. There is one per attempt, tool and idempotency key, so a
+ * repeated call returns this record. Text from the agent is redacted and bounded before it is stored.
+ */
+export interface ToolRequestRecord {
+  id: string;
+  kind: ToolRequestKind;
+  tool: StudioRequestToolId;
+  executionId: string;
+  idempotencyKey: string;
+  initiativeId: string;
+  planId: string;
+  workPackageId: string;
+  /** journaled: written, not yet handled; handled: its outcome is known; reconciled: an unknown outcome settled without sending it again */
+  journal: "journaled" | "handled" | "reconciled";
+  outcome?: Exclude<ToolRequestOutcome, "duplicate">;
+  reason?: string;
+  summary: string;
+  detail?: string;
+  at: string;
+  updatedAt?: string;
+  /** where a person opens it: the attempt in Run */
+  link: string;
+  expansion?: { capability: string; resolution?: "applied" | "plan-change" | "denied"; environmentRevision?: number;
+    steps?: { step: string; ok: boolean; detail: string }[] };
+  /** an agent's decision is a proposal for a person, never an approval */
+  decision?: { choice: string; alternatives: string[]; status: "proposed" };
+  feedback?: { category: "brief" | "tools" | "environment" | "other" };
+}
+/**
+ * A managed connection a Studio tool reads through. An admin approves its origin, resources and tools for one Studio
+ * workspace; a project uses it only by naming its ID (`Project.toolConnectionIds`). It holds no secret: the GitHub App's key
+ * stays with the App connection it reads through.
+ */
+export interface ToolConnection {
+  id: string;
+  studioWorkspaceId: string;
+  name: string;
+  provider: "github-app";
+  /** the managed source it reads through: a GitHub App connection's ID */
+  sourceId: string;
+  /** taken from the source, never typed: https://<GitHub host> */
+  origin: string;
+  /** the only resources it may read: repository binding IDs in its workspace */
+  resourceIds: string[];
+  /** the tools it backs, each with the schema digest an admin approved (any other digest is schema drift) */
+  tools: { id: ToolDefinition["id"]; schemaDigest: string }[];
+  /** suspended: the last refresh found the App disconnected or an installation suspended or removed */
+  state: "active" | "suspended" | "revoked";
+  probe?: { at: string; ok: boolean; detail: string };
+  revision: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  revokedAt?: string;
+  revokedBy?: string;
+}
+// wave3-B2 end

@@ -73,7 +73,11 @@ export async function runFixtureTask(p: Platform, repositoryId: string, title = 
  */
 
 export interface FixtureRepo { id: number; owner: string; name: string; defaultBranch: string; bare: string; private?: boolean }
-export interface FixturePull { number: number; node_id: string; repoId: number; head: string; base: string; title: string; body: string; state: "open" | "closed"; draft: boolean; updatedAt?: string; merged?: boolean }
+export interface FixturePull { number: number; node_id: string; repoId: number; head: string; base: string; title: string; body: string; state: "open" | "closed"; draft: boolean; updatedAt?: string; merged?: boolean;
+  /** wave3-B1: GitHub's `mergeable` and `mergeable_state` (default true and clean, or draft), and the merge commit once merged */
+  mergeable?: boolean | null; mergeableState?: string; mergeCommitSha?: string }
+/** wave3-B1: the App ID of a check producer GitHub reports on a check run (GitHub Actions is 15368 on github.com). */
+export const PRODUCER_IDS: Record<string, number> = { "github-actions": 15368, "external-ci": 7001, impostor: 6666 };
 interface Minted { installationId: number; repoIds: number[]; permissions: Record<string, string>; expiresAt: number }
 
 export function rsaKey() {
@@ -97,7 +101,19 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const mintRequests: { installationId: number; repository_ids?: number[]; permissions: Record<string, string> }[] = [];
   const calls: string[] = [];
   const pushes: { repoId: number; args: string[] }[] = [];
-  const faults: { afterPush?: boolean; lostPushReply?: boolean; failPush?: boolean; afterCreatePull?: boolean } = {};
+  const faults: { afterPush?: boolean; lostPushReply?: boolean; failPush?: boolean; afterCreatePull?: boolean;
+    /** wave3-B1: GitHub merges (or enqueues), then the controller goes down before it reads the answer */
+    lostMergeReply?: boolean; lostEnqueueReply?: boolean;
+    /** review fix: GitHub answers the merge with a 502 and finishes the merge only later (call `finishMerge`) */
+    slowMerge?: boolean;
+    /** wave3-B1: the controller cannot reach GitHub at all (it is going down) until this is cleared */
+    offline?: boolean } = {};
+  // wave3-B1: merge requests GitHub received, merge queue entries by pull request number, and classic branch protection by `repo:branch`
+  const merges: { number: number; sha?: string; method?: string; outcome: string }[] = [];
+  const slowMerges = new Set<number>(); // review fix: merges GitHub accepted but has not finished
+  const enqueues: { number: number; expectedHeadOid?: string; outcome: string }[] = [];
+  const queue = new Map<number, { id: string; state: string; position: number; mergeGroupSha: string }>();
+  const protection = new Map<string, any>();
   let nextPull = 1;
   // wave2-B1: what GitHub reports about CI and reviews, by repository (fixture state; webhooks are built from the same objects)
   const ci = { checkRuns: [] as any[], suites: [] as any[], statuses: [] as any[], workflowRuns: [] as any[], reviews: [] as any[], rules: new Map<string, any[]>(),
@@ -139,6 +155,22 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
     return checkedGit(work, "rev-parse", "HEAD");
   }
 
+  /** wave3-B1: GitHub merges a pull request: a merge commit of its head onto the base branch. Returns the merge commit. */
+  async function mergeOnGitHub(pull: FixturePull) {
+    const repo = repos.get(pull.repoId)!;
+    const work = join(root, "work", `merge-${pull.repoId}-${randomBytes(4).toString("hex")}`);
+    mkdirSync(work, { recursive: true });
+    await checkedGit(work, "init", "--quiet");
+    await checkedGit(work, "fetch", "--quiet", repo.bare, `refs/heads/${pull.base}:refs/heads/base`, `refs/heads/${pull.head}:refs/heads/head`);
+    await checkedGit(work, "checkout", "--quiet", "base");
+    await checkedGit(work, "-c", "user.name=GitHub", "-c", "user.email=noreply@github.com", "merge", "--quiet", "--no-ff", "-m", `Merge pull request #${pull.number}`, "head");
+    await checkedGit(work, "push", "--quiet", repo.bare, `HEAD:refs/heads/${pull.base}`);
+    const sha = await checkedGit(work, "rev-parse", "HEAD");
+    Object.assign(pull, { merged: true, state: "closed", mergeCommitSha: sha });
+    clock.now += 1000; pull.updatedAt = stamp();
+    return sha;
+  }
+
   async function refOf(repoId: number, branch: string) {
     const found = await git(repos.get(repoId)!.bare, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`);
     return found.code === 0 ? found.stdout.trim() : undefined;
@@ -176,12 +208,17 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
   const repoByPath = (owner: string, name: string) => [...repos.values()].find(r => r.owner.toLowerCase() === owner.toLowerCase() && r.name.toLowerCase() === name.toLowerCase());
   const pullView = async (pull: FixturePull) => ({ number: pull.number, node_id: pull.node_id, state: pull.state, draft: pull.draft, body: pull.body, title: pull.title,
     updated_at: pull.updatedAt ?? stamp(), merged: !!pull.merged,
+    // wave3-B1: GitHub's own mergeability, and the merge commit once merged
+    mergeable: pull.merged ? false : pull.mergeable === undefined ? true : pull.mergeable,
+    mergeable_state: pull.merged ? "unknown" : pull.mergeableState ?? (pull.draft ? "draft" : "clean"),
+    merge_commit_sha: pull.mergeCommitSha ?? null, merged_at: pull.merged ? stamp() : null,
     html_url: `https://github.com/${repos.get(pull.repoId)!.owner}/${repos.get(pull.repoId)!.name}/pull/${pull.number}`,
     head: { ref: pull.head, sha: await refOf(pull.repoId, pull.head), repo: { id: pull.repoId } }, base: { ref: pull.base } });
 
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const method = init?.method ?? "GET";
+    if (faults.offline) throw new Error("fetch failed: the controller is offline"); // wave3-B1
     if (url.origin === LOG_HOST) {
       // the signed log address: Studio must not send the installation credential here
       const authorization = new Headers(init?.headers).get("authorization");
@@ -314,6 +351,76 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
         if (refused) return json({ message: refused }, 403);
         return json(ci.rules.get(`${ciRepo.id}:${decodeURIComponent(k[1])}`) ?? []);
       }
+      // wave3-B1: a branch, with its tip and classic protection's required checks
+      k = rest.match(/^branches\/(.+)$/);
+      if (k) {
+        const refused = tokenFor(auth, ciRepo.id, ["contents", "read"]);
+        if (refused) return json({ message: refused }, 403);
+        const name = decodeURIComponent(k[1]);
+        const sha = await refOf(ciRepo.id, name);
+        if (!sha) return json({ message: "Branch not found" }, 404);
+        const guarded = protection.get(`${ciRepo.id}:${name}`);
+        return json({ name, commit: { sha }, protected: !!guarded, ...(guarded && { protection: guarded }) });
+      }
+    }
+    // wave3-B1: the REST merge endpoint, with the expected head guard
+    m = path.match(/^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/merge$/);
+    if (m && method === "PUT") {
+      const repo = repoByPath(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+      const pull = repo && pulls.find(p => p.repoId === repo.id && p.number === Number(m![3]));
+      if (!repo || !pull) return json({ message: "Not Found" }, 404);
+      const refused = tokenFor(auth, repo.id, ["contents", "write"]);
+      if (refused) { merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: "forbidden" }); return json({ message: "Resource not accessible by integration" }, 403); }
+      const head = await refOf(repo.id, pull.head);
+      const refuse = (status: number, message: string) => { merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: message }); return json({ message }, status); };
+      if (pull.merged || pull.state !== "open" || pull.draft) return refuse(405, "Pull Request is not mergeable");
+      if (body?.sha && body.sha !== head) return refuse(409, "Head branch was modified. Review and try the merge again.");
+      if ((ci.rules.get(`${repo.id}:${pull.base}`) ?? []).some((r: any) => r.type === "merge_queue")) return refuse(405, "Changes must be made through the merge queue");
+      if (pull.mergeable === false || !["clean", "unstable", "has_hooks", undefined].includes(pull.mergeableState)) return refuse(405, "Pull Request is not mergeable");
+      if (faults.slowMerge) { faults.slowMerge = false; slowMerges.add(pull.number); merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: "accepted" }); return json({ message: "Bad Gateway" }, 502); }
+      const sha = await mergeOnGitHub(pull);
+      merges.push({ number: pull.number, sha: body?.sha, method: body?.merge_method, outcome: "merged" });
+      if (faults.lostMergeReply) { faults.lostMergeReply = false; faults.offline = true; throw new Error("controller stopped after GitHub merged"); }
+      return json({ sha, merged: true, message: "Pull Request successfully merged" });
+    }
+    // wave3-B1: GraphQL: add to the merge queue, mark ready for review, and read a pull request's merge queue entry
+    if (path === "/graphql" && method === "POST") {
+      const query = String(body?.query ?? ""), vars = body?.variables ?? {};
+      const byNode = (id: unknown) => pulls.find(p => p.node_id === id);
+      if (/enqueuePullRequest/.test(query)) {
+        const pull = byNode(vars.id);
+        if (!pull) return json({ errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] });
+        const refused = tokenFor(auth, pull.repoId, ["contents", "write"]);
+        if (refused) { enqueues.push({ number: pull.number, expectedHeadOid: vars.head, outcome: "forbidden" }); return json({ errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] }); }
+        const head = await refOf(pull.repoId, pull.head);
+        const error = (message: string) => { enqueues.push({ number: pull.number, expectedHeadOid: vars.head, outcome: message }); return json({ data: { enqueuePullRequest: null }, errors: [{ message }] }); };
+        if (vars.head !== head) return error("The expected head OID does not match the pull request's head");
+        if (pull.draft || pull.state !== "open") return error("Pull request is not in a state that can be added to the merge queue");
+        if (!(ci.rules.get(`${pull.repoId}:${pull.base}`) ?? []).some((r: any) => r.type === "merge_queue")) return error("The base branch does not use a merge queue");
+        const entry = { id: `MQE_${randomBytes(6).toString("hex")}`, state: "AWAITING_CHECKS", position: queue.size + 1, mergeGroupSha: randomBytes(20).toString("hex") };
+        queue.set(pull.number, entry);
+        enqueues.push({ number: pull.number, expectedHeadOid: vars.head, outcome: "queued" });
+        if (faults.lostEnqueueReply) { faults.lostEnqueueReply = false; faults.offline = true; throw new Error("controller stopped after GitHub queued it"); }
+        return json({ data: { enqueuePullRequest: { mergeQueueEntry: { id: entry.id, state: entry.state, position: entry.position, headCommit: { oid: entry.mergeGroupSha } } } } });
+      }
+      if (/markPullRequestReadyForReview/.test(query)) {
+        const pull = byNode(vars.id);
+        if (!pull) return json({ errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }] });
+        const refused = tokenFor(auth, pull.repoId, ["pull_requests", "write"]);
+        if (refused) return json({ errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] });
+        pull.draft = false; pull.updatedAt = stamp();
+        return json({ data: { markPullRequestReadyForReview: { pullRequest: { isDraft: false } } } });
+      }
+      if (/mergeQueueEntry/.test(query)) {
+        const repo = repoByPath(String(vars.owner), String(vars.name));
+        const pull = repo && pulls.find(p => p.repoId === repo.id && p.number === vars.number);
+        if (!repo || !pull) return json({ data: { repository: null }, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a Repository" }] });
+        const refused = tokenFor(auth, repo.id, ["pull_requests", "read"]);
+        if (refused) return json({ errors: [{ type: "FORBIDDEN", message: "Resource not accessible by integration" }] });
+        const entry = queue.get(pull.number);
+        return json({ data: { repository: { pullRequest: { mergeQueueEntry: entry ? { id: entry.id, state: entry.state, position: entry.position, headCommit: { oid: entry.mergeGroupSha } } : null } } } });
+      }
+      return json({ errors: [{ message: "Unknown fixture query" }] });
     }
     return json({ message: "Not Found" }, 404);
   };
@@ -369,7 +476,8 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
     const id = run.id ?? nextId++;
     const done = (run.status ?? "completed") === "completed";
     const value = { ...existing, id, repoId, head_sha: run.head_sha, name: run.name, status: run.status ?? "completed",
-      conclusion: done ? run.conclusion ?? "success" : null, app: { slug: run.app ?? "github-actions", name: run.app ?? "GitHub Actions" },
+      conclusion: done ? run.conclusion ?? "success" : null,
+      app: { id: PRODUCER_IDS[run.app ?? "github-actions"] ?? 1, slug: run.app ?? "github-actions", name: run.app ?? "GitHub Actions" }, // wave3-B1: the producer's App ID
       started_at: existing?.started_at ?? stamp(), completed_at: done ? stamp() : null,
       html_url: `${site(repoId)}/runs/${id}`, output: run.output ?? { title: null, summary: null },
       check_suite: { head_branch: run.branch ?? null }, pull_requests: [] };
@@ -427,6 +535,29 @@ export async function createGitHubFixture(root: string, opts: { appId?: number; 
 
   return { clock, app, key, repos, installations, pulls, tokens, issued, mintRequests, calls, pushes, faults, fetcher, git: gitRunner,
     addRepo, commitOnGitHub, refOf, install, ci, checkRun, checkSuite, status, workflowRun, review, pullPayload, webhook,
+    // wave3-B1: merges and the merge queue
+    merges, enqueues, queue, protection,
+    /**
+     * GitHub runs the merge queue: the entry's merge group merges only once every check the base branch requires passed on the
+     * merge-group commit. Returns the merge commit, or undefined while a required check has not passed.
+     */
+    async finishQueue(number: number) {
+      const pull = pulls.find(p => p.number === number)!;
+      const entry = queue.get(number);
+      if (!entry) return undefined;
+      const required = (ci.rules.get(`${pull.repoId}:${pull.base}`) ?? []).flatMap((r: any) => r.type === "required_status_checks" ? r.parameters.required_status_checks.map((c: any) => c.context) : []);
+      const passed = (name: string) => ci.checkRuns.filter(r => r.repoId === pull.repoId && r.head_sha === entry.mergeGroupSha && r.name === name).sort((a, b) => b.id - a.id)[0]?.conclusion === "success";
+      if (!required.every(passed)) { entry.state = "AWAITING_CHECKS"; return undefined; }
+      queue.delete(number);
+      return mergeOnGitHub(pull);
+    },
+    /** review fix: GitHub finishes a merge it accepted with a 502 (`faults.slowMerge`). */
+    async finishMerge(number: number) {
+      if (!slowMerges.delete(number)) return undefined;
+      return mergeOnGitHub(pulls.find(p => p.number === number)!);
+    },
+    /** GitHub takes an entry out of the queue (a merge-group check failed). */
+    dropFromQueue(number: number) { queue.delete(number); },
     /** a personal access token (legacy token delivery) GitHub accepts for these repositories */
     pat(token: string, repoIds: number[], permissions: Record<string, string>) { pats.set(token, { repoIds, permissions }); },
     uninstall(id: number) { installations.delete(id); },

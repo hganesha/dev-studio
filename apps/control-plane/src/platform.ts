@@ -26,6 +26,7 @@ import { GitHubPublisher } from "../../../packages/integration-engine/github.ts"
 import { DesktopGitHubPublisher, PersonalGitHub } from "../../../packages/integration-engine/personal-github.ts";
 import { createGitHubService, GitHubAppPublisher, RoutingPublisher, type GitRunner } from "../../../packages/github-app/index.ts";
 import { createGitHubCi } from "../../../packages/github-app/ci.ts"; // wave2-B1
+import { createGitHubMerge } from "../../../packages/github-app/merge.ts"; // wave3-B1
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -52,6 +53,8 @@ import { environmentFor } from "../../../packages/environment-factory/run-enviro
 import { createScopeService } from "./scope.ts";
 import { HARNESS_IDS } from "./harness-integrations.ts"; // wave2-B3
 import { createModelConnectionService } from "./model-connections.ts"; // wave2-B2
+import { createPlannerRouteService } from "./planner-route.ts"; // wave3-B3
+import { createToolConnectionService } from "./tool-connections.ts"; // wave3-B2
 import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
@@ -88,6 +91,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
   // wave2-B2: model connections (keys in the secret store) and execution profiles
   const models = createModelConnectionService({ store, ledger, secrets, scope, fetcher: opts.modelFetcher });
+  const toolConnections = createToolConnectionService({ store, ledger, // wave3-B2
+    verifyInstallation: (connectionId, installationId, o) => github.verifyInstallation(connectionId, installationId, o) });
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -159,11 +164,14 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const leases = new LeaseManager(store);
   const workspaces = new WorkspaceManager(dataDir);
   const supervisor = new HeuristicSupervisor(registry);
-  const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
+  // wave3-B3: each task's plannerRoute picks the installed harness (opts.planProposer in tests) or a model connection's API
+  const plannerRoutes = createPlannerRouteService({ store, ledger, secrets, scope, harness: opts.planProposer ?? new HarnessPlanProposer(), fetcher: opts.modelFetcher });
+  const decomposer = new ModelSupervisor(supervisor, plannerRoutes.proposer, { prompts, artifacts, redact: plannerRoutes.redact });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
     scopedTiers: id => scope.tierTableFor(id),
     harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness), // wave2-B3
+    approvalTimeoutMinutes: id => scope.approvalTimeoutFor(id), // wave3-B4
     modelRoute: { check: pinned => models.route(pinned), broker: pinned => models.broker(pinned), // model-broker
       preflight: (pinned, runtime, integrationId, brokered) => models.preflight(pinned, runtime, integrationId, brokered) } }); // wave2-B2
   const personal = new PersonalGitHub();
@@ -194,6 +202,10 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
     legacyToken: () => process.env.DEVSTUDIO_GITHUB_TOKEN, legacyPolling: opts.github?.legacyPolling ?? process.env.DEVSTUDIO_GITHUB_TOKEN_CI_POLLING === "1" });
   void githubCi.drain(); // deliveries stored before a restart and not yet processed
   githubCi.start(opts.github?.ciPollMs ?? 0);
+  // wave3-B1: governed merge and queue. Anything sent before a restart whose outcome was not settled is read back from GitHub.
+  const githubMerge = createGitHubMerge({ store, ledger, svc: github });
+  const mergesReconciled = githubMerge.reconcileAll().catch(() => 0);
+  githubMerge.start(opts.github?.ciPollMs ?? 0);
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, pullRequests, undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
@@ -743,8 +755,10 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   }
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
-  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
-    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); }, githubSettings, selectGitHub, githubCi,
+  return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, models /* wave2-B2 */, toolConnections /* wave3-B2 */, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
+    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); githubMerge.stop(); }, githubSettings, selectGitHub, githubCi,
+    plannerRoutes, // wave3-B3
+    githubMerge, mergesReconciled, // wave3-B1
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),

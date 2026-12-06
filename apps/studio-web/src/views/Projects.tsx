@@ -6,6 +6,7 @@ import { usePromptVariants } from "./PromptVariants";
 import { Repositories } from "./Repositories";
 import { SkillProfile } from "./SkillProfile"; // wave2-B4
 import { ProfileSelect, profileLabel, useExecutionProfiles } from "./ExecutionProfiles"; // wave2-B2
+import { describePlannerRoute, PlannerRouteSelect } from "./PlannerRoute"; // wave3-B3
 import type { EffectiveSetting, ScopedDefaults, ScopedSettingKey, ScopedSettingsRecord, SettingScope } from "../../../../packages/contracts/index.ts";
 
 interface ProjectView { id: string; studioWorkspaceId: string; name: string; repositoryIds: string[]; revision: number; repositories: { id: string; name: string }[] }
@@ -23,6 +24,10 @@ const KEYS: { key: ScopedSettingKey; label: string; hint: string }[] = [
   { key: "modelTiers", label: "Model tiers", hint: "The model each agent runs with at each tier. Empty means inherited; efforts are set in Settings → Agents." },
   // wave2-B2
   { key: "executionProfile", label: "Execution profile", hint: "The agent, integration and model connection new plans use. Profiles are set up in Settings → Agents." },
+  // wave3-B4
+  { key: "approvalTimeoutMinutes", label: "Permission requests expire after", hint: "Minutes an agent's permission request waits for an answer before Studio refuses it. Never longer than the attempt's own time limit." },
+  // wave3-B3
+  { key: "plannerRoute", label: "Planning route", hint: "Where a task broken into steps is planned: an installed agent on this machine, or a model connection's API with no tools." },
 ];
 const LEVELS = ["low", "medium", "high"] as const;
 const TIER_HARNESSES: [string, string][] = [["claude", "Claude Code"], ["codex", "Codex"], ["pi", "Pi"]];
@@ -32,6 +37,8 @@ const describe = (key: ScopedSettingKey, value: any): string => {
   if (key === "planningVariant" || key === "briefVariant") return value ? `Variant “${value}”` : "The one in use";
   if (key === "rkp") return value ? (value.decisionModel || value.llm ? "Study the code, with models" : "Study the code (rules only)") : "Do not study the code";
   if (key === "executionProfile") return profileLabel(value); // wave2-B2
+  if (key === "approvalTimeoutMinutes") return `${value} min`; // wave3-B4
+  if (key === "plannerRoute") return describePlannerRoute(value); // wave3-B3
   return "Tier table";
 };
 
@@ -118,6 +125,10 @@ function ScopeDefaults({ scope, id, title, lockable }: { scope: "project" | "wor
       </select>;
     }
     if (key === "executionProfile") return <ProfileSelect label={label} disabled={locked} value={value} inherit={INHERIT} onChange={set} />; // wave2-B2
+    if (key === "approvalTimeoutMinutes") return <span className="row gap"><input type="number" aria-label={label} disabled={locked} min={1} max={1440} style={{ width: 110 }}
+      placeholder={`${effective.settings.approvalTimeoutMinutes?.value ?? 30}`} value={value === INHERIT ? "" : value}
+      onChange={e => set(e.target.value === "" ? INHERIT : Number(e.target.value))} /><span className="dim">minutes · empty inherits</span></span>; // wave3-B4
+    if (key === "plannerRoute") return <PlannerRouteSelect label={`${title} planning route`} disabled={locked} value={value} inherit={INHERIT} onChange={set} />; // wave3-B3
     if (key === "rkp") return <select aria-label={label} disabled={locked} value={value === INHERIT ? INHERIT : value ? "rules" : "off"} onChange={e => set(e.target.value === INHERIT ? INHERIT : e.target.value === "rules" ? {} : null)}>
       <option value={INHERIT}>Use inherited default</option><option value="off">Do not study the code</option><option value="rules">Study the code (rules only)</option></select>;
     // model tiers: only the tiers this scope names; an empty field inherits

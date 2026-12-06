@@ -13,6 +13,7 @@ import type { LeaseManager } from "../execution-runtime/lease-manager.ts";
 import { redact } from "../github-app/redact.ts";
 import { approvedPlanDigest } from "../planning-engine/supervisor.ts";
 import { compileToolManifest, findingsSchema, packageSchema, publicPackage, TOOL_REGISTRY } from "./registry.ts";
+import { handleCall, handles } from "./handlers.ts"; // wave3-B
 
 const MAX_INPUT = 8_192;
 const MAX_FRAME = 16 * 1024;
@@ -118,6 +119,8 @@ export class StudioToolBroker {
       this.authorize();
       if (++this.calls > MAX_CALLS) throw new Refusal("attempt tool call budget exhausted");
       if (!def || !manifest.tools.includes(def)) throw new Refusal("tool is not granted");
+      // wave3-B: request tools, contract.validate and connection-backed reads are handled in handlers.ts, after the same checks
+      if (handles(def.id)) return handleCall({ binding: this.binding, manifest, def, args, record, contract: id => this.contract(id), authorize: () => this.authorize() });
       const key = def.id === "package.get_spec" ? "packageId" : "contract";
       if (!object(args) || record.inputBytes > MAX_INPUT || Object.keys(args).some(k => k !== key)) throw new Refusal("invalid tool arguments");
       const selector = args[key];

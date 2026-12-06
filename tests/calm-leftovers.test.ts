@@ -85,7 +85,7 @@ test("a preview judges each candidate the way dispatch does: fit first, then liv
 // ── attention ──
 const wp = (id: string): any => ({ metadata: { id, initiativeId: "I1", revision: 1 }, spec: { title: `Step ${id}`, repositories: [{ id: "R1" }], dependencies: [], execution: { maxAttempts: 3 } } });
 const make = (opts: { states?: Record<string, string>; executions?: any[]; groups?: any[]; batches?: any[]; target?: string; status?: string;
-  runners?: any[]; events?: Record<string, any[]>; interactions?: Record<string, any[]> } = {}) => {
+  runners?: any[]; events?: Record<string, any[]>; interactions?: Record<string, any[]>; losses?: { runnerId: string; at: string; executionIds: string[] }[] } = {}) => {
   const ini: any = { id: "I1", title: "Add greeting", status: opts.status ?? "approved", planId: "P1" };
   const plan: any = { id: "P1", initiativeId: "I1", approved: true, packages: [wp("WP-01"), wp("WP-02")],
     ...(opts.target && { executionTarget: { runnerId: opts.target, runtime: "docker", platform: { os: "linux", architecture: "amd64" } } }) };
@@ -94,7 +94,8 @@ const make = (opts: { states?: Record<string, string>; executions?: any[]; group
     executions: Object.fromEntries((opts.executions ?? []).map(e => [e.executionId, e])), batches: Object.fromEntries((opts.batches ?? []).map(b => [b.id, b])),
     deliveries: {}, deliveryGroups: Object.fromEntries((opts.groups ?? []).map(g => [g.id, g])) };
   const deps: SummaryDeps = { state, readiness: () => [], interactions: id => opts.interactions?.[id] ?? [],
-    ...(opts.runners && { runners: () => opts.runners! }), ...(opts.events && { events: (id: string) => opts.events![id] ?? [] }) };
+    ...(opts.runners && { runners: () => opts.runners! }), ...(opts.events && { events: (id: string) => opts.events![id] ?? [] }),
+    ...(opts.losses && { runnerLosses: () => opts.losses! }) };
   return { deps, summary: () => summarizeInitiative(ini, deps) };
 };
 const exec = (id: string, wpId: string, state: string, extra: object = {}) => ({ executionId: id, planId: "P1", workPackageId: wpId, attempt: 1, state, ...extra });
@@ -123,6 +124,26 @@ test("a runner going away under a queued or running attempt links to that exact 
   assert.equal(healthy.attention.length, 0, "a busy runner still runs what it holds");
   assert.equal(make({ states: { "WP-01": "Failed" }, runners, executions: [exec("E1", "WP-01", "Failed", { placement: { runnerId: "builder-07" } })] }).summary()
     .attention.some(a => a.kind === "runner-unavailable"), false, "a finished attempt no longer depends on its runner");
+});
+
+test("an attempt a pull runner lost keeps its item after the runner reconnects, and says when contact was lost", () => {
+  const lostAt = "2026-12-06T09:41:07.000Z";
+  const losses = [{ runnerId: "b", at: "2026-12-06T08:00:00.000Z", executionIds: ["E0"] }, { runnerId: "b", at: lostAt, executionIds: ["E1"] }];
+  const running = (runners: any[], more: object = {}) => make({ states: { "WP-01": "Running" }, runners, losses,
+    executions: [exec("E1", "WP-01", "Running", { placement: { runnerId: "b", runtime: "remote" } })], ...more }).summary().attention.filter(a => a.kind === "runner-unavailable");
+  // still down: the item says when Studio lost contact, and why the runner is unavailable now
+  const [down] = running([{ runnerId: "b", status: "ready", executionUnavailable: "runner job channel is offline or disabled" }]);
+  assert.equal(down.text, "Step WP-01 was running on runner b when Studio lost contact with it at 09:41 UTC; the runner is not taking jobs: its job channel is offline. Retry the step or cancel the attempt.");
+  assert.equal(down.link, "#/work/I1/run?pkg=WP-01&ex=E1");
+  // back: without the loss this attempt would raise nothing, but its assignment was revoked
+  const [back] = running([{ runnerId: "b", status: "ready" }]);
+  assert.match(back.text, /lost contact with it at 09:41 UTC; the runner is back, but its assignment for this attempt was revoked/);
+  assert.equal(back.runnerId, "b");
+  assert.deepEqual(make({ states: { "WP-01": "Running" }, runners: [{ runnerId: "b", status: "ready" }], losses: [{ runnerId: "b", at: lostAt, executionIds: ["E9"] }],
+    executions: [exec("E1", "WP-01", "Running", { placement: { runnerId: "b" } })] }).summary().attention, [], "a loss that did not hold this attempt says nothing about it");
+  assert.equal(make({ states: { "WP-01": "Failed" }, runners: [{ runnerId: "b", status: "ready" }], losses,
+    executions: [exec("E1", "WP-01", "Failed", { placement: { runnerId: "b" } })] }).summary().attention.some(a => a.kind === "runner-unavailable"), false,
+    "an attempt that already ended no longer depends on its runner");
 });
 
 test("steps waiting on the runner the plan was approved for link to that runner in Runner Center", () => {

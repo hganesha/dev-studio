@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { HarnessId, Initiative, Repository, RepositoryProfile, RepositorySnapshot } from "../contracts/index.ts";
+import type { HarnessId, Initiative, PlanPlannerRoute, Repository, RepositoryProfile, RepositorySnapshot } from "../contracts/index.ts";
 import { checkedGit, run } from "../common/fsutil.ts";
 import { directoryNames } from "../common/names.ts";
 import { renderPlanningPrompt, type PlanningInput } from "../prompts/index.ts";
@@ -35,8 +35,16 @@ export interface PlanProposerInput {
   prompt: string;
   timeoutMs: number;
 }
-export interface PlanProposal { raw: unknown; via: string }
+export interface PlanProposal { raw: unknown; via: string;
+  /** wave3-B3: the route the proposal came from, recorded on the plan; set by the routing proposer */
+  route?: PlanPlannerRoute;
+  /** wave3-B3: the model the provider said answered (direct API routes) */
+  reportedModel?: string }
 export interface PlanProposer { propose(input: PlanProposerInput): Promise<PlanProposal> }
+/** wave3-B3: a planning failure that still names the route it was on, so the standard plan it falls back to records it. */
+export class PlanRouteError extends Error {
+  constructor(message: string, readonly route: PlanPlannerRoute) { super(message); }
+}
 
 export type { PromptRepository } from "../prompts/index.ts";
 

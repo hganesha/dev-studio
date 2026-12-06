@@ -1,7 +1,7 @@
 import React from "react";
 import { Badge, Card, Disclosure, short, time } from "../ui";
 import type { ExecutionAttempt, WorkPackage } from "../../../../packages/contracts/index.ts";
-import { bytesWords, callsWords, isToolReason, OUTCOME_WORDS, TOOL_INTEGRATIONS, toolReasonWords } from "../toolWords";
+import { bytesWords, callsWords, isToolReason, OUTCOME_WORDS, RELAY_WORDS, TOOL_INTEGRATIONS, toolReasonWords } from "../toolWords";
 
 /**
  * An attempt's Studio tools in Run and Review (wave 2, B5.3, at the chunk A merge): the manifest it was given, where the
@@ -24,7 +24,7 @@ export function ToolEvidence({ attempt, card = true }: { attempt?: Pick<Executio
       <div className="stack" style={{ gap: 10 }}>
         <div className="dim">Manifest <span className="mono" title={tools.manifestDigest}>{short(tools.manifestDigest, 12)}</span>, fixed for this attempt from the approved plan.</div>
         {attached.length ? <div>{attached.map((a, i) => <div key={i}>
-          <span className="mono">{a.server}</span> over {a.transport} · <Badge tone={a.probe.ok ? "done" : "attention"}>{a.probe.ok ? "Probe passed" : "Probe failed"}</Badge>{" "}
+          <span className="mono">{a.server}</span> over {a.transport}{a.relay ? `, ${RELAY_WORDS[a.relay]}` : ""} · <Badge tone={a.probe.ok ? "done" : "attention"}>{a.probe.ok ? "Probe passed" : "Probe failed"}</Badge>{" "}
           <span className="dim">{a.probe.detail} · {time(a.probe.at)}</span>
         </div>)}</div> : <div className="dim">No Studio tool server was attached.</div>}
         {invocations.length > 0 && <div className="tbl-wrap"><table className="tbl" aria-label="Tool calls">
@@ -58,7 +58,7 @@ export function StepTools({ wp }: { wp: WorkPackage }) {
     {required.length > 0 && <div><b>Required</b>{required.map(row)}</div>}
     {optional.length > 0 && <div style={{ marginTop: 6 }}><b>Optional</b>{optional.map(row)}</div>}
     <p className="dim">The agent can read these through Studio while it works. {required.length
-      ? `A required tool needs a native runner and ${TOOL_INTEGRATIONS.join(" or ")}; anywhere else the step stops before its first turn and says why.`
+      ? `A required tool needs one of these agents: ${TOOL_INTEGRATIONS.join(", ")}. With any other, or a runner too old to relay tools, the step stops before its first turn and says why.`
       : "An optional tool is left out where Studio cannot relay it, and the step runs without it."}</p>
   </section>;
 }

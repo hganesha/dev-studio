@@ -2,6 +2,7 @@ import { BridgeSkillCommands } from "../../adapters/harness-acp/skill-commands.t
 import { attachStudioTools } from "../../adapters/harness-common/studio-tools.ts"; // wave3-A
 import { compileToolManifest } from "../studio-tools/registry.ts";
 import { openStudioTools, type ToolBinding } from "../studio-tools/broker.ts";
+import { connectionBlockers, reconcileToolRequests, type ToolRequestServices } from "../studio-tools/handlers.ts"; // wave3-B2
 import { CodexSkillBindings } from "../../adapters/harness-codex/bindings.ts"; // wave2-A
 import { supportsCodexBindings } from "../skills/discovery.ts"; // wave2-A
 import { credentialGuard, launchSecrets, MODEL_BROKER_INTEGRATIONS } from "../../adapters/harness-common/credentials.ts";
@@ -35,6 +36,7 @@ import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
 import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
 import type { HarnessIntegrationId, HarnessSettings, ModelBrokerGrant, PlanExecutionProfile, ReadinessResult, SettingScope, SteeringMode } from "../contracts/index.ts"; // wave2-B2, wave2-B3, model-broker
+import { APPROVAL_EXPIRED_REASON, DEFAULT_APPROVAL_TIMEOUT_MINUTES } from "../contracts/index.ts"; // wave3-B4
 import { withProfileTiers } from "../planning-engine/model-tiers.ts"; // wave2-B2
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
@@ -70,6 +72,8 @@ export interface EngineDeps {
     preflight(pinned: PlanExecutionProfile, runtime: string, integrationId: HarnessIntegrationId, brokered?: boolean): ReadinessResult;
     /** model-broker: the connection's route and key for Studio's model proxy; handed to the Docker runtime in memory only */
     broker?(pinned: PlanExecutionProfile): ModelBrokerGrant | undefined };
+  // wave3-B4: minutes a task's permission requests wait for an answer (the scoped `approvalTimeoutMinutes`); 30 when absent
+  approvalTimeoutMinutes?: (initiativeId: string) => number | undefined;
 }
 
 /**
@@ -79,6 +83,9 @@ export interface EngineDeps {
  */
 export class WorkflowEngine {
   private live = new Map<string, Live>();
+  // wave3-B4: each running attempt's open permission requests and when they expire (epoch ms); the ledger keeps expiresAt too
+  private approvalClocks = new Map<string, Map<string, { expiresAt: number; settling?: boolean; timer?: NodeJS.Timeout }>>();
+  private requestedExpansions = new Set<string>(); // wave3-B2: expansion requests from a tool, still in the policy
   constructor(private d: EngineDeps) {}
 
   // ───────── state helpers ─────────
@@ -170,6 +177,7 @@ export class WorkflowEngine {
     if (env?.state === "Failed") { this.envTo(env, "Releasing"); if (live?.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined); this.envTo(env, "Released"); this.emit("environment.released", ex); }
     if (live?.lease) this.d.leases.release(live.lease.leaseId);
     live?.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(ex.executionId); // review fix: also when the attempt fails
     if (!EXEC_TERMINAL.includes(ex.state)) this.exTo(ex, live?.cancelled ? "Cancelled" : "Failed", { error });
     this.wpForce(plan.id, ex.workPackageId, wpState, error);
     this.emit("agent.execution.completed", ex, { outcome: "failed", error });
@@ -533,6 +541,13 @@ export class WorkflowEngine {
       await this.fail(ex, plan, manifest.blockedReasons.join("; "), "Blocked");
       return;
     }
+    // wave3-B2: a required connection-backed tool blocks here too when the project has no active approved connection for it
+    const unconnected = connectionBlockers(this.d.store.state, plan, manifest);
+    if (unconnected.length) {
+      this.d.store.mutate(() => { ex.blocked = { reasons: unconnected }; });
+      await this.fail(ex, plan, unconnected.join("; "), "Blocked");
+      return;
+    }
     if (skills) {
       skills = SkillAttempt.for(wp, ex.harness, integration.id, this.d.artifacts)!;
       skills.harnessVersion = integration.binaryVersion;
@@ -625,6 +640,7 @@ export class WorkflowEngine {
     // wave3-A: the private server configuration is local launch state, outside the hydrated context.
     if (manifest.tools.length) {
       const binding: ToolBinding = { manifest, plan, execution: ex, lease, leases: this.d.leases,
+        requests: this.toolRequests(ex, ws.path, live), // wave3-B2
         artifacts: this.d.artifacts, knownSecrets: () => launchSecrets(runtime), isActive: () => this.live.get(ex.executionId) === live && !live.cancelled &&
           this.d.store.state.plans[plan.id] === plan && this.d.store.state.executions[ex.executionId] === ex &&
           ["Provisioning", "Running"].includes(ex.state),
@@ -672,6 +688,7 @@ export class WorkflowEngine {
       void harness.cancel(session);
     }, wp.spec.execution.timeoutMinutes * 60_000);
     live.timers.push(agentTimer);
+    const attemptEnds = Date.now() + wp.spec.execution.timeoutMinutes * 60_000; // wave3-B4: no approval outlives the attempt's limit
 
     // wave1-A: the ACP adapter normalizes cumulative cost and per-session context occupancy.
     let acpUsage: ExecutionEvidence["acpUsage"];
@@ -694,21 +711,29 @@ export class WorkflowEngine {
           this.d.store.mutate(() => { ex.availableCommands = { ...ex.availableCommands, [sessionId]: availableCommands }; });
         }
       }
-      const metadata = isAcpIntegration(descriptor.integrationId) || e.type === "session.started" ? { data: e.data, ...(e.child && { child: e.child }) } : {}; // wave3-A
+      const metadata = { ...(isAcpIntegration(descriptor.integrationId) || e.type === "session.started" ? { data: e.data } : {}),
+        ...(e.child && { child: e.child }) }; // wave3-B4: a harness's own subagent, grouped under this attempt in Run and Review
       if (e.type === "tool.started") this.emit("agent.tool.started", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "tool.completed") this.emit("agent.tool.completed", ex, { tool: e.tool, text: e.text, ...metadata }, { actor });
       else if (e.type === "approval.requested") this.emit("agent.approval.requested", ex, e, { actor });
       else if (e.type === "interaction.requested") {
         const request = e.data as AgentInteraction;
-        this.emit(request.kind === "question" ? "agent.user_input.requested" : "agent.approval.requested", ex, e.data, { actor });
+        // wave3-B4: an approval gets its expiry when Studio records it
+        const recorded = request.kind === "approval" ? this.startApprovalClock(ex, live, request, attemptEnds) : request;
+        this.emit(request.kind === "question" ? "agent.user_input.requested" : "agent.approval.requested", ex, { ...recorded, ...(e.child && { child: e.child }) }, { actor });
       }
-      else if (e.type === "interaction.resolved") this.emit("agent.interaction.resolved", ex, e.data, { actor });
+      else if (e.type === "interaction.resolved") {
+        const id = (e.data as { id?: unknown } | undefined)?.id;
+        if (typeof id === "string" && !this.approvalClocks.get(ex.executionId)?.get(id)?.settling) this.stopApprovalClock(ex.executionId, id); // review fix
+        this.emit("agent.interaction.resolved", ex, { ...(e.data as object), ...(e.child && { child: e.child }) }, { actor });
+      }
       else if (e.type === "environment.expansion.requested") void this.handleAgentExpansion(ex, e, ws.path);
       else if (e.type === "error") { lastError = e.text; this.emit("agent.message", ex, { level: "error", text: e.text, ...metadata }, { actor }); }
-      else if (e.type === "completed") exitText = e.text ?? "";
+      else if (e.type === "completed" && !e.child) exitText = e.text ?? ""; // wave3-B4: a subagent finishing is not the attempt's exit
       else if (e.type !== "raw" || (e.text && e.text.length < 300)) this.emit("agent.message", ex, { level: e.type === "raw" ? "debug" : "info", text: e.text, kind: e.type, ...metadata }, { actor });
     }
     clearTimeout(agentTimer);
+    this.stopApprovalClocks(ex.executionId); // wave3-B4
     await this.closeTools(live); // wave3-A
     const status = await harness.inspect(session);
     // Only a cancel Studio asked for (a person, or the timeout budget) is a cancellation. A harness that reports its
@@ -912,6 +937,7 @@ export class WorkflowEngine {
 
   private async release(ex: ExecutionAttempt, env: EnvironmentRecord, live: Live) {
     live.timers.forEach(clearTimeout);
+    this.stopApprovalClocks(ex.executionId); // review fix
     if (["Running", "Checkpointing", "Failed", "Leased", "Ready"].includes(env.state)) this.envTo(env, "Releasing");
     await this.closeTools(live); // wave3-A
     if (live.runtime) await live.runtimeAdapter?.release(live.runtime).catch(() => undefined);
@@ -945,21 +971,103 @@ export class WorkflowEngine {
   }
   pendingInteractions(executionId: string): AgentInteraction[] {
     const live = this.live.get(executionId);
-    return live?.session && !live.cancelled ? live.harness.pendingInteractions?.(live.session) ?? [] : [];
+    const open = live?.session && !live.cancelled ? live.harness.pendingInteractions?.(live.session) ?? [] : [];
+    // wave3-B4: the approval card shows when Studio will refuse the request
+    const clocks = this.approvalClocks.get(executionId);
+    return open.map(i => i.kind === "approval" && clocks?.has(i.id) ? { ...i, expiresAt: new Date(clocks.get(i.id)!.expiresAt).toISOString() } : i);
   }
 
   async respondToInteraction(executionId: string, requestId: string, response: AgentInteractionResponse, by = "studio-user") {
     const ex = this.d.store.state.executions[executionId];
     const live = this.live.get(executionId);
+    // wave3-B4: a late answer is refused with the reason, also after the attempt ended or the controller restarted
+    const clock = this.approvalClocks.get(executionId)?.get(requestId);
+    if (clock && !clock.settling && Date.now() >= clock.expiresAt) await this.expireApproval(executionId, requestId);
+    const expired = this.expiredApproval(executionId, requestId);
+    if (expired || clock?.settling) {
+      throw new Error(`${APPROVAL_EXPIRED_REASON}: this permission request expired${expired?.expiresAt ? ` at ${expired.expiresAt}` : ""} and was refused`);
+    }
     if (ex?.state !== "Running" || !live?.session || live.cancelled || !live.harness.respond) {
       throw new Error("execution has no active interaction");
     }
     await live.harness.respond(live.session, requestId, response);
+    this.stopApprovalClock(executionId, requestId); // wave3-B4
     this.emit("agent.interaction.responded", ex, {
       id: requestId, kind: response.kind, ...(response.kind === "approval" ? { decision: response.decision } : {}),
     }, { actor: { type: "human", identity: by } });
     return { ok: true };
   }
+  // ───────── wave3-B4: approval expiry ─────────
+  /** review fix: an answered or withdrawn approval stops its timer at once, instead of holding it until the attempt ends. */
+  private stopApprovalClock(executionId: string, requestId: string) {
+    const clocks = this.approvalClocks.get(executionId);
+    const clock = clocks?.get(requestId);
+    if (clock?.timer) clearTimeout(clock.timer);
+    clocks?.delete(requestId);
+  }
+  private stopApprovalClocks(executionId: string) {
+    for (const clock of this.approvalClocks.get(executionId)?.values() ?? []) if (clock.timer) clearTimeout(clock.timer);
+    this.approvalClocks.delete(executionId);
+  }
+  /** Stamps an approval with its expiry (the scoped timeout, capped at the attempt's limit) and arms its timer. */
+  private startApprovalClock(ex: ExecutionAttempt, live: Live, request: Extract<AgentInteraction, { kind: "approval" }>, attemptEnds: number) {
+    const minutes = this.d.approvalTimeoutMinutes?.(ex.initiativeId) ?? DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+    const expiresAt = Math.min(Date.now() + minutes * 60_000, attemptEnds);
+    let clocks = this.approvalClocks.get(ex.executionId);
+    if (!clocks) this.approvalClocks.set(ex.executionId, clocks = new Map());
+    const timer = setTimeout(() => { void this.expireApproval(ex.executionId, request.id); }, Math.max(0, expiresAt - Date.now()));
+    clocks.set(request.id, { expiresAt, timer });
+    live.timers.push(timer);
+    return { ...request, expiresAt: new Date(expiresAt).toISOString() };
+  }
+
+  /**
+   * Refuses an approval nobody answered in time: the agent hears a rejection and continues or ends its turn, and the ledger
+   * records why. An approval the harness no longer holds (answered or withdrawn meanwhile) is left as it is.
+   */
+  private async expireApproval(executionId: string, requestId: string) {
+    const clocks = this.approvalClocks.get(executionId);
+    const clock = clocks?.get(requestId);
+    const ex = this.d.store.state.executions[executionId];
+    const live = this.live.get(executionId);
+    if (!clock || clock.settling || !ex) return;
+    if (ex.state !== "Running" || !live?.session || live.cancelled) { clocks!.delete(requestId); return; }
+    clock.settling = true;
+    try {
+      if (live.harness.respond) await live.harness.respond(live.session, requestId, { kind: "approval", decision: "deny" });
+      else await live.harness.respondToApproval(requestId, "deny");
+    } catch {
+      clocks!.delete(requestId);
+      return;
+    }
+    clocks!.delete(requestId);
+    this.recordExpiry(ex, requestId, new Date(clock.expiresAt).toISOString());
+  }
+
+  private recordExpiry(ex: ExecutionAttempt, requestId: string, expiresAt: string) {
+    this.emit("agent.interaction.expired", ex, { id: requestId, kind: "approval", decision: "deny", reason: APPROVAL_EXPIRED_REASON, expiresAt },
+      { actor: { type: "system", identity: "approval-expiry" } });
+  }
+
+  /** The recorded expiry of one request, from the ledger, so a late answer is refused after a restart too. */
+  private expiredApproval(executionId: string, requestId: string) {
+    const found = this.d.ledger.query({ executionId, type: "agent.interaction.expired" })
+      .find(e => (e.payload as { id?: unknown } | undefined)?.id === requestId);
+    return found ? found.payload as { id: string; expiresAt?: string } : undefined;
+  }
+
+  /** Restart: approvals of an attempt the controller lost that were already past their expiry are recorded as expired. */
+  private expireOverdue(ex: ExecutionAttempt) {
+    const open = new Map<string, string>();
+    for (const e of this.d.ledger.query({ executionId: ex.executionId })) {
+      const p = (e.payload ?? {}) as { id?: unknown; kind?: unknown; expiresAt?: unknown };
+      if (typeof p.id !== "string") continue;
+      if (e.eventType === "agent.approval.requested" && p.kind === "approval" && typeof p.expiresAt === "string") open.set(p.id, p.expiresAt);
+      else if (["agent.interaction.responded", "agent.interaction.expired", "agent.interaction.resolved"].includes(e.eventType)) open.delete(p.id);
+    }
+    for (const [id, expiresAt] of open) if (Date.parse(expiresAt) <= Date.now()) this.recordExpiry(ex, id, expiresAt);
+  }
+
   async cancel(executionId: string) {
     const ex = this.d.store.state.executions[executionId]; const live = this.live.get(executionId);
     if (!ex) throw new Error("unknown execution");
@@ -985,6 +1093,44 @@ export class WorkflowEngine {
       const out = await this.expand(ex.executionId, { executionId: ex.executionId, environmentRevision: this.d.store.state.environments[ex.environmentId!].revision, operation: "environment.expand", requirement: { capability: data.capability, reason: data.reason ?? e.text ?? "agent request" } });
       if (out.decision === "applied") writeFileSync(join(wsPath, ".devstudio", "expansion-granted"), JSON.stringify(out));
     } catch (err: any) { this.emit("environment.expansion.failed", ex, { error: err.message }); }
+  }
+
+  // wave3-B2: what Studio's request tools may do for one attempt (packages/studio-tools/handlers.ts). An expansion request goes
+  // through the same policy as the fixture's expansion event: a change the policy can make live gives the environment its next
+  // revision and the run continues; anything else becomes a plan change, for a new plan revision and a new attempt.
+  private toolRequests(ex: ExecutionAttempt, wsPath: string, live: Live): ToolRequestServices {
+    const planChange = "This needs the capability in a new plan revision, and a new attempt runs with it.";
+    return { store: this.d.store, inFlight: id => this.requestedExpansions.has(id),
+      expand: record => {
+        if (live.runtimeAdapter instanceof PullRuntimeAdapter) return { outcome: "pending", resolution: "plan-change", reason: `A pull runner cannot change a running environment. ${planChange}` };
+        if (live.envRequest?.workPackage?.spec.output === "report") return { outcome: "refused", resolution: "denied", reason: "A read-only review cannot widen its environment." };
+        const env = this.d.store.state.environments[ex.environmentId ?? ""];
+        if (!env || !live.envRequest) return { outcome: "refused", resolution: "denied", reason: "This attempt has no active environment." };
+        this.requestedExpansions.add(record.id);
+        const settle = (outcome: "accepted" | "pending" | "refused", expansion: Partial<NonNullable<typeof record.expansion>>, reason?: string) =>
+          this.d.store.mutate(() => {
+            record.outcome = outcome;
+            record.expansion = { ...record.expansion!, ...expansion };
+            if (reason) record.reason = reason.slice(0, 500); else delete record.reason;
+            record.updatedAt = nowIso();
+          });
+        void this.expand(ex.executionId, { executionId: ex.executionId, environmentRevision: env.revision, operation: "environment.expand",
+          requirement: { capability: record.expansion!.capability, reason: `${record.summary} (request ${record.id})` } })
+          .then(out => {
+            const replan = out.decision === "approval-required" || out.steps.some(s => s.step === "apply" && !s.ok);
+            if (out.decision === "applied") {
+              settle("accepted", { resolution: "applied", environmentRevision: out.newRevision, steps: out.steps });
+              writeFileSync(join(wsPath, ".devstudio", "expansion-granted"), JSON.stringify({ decision: out.decision, newRevision: out.newRevision, steps: out.steps }));
+            } else if (replan) settle("pending", { resolution: "plan-change", steps: out.steps }, `${out.decision === "approval-required" ? "Environment policy needs a person's approval." : "The running environment cannot add it in place."} ${planChange}`);
+            else settle("refused", { resolution: "denied", steps: out.steps }, out.steps.filter(s => !s.ok).map(s => s.detail).join("; ") || "Environment policy refused it.");
+          })
+          .catch((err: any) => {
+            settle("refused", { resolution: "denied" }, String(err?.message ?? err));
+            this.emit("environment.expansion.failed", ex, { error: String(err?.message ?? err), requestId: record.id });
+          })
+          .finally(() => this.requestedExpansions.delete(record.id));
+        return { outcome: "pending" };
+      } };
   }
 
   async expand(executionId: string, req: import("../contracts/index.ts").EnvironmentExpansionRequest) {
@@ -1013,6 +1159,7 @@ export class WorkflowEngine {
     this.d.store.mutate((s) => { s.meta.restarts += 1; s.meta.lastStart = nowIso(); });
     for (const ex of Object.values(this.d.store.state.executions)) {
       if (EXEC_TERMINAL.includes(ex.state)) continue;
+      this.expireOverdue(ex); // wave3-B4
       let alive = false;
       if (ex.pid && ex.pid > 0) { try { process.kill(ex.pid, 0); alive = true; } catch { /* dead */ } }
       if (alive) { try { process.kill(-ex.pid!, "SIGTERM"); } catch { /* */ } }
@@ -1042,6 +1189,7 @@ export class WorkflowEngine {
       notes.push(`${ex.executionId} (${ex.workPackageId}) → Interrupted; resumable from ${ex.checkpointRef ?? "baseline"}`);
     }
     for (const l of this.d.leases.sweep()) notes.push(`lease ${l.leaseId} expired`);
+    for (const n of reconcileToolRequests(this.d.store)) notes.push(`tool request ${n}`); // wave3-B2
     return notes;
   }
 

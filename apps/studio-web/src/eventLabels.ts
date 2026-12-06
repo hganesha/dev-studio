@@ -29,6 +29,17 @@ const LABELS: Record<string, string> = {
   "github.source.fetched": "Source fetched from GitHub",
   "github.operation.blocked": "GitHub delivery stopped",
   "github.webhook.rejected": "GitHub event refused (bad signature)", // wave2-B1
+  // wave3-B1: governed merge
+  "github.merge.authorized": "Merge authorized",
+  "github.merge.stale": "Merge not sent: GitHub changed",
+  "github.merge.refused": "Merge not sent",
+  "github.merge.requested": "Merge sent to GitHub",
+  "github.merge.queued": "Joined the merge queue",
+  "github.merge.rejected": "GitHub did not merge",
+  "github.merge.merged": "Merged on GitHub",
+  "github.pull-request.ready.requested": "Asked GitHub to mark ready for review",
+  "github.pull-request.ready": "Marked ready for review",
+  "github.pull-request.ready.rejected": "GitHub did not mark it ready for review",
   "contract.approved": "Contract approved",
   "environment.requirements.extracted": "Workspace needs worked out",
   "environment.compiled": "Workspace recipe prepared",
@@ -60,6 +71,7 @@ const LABELS: Record<string, string> = {
   "agent.user_input.requested": "Agent asked a question",
   "agent.interaction.resolved": "Agent's request settled",
   "agent.interaction.responded": "You answered",
+  "agent.interaction.expired": "No one answered in time", // wave3-B4
   "agent.execution.interrupted": "Agent interrupted",
   "agent.checkpoint.created": "Progress saved",
   "agent.execution.completed": "Agent finished",
@@ -95,6 +107,9 @@ const LABELS: Record<string, string> = {
   "model.connection.revoked": "Model connection revoked",
   "execution.profile.saved": "Execution profile saved",
   "execution.profile.deleted": "Execution profile removed",
+  // wave3-B3
+  "planning.route.used": "Planned on a model API route",
+  "planning.route.tested": "Planning tested on a model connection",
 };
 
 /** Event types with a written label (the rest fall back to a readable form of the type). */

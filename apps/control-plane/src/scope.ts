@@ -1,5 +1,6 @@
 import {
   DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID, SCOPED_SETTING_KEYS,
+  DEFAULT_APPROVAL_TIMEOUT_MINUTES, // wave3-B4
   type ComplexityLevel, type EffectiveSetting, type EngineeringEvent, type HarnessId, type Initiative, type ModelTierTable, type Project,
   type ScopedDefaults, type ScopedSettingKey, type ScopedSettingsRecord, type SettingLock, type SettingScope, type StudioWorkspace,
   type SkillSpec,
@@ -14,6 +15,7 @@ import { newId, nowIso } from "../../../packages/common/canonical.ts";
 import { canSee, GLOBAL_SCOPE, type Identity, type ScopePair } from "./access.ts";
 import { harnessSettingsOf, resolveHarnessIntegrations, validateHarnessIntegrations, type HarnessIntegrationsSetting } from "./harness-integrations.ts"; // wave2-B3
 import type { HarnessIntegrationSettings } from "../../../packages/contracts/index.ts"; // wave2-B3
+import type { ModelConnection, PlannerRoute } from "../../../packages/contracts/index.ts"; // wave3-B3
 
 /**
  * Studio workspaces, projects and scoped settings (wave 1, track B2; docs/calm-ui-alignment-plan.md "Scope, persistence,
@@ -30,7 +32,8 @@ export class ScopeError extends Error {
 }
 
 /** The shipped values: the active prompt revisions, the built-in tier table, no repository study, no decomposition. */
-const SEED: Required<Pick<ScopedDefaults, "modelTiers" | "decompose">> & ScopedDefaults = { modelTiers: {}, rkp: null, decompose: false };
+const SEED: Required<Pick<ScopedDefaults, "modelTiers" | "decompose">> & ScopedDefaults = { modelTiers: {}, rkp: null, decompose: false,
+  approvalTimeoutMinutes: DEFAULT_APPROVAL_TIMEOUT_MINUTES }; // wave3-B4
 const SETTABLE_SCOPES = ["installation", "workspace", "project", "repository"] as const;
 type SettableScope = typeof SETTABLE_SCOPES[number];
 /** Scopes whose policy can lock a key against narrower scopes. */
@@ -190,7 +193,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     const out: Layer[] = [];
     if (ini) {
       const task: ScopedDefaults = { ...(ini.decompose !== undefined && { decompose: ini.decompose }), ...(ini.rkp !== undefined && { rkp: ini.rkp }),
-        ...(ini.executionProfile !== undefined && { executionProfile: ini.executionProfile }) }; // wave2-B2
+        ...(ini.executionProfile !== undefined && { executionProfile: ini.executionProfile }), // wave2-B2
+        ...(ini.plannerRoute !== undefined && { plannerRoute: ini.plannerRoute }) }; // wave3-B3 (review fix)
       out.push({ scope: "task", id: ini.id, defaults: task, revision: `task:${ini.id}` });
     }
     for (const id of repositoryIds) {
@@ -292,6 +296,13 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     return entry && { ...entry, ...(resolved.lock && { lock: { scope: resolved.lock.scope, reason: resolved.lock.reason } }) };
   }
 
+  // wave3-B4: how long a task's permission requests wait for an answer, in minutes (the engine caps it at the attempt's limit)
+  function approvalTimeoutFor(initiativeId: string): number {
+    if (!S().initiatives[initiativeId]) return DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+    const resolved = value({ initiativeId }, "approvalTimeoutMinutes").value;
+    return typeof resolved === "number" && resolved > 0 ? resolved : DEFAULT_APPROVAL_TIMEOUT_MINUTES;
+  }
+
   // ───────── writes ─────────
   function record(scope: SettableScope, id: string): ScopedSettingsRecord {
     if (scope === "installation") return { ...installation(), defaults: installationDefaults() };
@@ -323,6 +334,12 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       case "skillProfile": // wave2-B4
         try { return validateSkillProfile(raw, id => d.skills?.(id)); } catch (e: any) { throw new ScopeError(e.message, 400); }
       case "executionProfile": return checkProfileChoice(raw, workspaceOfScope?.(), "executionProfile"); // wave2-B2
+      case "approvalTimeoutMinutes": // wave3-B4: minutes, fractions allowed; the attempt's own time limit still caps it
+        if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0 || raw > 1440) {
+          throw new ScopeError("approvalTimeoutMinutes is a number of minutes above 0 and at most 1440", 400);
+        }
+        return raw;
+      case "plannerRoute": return checkPlannerRoute(raw, S().modelConnections ?? {}, workspaceOfScope?.()); // wave3-B3
     }
   }
   // wave2-B2: an execution profile choice names a profile of the same Studio workspace (any workspace for the installation
@@ -345,6 +362,18 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     d.ledger.emitEvent({ eventType: "settings.scope.updated", initiativeId, actor: { type: "human", identity: by },
       payload: { scope: "task", id: initiativeId, set: chosen ? ["executionProfile"] : [], clear: chosen ? [] : ["executionProfile"] } });
     return value({ initiativeId }, "executionProfile");
+  }
+  /** wave3-B3 (review fix): a task's own planning route (or null to inherit again), before it is planned; a lock answers 423. */
+  function chooseTaskPlannerRoute(initiativeId: string, raw: unknown, by: string) {
+    const ini = S().initiatives[initiativeId];
+    if (!ini) throw new ScopeError("unknown initiative", 404);
+    if (ini.status !== "draft") throw new ScopeError("Choose the planning route before the task is broken into steps.", 409);
+    const chosen = raw === null || raw === undefined ? undefined : checkPlannerRoute(raw, S().modelConnections ?? {}, workspaceOfTask(ini));
+    if (chosen) assertTaskChoice({ initiativeId }, "plannerRoute", chosen);
+    d.store.mutate(() => { if (chosen) ini.plannerRoute = chosen; else delete ini.plannerRoute; });
+    d.ledger.emitEvent({ eventType: "settings.scope.updated", initiativeId, actor: { type: "human", identity: by },
+      payload: { scope: "task", id: initiativeId, set: chosen ? ["plannerRoute"] : [], clear: chosen ? [] : ["plannerRoute"] } });
+    return value({ initiativeId }, "plannerRoute");
   }
   /** The locks of every scope broader than `scope` for this record, by key. */
   function broaderLocks(scope: SettableScope, id: string): Partial<Record<ScopedSettingKey, SettingLock & { scope: SettingScope }>> {
@@ -474,6 +503,8 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
     harnessSettingsFor, // wave2-B3
     chooseTaskProfile, // wave2-B2
+    chooseTaskPlannerRoute, // wave3-B3 (review fix)
+    approvalTimeoutFor, // wave3-B4
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },
     eventVisible,
@@ -481,3 +512,35 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
 }
 
 export type ScopeService = ReturnType<typeof createScopeService>;
+
+// wave3-B3: planner routes (apps/control-plane/src/planner-route.ts)
+/** Harnesses a planner route can name (OpenCode is not offered for planning). */
+export const PLANNING_HARNESSES: HarnessId[] = ["pi", "claude", "codex"];
+/**
+ * Checks a `plannerRoute` value as a scope saves it. `studioWorkspaceId` is the scope's workspace, when it has one (the
+ * installation and a repository have none; a task resolving to another workspace's connection is refused at planning).
+ * Whether the connection's last test listed the model is checked at planning, since a test can change after this is saved.
+ */
+export function checkPlannerRoute(raw: unknown, connections: Record<string, ModelConnection>, studioWorkspaceId?: string): PlannerRoute {
+  const value = raw as Record<string, unknown> | null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ScopeError("plannerRoute is { kind: \"harness\" } or { kind: \"api\", connectionId, model }", 400);
+  if (value.kind === "harness") {
+    const extra = Object.keys(value).filter(k => k !== "kind" && k !== "harness");
+    if (extra.length) throw new ScopeError(`a harness planner route has no ${extra.join(", ")}`, 400);
+    if (value.harness === undefined || value.harness === null || value.harness === "") return { kind: "harness" };
+    if (!PLANNING_HARNESSES.includes(value.harness as HarnessId)) throw new ScopeError(`a planning harness is one of ${PLANNING_HARNESSES.join(", ")}`, 400);
+    return { kind: "harness", harness: value.harness as HarnessId };
+  }
+  if (value.kind !== "api") throw new ScopeError("plannerRoute.kind is harness or api", 400);
+  const extra = Object.keys(value).filter(k => !["kind", "connectionId", "model", "allowHarnessFallback"].includes(k));
+  if (extra.length) throw new ScopeError(`an API planner route has no ${extra.join(", ")}`, 400);
+  const connectionId = typeof value.connectionId === "string" ? value.connectionId.trim() : "";
+  const bound = connections[connectionId];
+  if (!bound) throw new ScopeError(`unknown model connection ${connectionId || "(none given)"}`, 400);
+  if (studioWorkspaceId && bound.studioWorkspaceId !== studioWorkspaceId) throw new ScopeError(`${bound.name} belongs to another Studio workspace`, 400);
+  if (bound.state !== "active") throw new ScopeError(`${bound.name} was revoked; choose an active connection`, 400);
+  const model = typeof value.model === "string" ? value.model.trim() : "";
+  if (!model || model.length > 200 || /\s/.test(model)) throw new ScopeError("an API planner route names one model, as the connection's test listed it", 400);
+  if (value.allowHarnessFallback !== undefined && typeof value.allowHarnessFallback !== "boolean") throw new ScopeError("allowHarnessFallback is true or false", 400);
+  return { kind: "api", connectionId: bound.id, model, ...(value.allowHarnessFallback === true && { allowHarnessFallback: true }) };
+}

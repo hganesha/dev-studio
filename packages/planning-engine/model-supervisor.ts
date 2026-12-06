@@ -1,9 +1,9 @@
-import type { ExecutionPlan, HarnessCapabilities, HarnessId, PromptRef, RepositorySnapshot, Workflow, WorkPackage } from "../contracts/index.ts";
+import type { ExecutionPlan, HarnessCapabilities, HarnessId, PlanPlannerRoute, PromptRef, RepositorySnapshot, Workflow, WorkPackage } from "../contracts/index.ts";
 import { checkedGit } from "../common/fsutil.ts";
 import { detectScopeConflicts, layerPlan } from "../dependency-scheduler/scheduler.ts";
 import type { PiSupervisor } from "./supervisor.ts";
 import { MAX_PACKAGES, parseProposalText, validateProposal, type ProposedPackage } from "./plan-validation.ts";
-import { exportNames, type PlanProposer } from "./plan-proposer.ts";
+import { exportNames, PlanRouteError, type PlanProposer } from "./plan-proposer.ts";
 import { directoryNames } from "../common/names.ts";
 import { compositeCommand } from "../workspace-manager/composite.ts";
 import { promptRegistry, refOf, renderPackageObjective, renderPlanningPrompt, type PlanningInput, type PromptResolver, type ResolvedPrompt } from "../prompts/index.ts";
@@ -22,7 +22,7 @@ type PlanOutput = Awaited<ReturnType<PiSupervisor["plan"]>>;
 export type PlanInput = Parameters<PiSupervisor["plan"]>[0] & { planning?: { prompt: ResolvedPrompt; variant?: string } };
 
 /** What the planner was asked and answered, kept with the plan whether or not the proposal was used. */
-interface PlanningRecord { prompt?: string; reply?: string; promptRefs: PromptRef[]; via?: string; rejected?: string }
+interface PlanningRecord { prompt?: string; reply?: string; promptRefs: PromptRef[]; via?: string; rejected?: string; route?: PlanPlannerRoute /* wave3-B3 */ }
 
 /**
  * The outcome of a planning trial (docs/prompt-plan.md §4.3): what was sent, what came back, whether the reply passed
@@ -60,7 +60,9 @@ export class ModelSupervisor implements PiSupervisor {
       /** prompt revisions (the Studio overlay); the seeds when absent */
       prompts?: PromptResolver;
       /** where the rendered prompt and the raw reply are stored; without it the plan records only the revisions */
-      artifacts?: { put(content: string, mediaType?: string): { uri: string } } } = {}) {}
+      artifacts?: { put(content: string, mediaType?: string): { uri: string } };
+      /** wave3-B3: what the prompt and the reply pass through before they are sent or kept (secrets out); unchanged when absent */
+      redact?: (text: string) => string } = {}) {}
 
   selectAgent(wp: WorkPackage, availability: Record<HarnessId, HarnessCapabilities>) { return this.base.selectAgent(wp, availability); }
   classifyFailure(failure: Parameters<PiSupervisor["classifyFailure"]>[0]) { return this.base.classifyFailure(failure); }
@@ -73,7 +75,8 @@ export class ModelSupervisor implements PiSupervisor {
     try {
       return this.provenance(await this.decompose(input, heuristic, record), record, variant);
     } catch (error) {
-      return this.provenance(this.fallback(heuristic, error instanceof Error ? error.message : String(error)), record, variant);
+      if (error instanceof PlanRouteError) record.route ??= error.route; // wave3-B3
+      return this.provenance(this.fallback(heuristic, this.redact(error instanceof Error ? error.message : String(error))), record, variant);
     }
   }
 
@@ -92,7 +95,7 @@ export class ModelSupervisor implements PiSupervisor {
       const plan = await this.decompose({ ...input, planning: { prompt } }, heuristic, record);
       return outcome({ ok: true, packages: plan.packages, layers: layerPlan(plan.packages), decisions: plan.solutionDesign.decisions });
     } catch (error) {
-      const reason = (error instanceof Error ? error.message : String(error)).replace(/^the proposed plan was rejected: /, "");
+      const reason = this.redact(error instanceof Error ? error.message : String(error)).replace(/^the proposed plan was rejected: /, "");
       return outcome({ reason, failure: record.rejected || record.reply !== undefined ? "rejected" : record.prompt ? "model" : "not-split" });
     }
   }
@@ -101,9 +104,11 @@ export class ModelSupervisor implements PiSupervisor {
   private provenance(plan: PlanOutput, record: PlanningRecord, variant?: string): PlanOutput {
     if (!record.prompt) return plan;
     const store = this.options.artifacts;
-    return { ...plan, promptRefs: record.promptRefs, ...(variant && { promptVariant: variant }),
+    return { ...plan, promptRefs: record.promptRefs, ...(variant && { promptVariant: variant }), ...(record.route && { plannerRoute: record.route }), // wave3-B3
       ...(store && { planningArtifacts: { prompt: store.put(record.prompt, "text/markdown").uri, ...(record.reply !== undefined && { reply: store.put(record.reply, "text/plain").uri }) } }) };
   }
+
+  private redact(text: string) { return this.options.redact ? this.options.redact(text) : text; } // wave3-B3
 
   private fallback(heuristic: PlanOutput, reason: string): PlanOutput {
     const plain = reason.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "") || "unknown problem";
@@ -150,7 +155,7 @@ export class ModelSupervisor implements PiSupervisor {
     const timeoutMs = this.options.timeoutMs ?? plannerTimeoutMs();
     const prompts = this.options.prompts ?? promptRegistry();
     const planning = input.planning?.prompt ?? prompts.resolve("planning.decompose"), objective = prompts.resolve("planning.package-objective");
-    const prompt = renderPlanningPrompt(planningInput, planning, prompts.partials());
+    const prompt = this.redact(renderPlanningPrompt(planningInput, planning, prompts.partials())); // wave3-B3: secrets never reach a planner
     record.prompt = prompt;
     record.promptRefs = [refOf(planning), refOf(objective)];
     let timer: NodeJS.Timeout | undefined;
@@ -158,9 +163,10 @@ export class ModelSupervisor implements PiSupervisor {
       this.proposer.propose({ initiative, ...loaded[0], repository: loaded[0].repository, repositories: loaded, harnesses, prompt, timeoutMs }),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the model did not answer within ${Math.round(timeoutMs / 1000)} seconds`)), timeoutMs); }),
     ]).finally(() => clearTimeout(timer));
-    record.reply = typeof proposal.raw === "string" ? proposal.raw : JSON.stringify(proposal.raw, null, 2);
+    record.reply = this.redact(typeof proposal.raw === "string" ? proposal.raw : JSON.stringify(proposal.raw, null, 2));
     record.via = proposal.via;
-    const parsed = typeof proposal.raw === "string" ? parseProposalText(proposal.raw) : proposal.raw;
+    if (proposal.route) record.route = proposal.route; // wave3-B3
+    const parsed = typeof proposal.raw === "string" ? parseProposalText(record.reply) : proposal.raw; // wave3-B3: the redacted reply
     const checked = validateProposal(parsed, loaded.length > 1
       ? { repositories: loaded.map(r => ({ id: r.repository.id, name: r.repository.name, paths: r.paths })) } : { paths: loaded[0].paths });
     if (!checked.ok) { record.rejected = checked.reason; throw new Error(`the proposed plan was rejected: ${checked.reason}`); }

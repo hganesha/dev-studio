@@ -16,7 +16,10 @@ import { compileToolManifest, toolGrant } from "../packages/studio-tools/registr
 import { dispatchable, ELIGIBILITY_LABEL, previewReadiness, runnerCounts, runnerEligibility, smallestWorkload } from "../apps/studio-web/src/runnerReadiness.ts";
 import { PROVENANCE_LABELS, provenanceRows } from "../apps/studio-web/src/provenance.ts";
 import { checkLabel } from "../apps/studio-web/src/ui.tsx";
-import { groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
+import { expiryWords, groupAttempts } from "../apps/studio-web/src/views/Cockpit.tsx";
+import { groupChildren } from "../apps/studio-web/src/views/ChildSessions.tsx"; // wave3-B4
+import { TOOL_INTEGRATIONS } from "../apps/studio-web/src/toolWords.ts"; // wave3 merge
+import { STUDIO_TOOL_ATTACHMENTS } from "../packages/studio-tools/registry.ts"; // wave3 merge
 
 /**
  * Browser smoke test for the workflow spine: describe a task, approve the plan, let the work run, review, deliver.
@@ -61,6 +64,28 @@ test("calm baseline: readiness, provenance, check wording and retries read hones
 
   const grouped = groupAttempts([{ workPackageId: "WP-02", attempt: 1 }, { workPackageId: "WP-01", attempt: 2 }, { workPackageId: "WP-01", attempt: 1 }, { workPackageId: "WP-01", attempt: 3 }]);
   assert.deepEqual(grouped.map(g => [g.step, g.latest.attempt, g.earlier.map(e => e.attempt)]), [["WP-02", 1, []], ["WP-01", 3, [2, 1]]]);
+});
+
+// wave3-B4: the subagent tree's read model, and the approval card's expiry words, without a browser
+test("subagents group under their parent attempt in order, and an approval says when it expires", () => {
+  const ev = (eventId: string, payload: object) => ({ eventId, eventType: "agent.message", timestamp: "2026-12-01T10:00:00.000Z", payload });
+  const events = [ev("1", { text: "parent" }), ev("2", { text: "a1", child: { id: "a", label: "Alpha" } }), ev("3", { text: "b1", child: { id: "b" } }),
+    ev("4", { text: "a2", kind: "completed", child: { id: "a" } }), ev("5", { text: "b2", level: "error", child: { id: "b", label: "Beta" } })];
+  const live = groupChildren(events, true);
+  assert.deepEqual(live.own.map(e => e.eventId), ["1"]);
+  assert.deepEqual(live.children.map(c => [c.id, c.label, c.state, c.events.map(e => e.eventId)]), [["a", "Alpha", "done", ["2", "4"]], ["b", "Beta", "failed", ["3", "5"]]]);
+  assert.deepEqual(groupChildren([ev("6", { text: "c", child: { id: "c" } })], false).children.map(c => [c.label, c.state]), [["c", "stopped"]]);
+  assert.deepEqual(groupChildren([ev("7", { text: "only the parent" })], true).children, [], "no child events: no tree to draw");
+  // wave3 merge: the Run view's list of tool integrations is chunk A's attachment table
+  assert.deepEqual([...TOOL_INTEGRATIONS].sort(), Object.keys(STUDIO_TOOL_ATTACHMENTS).sort());
+  // wave3 merge: an ACP bridge reports the subagent's lifecycle in data.subagent.state (chunk A)
+  const acp = (eventId: string, id: string, state: object) => ev(eventId, { text: "x", child: { id }, data: { subagent: { state } } });
+  assert.deepEqual(groupChildren([acp("8", "d", { state: "running" }), acp("9", "d", { state: "idle", stopReason: "completed" }),
+    acp("10", "f", { state: "idle", stopReason: "failed" }), acp("11", "x", { state: "idle", stopReason: "cancelled" }), acp("12", "r", { state: "running" })], true)
+    .children.map(c => [c.id, c.state]), [["d", "done"], ["f", "failed"], ["x", "stopped"], ["r", "working"]]);
+  const now = Date.parse("2026-12-01T10:00:00.000Z");
+  assert.match(expiryWords("2026-12-01T10:30:00.000Z", now), /\(in about 30 min\)\. If no one answers by then, Studio refuses it and the agent carries on without it\.$/);
+  assert.match(expiryWords("2026-12-01T10:00:20.000Z", now), /in under a minute/);
 });
 
 test("create a task, approve, run, review and deliver it in the browser", { timeout: 150_000 }, async t => {
@@ -219,6 +244,8 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(page.getByText("Register a GitHub App", { exact: true }));
     await see(page.getByRole("heading", { name: "Model providers", exact: true })); // wave2-B2
     await see(page.getByText("Add a model connection", { exact: true }));
+    await see(page.getByRole("heading", { name: "Tool connections", exact: true })); // wave3-B2
+    await see(page.getByText(/Connect a GitHub App and bind a repository above first/)); // wave3-B2
     await at("launchpad", /#\/work$/);
     await see(page.getByRole("heading", { name: "Work", exact: true }));
   });
@@ -541,6 +568,43 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.keyboard.press("Escape");
   });
 
+  // wave 3, B3: a project plans on a model connection's API; Work says where the snapshot goes, and a plan names its route
+  await t.test("planning route: a project chooses an API route, Work says what is sent, and the plan names the route and model", async () => {
+    const connection = await call("POST", "/model-connections", { name: "Planning gateway", provider: "openai", key: "sk-ui-fixture-0123456789abcdefghij" });
+    // the result of a connection test, as Settings → Connections saves it (the browser suite calls no provider)
+    studio.store.mutate(s => { s.modelConnections[connection.id].probe = { at: new Date().toISOString(), ok: true, models: ["gpt-plan-large", "gpt-plan-small"], detail: "The key works." }; });
+    await page.goto(`${base}/#/settings/projects?project=side`);
+    const defaults = page.locator(".card", { hasText: "Defaults for Side project" });
+    await defaults.getByLabel("Defaults for Side project planning route", { exact: true }).selectOption({ label: "Planning gateway · Responses API" });
+    await see(defaults.getByText(/Plans go to https:\/\/api\.openai\.com \(Responses API\)/));
+    await defaults.getByLabel("Defaults for Side project planning route model").selectOption("gpt-plan-small");
+    await see(defaults.getByRole("button", { name: "Test planning" }));
+    await defaults.getByRole("button", { name: "Save", exact: true }).click();
+    await see(defaults.getByText(/In effect: Planning gateway · gpt-plan-small/));
+    await shot("b3-planning-route-settings");
+
+    await page.goto(`${base}/#/work`);
+    await page.getByLabel("Project", { exact: true }).selectOption("side");
+    await page.getByText("Advanced options").click();
+    const notice = page.getByRole("note", { name: "Where planning sends this task" });
+    await see(notice.getByText(/Planning sends this task to Planning gateway/));
+    await notice.getByText("What is sent").click();
+    await see(notice.getByText(/No file contents/));
+    await shot("b3-work-planning-notice");
+    await page.getByLabel("Project", { exact: true }).selectOption(""); // Work lists every project again for the later checks
+
+    // a plan made on the route names it, and the model that answered
+    const plan = Object.values(studio.store.state.plans).find(p => studio.store.state.initiatives[p.initiativeId]?.projectId === "side" && !p.approved)!;
+    studio.store.mutate(s => { s.plans[plan.id].plannerRoute = { kind: "api", source: "project", connectionId: connection.id, provider: "openai",
+      origin: "https://api.openai.com", model: "gpt-plan-small", reportedModel: "gpt-plan-small-2026-11-01" }; });
+    await page.goto(`${base}/#/work/${plan.initiativeId}/plan`);
+    await see(page.getByText("Planned by", { exact: true }));
+    await see(page.getByText("gpt-plan-small-2026-11-01", { exact: true }));
+    await shot("b3-plan-route");
+    const settings = await (await fetch(`${base}/api/scopes/project/side/settings`)).json() as any;
+    await call("PUT", "/scopes/project/side/settings", { revision: settings.revision, clear: ["plannerRoute"] });
+  });
+
   // wave 2 merge: chunk A's Studio tools in the Plan drawer, Run and Review, and the words for a tool that stopped an attempt
   await t.test("tools: the Plan drawer lists a step's Studio tools, Run and Review show each call, and a blocked tool says what to do", async () => {
     const task = await studio.createInitiative("Read the spec through Studio tools", "Write notes.txt", [ini.repositoryIds[0]], "feature", { test: "true" });
@@ -555,7 +619,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await see(drawer.getByText("package.get_spec@1"));
     await see(drawer.getByText("Required", { exact: true }));
     await see(drawer.getByText("Optional", { exact: true }));
-    await see(drawer.getByText(/A required tool needs a native runner and fixture\.cli or claude\.cli/));
+    await see(drawer.getByText(/A required tool needs one of these agents: fixture\.cli, fixture\.acp/));
     await shot("merge-plan-tools");
     await page.keyboard.press("Escape");
 
@@ -594,7 +658,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.goto(`${base}/#/work/${task.id}/run?ex=EX-TOOLS-BLOCKED`);
     const note = page.getByRole("note").filter({ hasText: reason });
     await see(note);
-    await see(note.getByText(/Studio tools reach an agent only on a native runner for now/));
+    await see(note.getByText(/Studio could not open its tool relay on this runtime/));
     await see(page.getByText("Tools: Stopped before the first turn", { exact: true }));
     await shot("merge-run-tool-blocked");
     studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
@@ -759,6 +823,77 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     studio.store.mutate(s => { s.initiatives[task.id].status = "cancelled"; });
   });
 
+  // wave3-B4 (Calm Slice 3): a harness's own subagents under the parent attempt, and the approval card's expiry. No adapter
+  // reports child events yet (chunk A adds them), so the ledger is seeded with what the engine records from AgentEvent.child.
+  await t.test("subagents: Run and Review group a parent's two children under it, a parent with none says so, and an approval shows its expiry", async () => {
+    const task = await studio.createInitiative("Seeded subagents", "Seeded child events for wave 3 B4", ini.repositoryIds, "demo");
+    const plan = await studio.planInitiative(task.id);
+    studio.approvePlan(plan.id);
+    const [first, second] = plan.packages;
+    const iso = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    studio.store.mutate(s => {
+      const add = (executionId: string, wp: typeof first, extra: object = {}) => {
+        s.executions[executionId] = { executionId, attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "fixture", state: "Running",
+          idempotencyKey: executionId, startedAt: iso(60), steering: [], evidenceRef: "artifact://sha256/none", ...extra } as any;
+      };
+      add("EX-B4-TREE", first);
+      add("EX-B4-NONE", second);
+      s.packageStates[packageKey(plan.id, first.metadata.id)].state = "Running";
+      s.packageStates[packageKey(plan.id, second.metadata.id)].state = "Running";
+    });
+    const emit = (executionId: string, wp: typeof first, eventType: string, payload: object) =>
+      studio.ledger.emitEvent({ eventType, initiativeId: task.id, executionId, workPackageId: wp.metadata.id, payload });
+    const research = { id: "research", label: "Research the API", parentToolCallId: "delegate-1" };
+    const review = { id: "review", label: "Review the change" };
+    for (const [ex, wp] of [["EX-B4-TREE", first], ["EX-B4-NONE", second]] as const) emit(ex, wp, "agent.execution.started", { harness: "fixture", attempt: 1 });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Parent is splitting the work" });
+    emit("EX-B4-TREE", first, "agent.tool.started", { tool: "read", text: "docs/api.md", child: research });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Research found two endpoints", child: research });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "message", text: "Reviewer is reading the diff", child: review });
+    emit("EX-B4-TREE", first, "agent.message", { level: "info", kind: "completed", text: "Research finished", child: research });
+    emit("EX-B4-NONE", second, "agent.message", { level: "info", kind: "message", text: "Working alone" });
+    const expiresAt = new Date(Date.now() + 12 * 60_000).toISOString();
+    const approval = { id: "INT-B4", kind: "approval", tool: "command", command: "npm install", reason: "install dependencies", expiresAt };
+    const pending = studio.engine.pendingInteractions.bind(studio.engine);
+    studio.engine.pendingInteractions = ((id: string) => id === "EX-B4-TREE" ? [approval] : pending(id)) as typeof studio.engine.pendingInteractions;
+    t.after(() => { studio.engine.pendingInteractions = pending; });
+
+    await page.goto(`${base}/#/work/${task.id}/run?pkg=${first.metadata.id}&ex=EX-B4-TREE`);
+    const tree = page.getByRole("list", { name: "Subagents" });
+    await see(tree);
+    const children = tree.getByRole("listitem");
+    assert.equal(await children.count(), 2, "two children under the parent");
+    const researchItem = page.getByRole("listitem", { name: "Subagent Research the API" });
+    await see(researchItem.locator(".badge", { hasText: "Done" }));
+    await see(page.getByRole("listitem", { name: "Subagent Review the change" }).locator(".badge", { hasText: "Working" }));
+    await researchItem.locator("summary").click(); // a finished child starts folded
+    assert.deepEqual(await researchItem.locator(".feed-row > span:last-child").allInnerTexts(), ["Reading docs/api.md", "Research found two endpoints", "Research finished"],
+      "the child's own events, in order");
+    const feed = page.locator(".card", { has: page.getByRole("heading", { name: "What the agent did" }) });
+    await see(feed.getByText("Parent is splitting the work"));
+    assert.equal(await feed.getByText("Research found two endpoints").count(), 0, "a child's events sit under the child, not in the parent's feed");
+    // the approval card says when Studio refuses the request
+    await see(page.getByText(/Expires at .* \(in about 12 min\)\. If no one answers by then, Studio refuses it/));
+    await shot("b4-subagents-run");
+
+    await page.goto(`${base}/#/work/${task.id}/run?pkg=${second.metadata.id}&ex=EX-B4-NONE`);
+    await see(page.getByText("This agent does not report its subagents."));
+    assert.equal(await page.getByRole("list", { name: "Subagents" }).count(), 0, "no empty tree");
+
+    // Review keeps the same grouping
+    await page.goto(`${base}/#/work/${task.id}/review?ex=EX-B4-TREE`);
+    const reviewTree = page.getByRole("list", { name: "Subagents" });
+    await see(reviewTree);
+    assert.equal(await reviewTree.getByRole("listitem").count(), 2);
+    await see(page.getByRole("listitem", { name: "Subagent Review the change" }).locator(".badge", { hasText: "Stopped with the attempt" }));
+    await shot("b4-subagents-review");
+
+    studio.store.mutate(s => {
+      for (const id of ["EX-B4-TREE", "EX-B4-NONE"]) { s.executions[id].state = "Cancelled"; s.executions[id].endedAt = iso(0); }
+      s.initiatives[task.id].status = "cancelled";
+    });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;
@@ -874,5 +1009,125 @@ test("a delivered draft's GitHub timeline, its failing CI in attention, and the 
   await page.goto(`${base}/#/settings/connections`);
   await see(page.getByText(/events? received, last/));
   await see(page.getByText("Polling only when asked"));
+  assert.deepEqual(problems, [], "the browser reported no script errors");
+});
+
+// wave3-B1 (GitHub Phase 5, Calm Slice 5): the ready panel on Deliver, in both themes: a blocked requirement, a stale head, a
+// moved base that leaves an authorization unused, and a merge by an approver
+test("the ready panel shows each requirement, blocks merging until GitHub's are met, says what changed, and merges once", { timeout: 300_000 }, async t => {
+  const { mergeHeadline } = await import("../apps/studio-web/src/views/MergePanel.tsx");
+  const unread = { deliveryId: "D", repository: "acme/widgets", number: 1, supported: true, pullState: "open", draft: false, permissions: { merge: true, readyForReview: true } } as any;
+  assert.equal(mergeHeadline(unread).badge, "Not checked yet");
+  assert.equal(mergeHeadline({ ...unread, merge: { state: "queued", queue: { position: 2 } } }).text, "In the merge queue at position 2. GitHub merges it once the merge group's checks pass.");
+  assert.equal(mergeHeadline({ ...unread, merge: { state: "requested" } }).badge, "Submitted", "submitted, queued and merged are told apart");
+
+  const playwright = loadPlaywright();
+  if (!playwright) return t.skip("Playwright is not installed here");
+  let browser: any;
+  try { browser = await playwright.chromium.launch(); }
+  catch (e: any) { return t.skip(`Chromium could not start here: ${String(e.message).split("\n")[0]}`); }
+  const out = mkdtempSync(join(tmpdir(), "devstudio-web-merge-"));
+  t.after(async () => { await browser.close(); rmSync(out, { recursive: true, force: true }); });
+  await build({ configFile: join(root, "apps/studio-web/vite.config.ts"), logLevel: "silent", build: { outDir: out, emptyOutDir: true } });
+
+  const { connectedStudio, deliveredDraft, PRODUCER_IDS } = await import("./github-fixture.ts");
+  const { fx, p, connection } = await connectedStudio(join(DATA, "ui-merge"));
+  const { initiative, head, branch, number } = await deliveredDraft(p, connection.id, "Merge from Deliver");
+  fx.ci.rules.set("101:main", [{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "test", integration_id: PRODUCER_IDS["github-actions"] }] } },
+    { type: "pull_request", parameters: { required_approving_review_count: 1 } }]);
+  fx.checkRun(101, { head_sha: head, name: "test", conclusion: "success", branch });
+
+  const app = Fastify({ forceCloseConnections: true });
+  await registerRoutes(app, p);
+  await app.register(fastifyStatic, { root: out, prefix: "/" });
+  app.setNotFoundHandler((req, reply) => req.url.startsWith("/api") ? reply.code(404).send({ error: "not found" }) : reply.sendFile("index.html"));
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(() => app.close());
+  const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, colorScheme: "dark" })).newPage();
+  const problems: string[] = [];
+  page.on("pageerror", (e: Error) => problems.push(e.message));
+  const see = (locator: any, timeout = 15_000) => locator.waitFor({ state: "visible", timeout });
+  const shots = process.env.DEVSTUDIO_SHOTS;
+  if (shots) mkdirSync(shots, { recursive: true });
+
+  await page.goto(`${base}/#/work/${initiative.id}/deliver`);
+  const panel = page.getByLabel(`Merge acme/widgets #${number}`);
+  await see(panel);
+  await see(panel.getByText("Not checked yet", { exact: true }));
+  const mergeButton = panel.getByRole("button", { name: "Merge", exact: true });
+  assert.equal(await mergeButton.isDisabled(), true, "nothing can merge before Studio reads GitHub");
+
+  // a draft: marking it ready is its own action; the review the rules require is still outstanding, so Merge stays off
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready for review, not a draft"));
+  await panel.getByRole("button", { name: "Mark ready for review" }).click();
+  await panel.getByRole("button", { name: "Mark ready for review" }).waitFor({ state: "detached", timeout: 15_000 });
+  await see(panel.getByText("Not ready", { exact: true }));
+  const review = panel.getByRole("listitem").filter({ hasText: "1 approving review on this commit" });
+  await see(review);
+  assert.match(await review.textContent(), /outstanding/);
+  assert.equal(await mergeButton.isDisabled(), true, "a blocked requirement keeps Merge off");
+  for (const words of ["Reviewed head", "Target", "Method"]) await see(panel.getByText(words, { exact: true }));
+  await see(panel.getByLabel("Merge method"));
+
+  // both themes, at two widths: the panel reads and nothing overflows
+  const fits = async (label: string) => {
+    for (const theme of THEMES) for (const width of [1024, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.evaluate((th: string) => { document.documentElement.dataset.theme = th; }, theme);
+      await see(panel);
+      const m = await page.evaluate(() => {
+        const main = document.querySelector(".main") as HTMLElement;
+        const bad = document.querySelector(".warnbox, .check-bad") as HTMLElement | null;
+        return { page: document.documentElement.scrollWidth - window.innerWidth, main: main.scrollWidth - main.clientWidth,
+          color: bad ? getComputedStyle(bad).color : "", background: getComputedStyle(document.body).backgroundColor };
+      });
+      const where = `${label} at ${width}px (${theme})`;
+      assert.ok(m.page <= 0 && m.main <= 0, `the merge panel overflows: ${where}`);
+      assert.ok(m.color && m.color !== m.background, `an outstanding requirement is visible: ${where}`);
+      if (shots) await page.screenshot({ path: join(shots, `merge-${label}-${theme}-${width}.png`), fullPage: true });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
+  };
+  await fits("blocked");
+
+  // a reviewer approves, then someone pushes: the webhook makes the panel say what changed, and Merge waits for Recheck
+  fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: head });
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready", { exact: true }));
+  const enabled = () => page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent === "Merge" && !b.hasAttribute("disabled")), undefined, { timeout: 15_000 });
+  await enabled();
+  const moved = await fx.commitOnGitHub(101, branch, "late.txt", "pushed after review");
+  fx.checkRun(101, { head_sha: moved, name: "test", conclusion: "success", branch });
+  fx.clock.now += 1000;
+  fx.review(101, number, { user: "reviewer-b", state: "APPROVED", commit_id: moved });
+  fx.touchPull(number);
+  p.githubCi.receive(fx.webhook("pull_request", await fx.pullPayload(number, "synchronize")));
+  await p.githubCi.drain();
+  await see(panel.getByText(new RegExp(`The head moved from ${head.slice(0, 8)} to ${moved.slice(0, 8)}`)), 20_000);
+  await see(panel.getByText("Out of date", { exact: true }));
+  assert.equal(await mergeButton.isDisabled(), true, "a stale head keeps Merge off until Recheck");
+  await fits("stale");
+  await panel.getByRole("button", { name: "Recheck" }).click();
+  await see(panel.getByText("Ready", { exact: true }));
+  await see(panel.getByText(moved.slice(0, 10), { exact: false }).first());
+  await enabled();
+
+  // the base moves after the approver looked: Merge sends nothing, and the panel says why, with GitHub's new facts
+  const mainNow = await fx.commitOnGitHub(101, "main", "other.txt", "someone else's change");
+  await mergeButton.click();
+  await see(panel.getByText(/was not sent, because GitHub changed/));
+  await see(panel.getByText(new RegExp(`main moved from \\w+ to ${mainNow.slice(0, 8)}`)).first());
+  assert.equal(fx.merges.length, 0);
+
+  // with the new facts in front of them, the approver merges; GitHub's merge commit is shown
+  await enabled();
+  await mergeButton.click();
+  await see(panel.getByText("Merged", { exact: true }), 20_000);
+  const pull = fx.pulls.find(x => x.number === number)!;
+  await see(panel.getByText(new RegExp(`^Merged as ${pull.mergeCommitSha!.slice(0, 8)}`)));
+  assert.deepEqual(fx.merges.map(x => x.sha), [moved]);
+  assert.equal(await panel.getByRole("button", { name: "Merge", exact: true }).count(), 0, "nothing more to send");
   assert.deepEqual(problems, [], "the browser reported no script errors");
 });

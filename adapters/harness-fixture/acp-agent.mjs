@@ -160,7 +160,9 @@ async function receive(msg) {
     if (params.mcpServers.length) {
       const server = params.mcpServers[0];
       if (server.name !== "studio" || server.type || !Array.isArray(server.env)) throw new Error("unexpected MCP server");
-      await callStudioTools({ command: server.command, args: server.args, env: Object.fromEntries(server.env.map(v => [v.name, v.value])) });
+      const toolArguments = existsSync(".devstudio/context.json")
+        ? JSON.parse(readFileSync(".devstudio/context.json", "utf8")).workPackage?.spec?.execution?.fixture?.toolArguments : undefined;
+      await callStudioTools({ command: server.command, args: server.args, env: Object.fromEntries(server.env.map(v => [v.name, v.value])) }, toolArguments);
     }
     if (existsSync(".devstudio/context.json")) advertiseSkills();
     result = { sessionId: root };

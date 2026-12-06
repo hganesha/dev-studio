@@ -1405,6 +1405,118 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    get:
+      tags: [GitHub App]
+      operationId: getMergePanel
+      summary: Read the ready panel for a task's delivered pull requests
+      description: wave3-B1. What Studio last read from GitHub about each pull request's merge requirements, and what was sent.
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergePanel'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [GitHub App]
+      operationId: authorizeMerge
+      summary: Authorize and submit one merge, or join the merge queue
+      description: wave3-B1. Bound to the facts the approver saw. Studio reads GitHub again; a change or an outstanding requirement answers 409 with the reasons and the new facts, and nothing is sent.
+      x-studio-roles: [approver, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MergeAuthorizationRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge/recheck:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    post:
+      tags: [GitHub App]
+      operationId: recheckMerge
+      summary: Read merge readiness from GitHub now and settle anything already sent
+      x-studio-roles: [operator, approver, admin]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deliveryId: {type: string}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeRecheckResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/merge/ready-for-review:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    post:
+      tags: [GitHub App]
+      operationId: markReadyForReview
+      summary: Mark a Studio draft pull request ready for review
+      x-studio-roles: [approver, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deliveryId: {type: string}
+                headSha: {type: string}
+              required: [deliveryId, headSha]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/initiatives/{id}/plan:
     parameters:
       - name: id
@@ -1697,6 +1809,240 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/initiatives/{id}/planner-route:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Initiative ID.
+        schema: {type: string}
+    get:
+      tags: [Model connections and execution profiles]
+      operationId: getInitiativePlannerRoute
+      summary: Where a task's plan would come from, and what an API route sends
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success. Never a key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlannerRouteView'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [Model connections and execution profiles]
+      operationId: chooseTaskPlannerRoute
+      summary: Choose or clear a task's own planning route before it is broken into steps
+      x-studio-roles: [operator, approver, admin]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChooseTaskPlannerRouteRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EffectiveSetting'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '423': {$ref: '#/components/responses/Locked'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/projects/{id}/planner-route:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Project ID.
+        schema: {type: string}
+    get:
+      tags: [Model connections and execution profiles]
+      operationId: getProjectPlannerRoute
+      summary: Where a project's plans would come from, and what an API route sends
+      x-studio-roles: [viewer, operator, approver, admin]
+      responses:
+        '200':
+          description: Success. Never a key.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlannerRouteView'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/model-connections/{id}/test-planning:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Model connections and execution profiles]
+      operationId: testPlanningOnModelConnection
+      summary: Send Studio's sample planning request (no project data) to a connection and model, and validate the reply
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestPlanningRequest'}
+      responses:
+        '200':
+          description: Success, whether or not planning worked; `ok` and `detail` say.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestPlanningResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections:
+    get:
+      tags: [Tool connections]
+      operationId: listToolConnections
+      summary: List workspace tool connections, what can be approved, and the tools a connection can back
+      x-studio-roles: [viewer, operator, approver, admin]
+      parameters:
+        - name: studioWorkspaceId
+          in: query
+          description: Limit results to this Studio workspace.
+          schema: {type: string}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListToolConnectionsResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    post:
+      tags: [Tool connections]
+      operationId: createToolConnection
+      summary: Approve a managed connection for a Studio workspace
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateToolConnectionRequest'}
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections/{id}/refresh:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Tool connections]
+      operationId: refreshToolConnection
+      summary: Ask GitHub about a tool connection's installations, then check its source and resources again
+      x-studio-roles: [admin]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/tool-connections/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    post:
+      tags: [Tool connections]
+      operationId: revokeToolConnection
+      summary: Revoke a tool connection
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevokeModelConnectionRequest'}
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ToolConnectionView'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /api/projects/{id}/tool-connections:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Resource ID.
+        schema: {type: string}
+    put:
+      tags: [Tool connections]
+      operationId: chooseProjectToolConnections
+      summary: Choose the workspace-approved tool connections a project uses
+      x-studio-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                connectionIds:
+                  type: array
+                  items: {type: string}
+              required: [connectionIds]
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId: {type: string}
+                  toolConnectionIds:
+                    type: array
+                    items: {type: string}
+                required: [projectId, toolConnectionIds]
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
   /api/overview:
@@ -3889,6 +4235,7 @@ components:
         - approval-lapsed
         - partial-rollback
         - ci-failed
+        - merge-rejected
     BrowseFoldersRequest:
       type: object
       properties:
@@ -3948,6 +4295,13 @@ components:
       properties:
         profileId:
           type: [string, 'null']
+    ChooseTaskPlannerRouteRequest:
+      type: object
+      properties:
+        route:
+          oneOf:
+            - {$ref: '#/components/schemas/PlannerRoute'}
+            - {type: 'null'}
     CiSummary:
       type: object
       properties:
@@ -3985,6 +4339,126 @@ components:
             dismissed: {type: number}
           required: [approved, changesRequested, commented, dismissed]
       required: [state, total, passed, failed, pending, waiting, other, failing, waitingOn, checks, requested, reviews]
+    MergePanel:
+      description: wave3-B1. The ready panel per delivered pull request, from what Studio last read on GitHub (no GitHub call).
+      type: object
+      properties:
+        canAct: {type: boolean, description: Whether the caller may mark ready or merge (an approver or admin, or no sign-in).}
+        note: {type: string}
+        pullRequests:
+          type: array
+          items: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [canAct, pullRequests]
+    MergePanelEntry:
+      type: object
+      properties:
+        deliveryId: {type: string}
+        repository: {type: string}
+        number: {type: number}
+        url: {type: string}
+        supported: {type: boolean}
+        note: {type: string}
+        deliveredHead: {type: string}
+        head: {type: string}
+        pullState: {type: string, enum: [open, closed, merged]}
+        draft: {type: boolean}
+        facts: {$ref: '#/components/schemas/GitHubMergeability'}
+        stale:
+          type: array
+          items: {type: string}
+        permissions:
+          type: object
+          properties:
+            merge: {type: boolean}
+            readyForReview: {type: boolean}
+            detail: {type: string}
+          required: [merge, readyForReview]
+        merge: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        readyForReview: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        unused: {type: object, additionalProperties: true}
+        postMerge: {type: object, additionalProperties: true}
+        mergeGroup: {type: object, additionalProperties: true}
+      required: [deliveryId, repository, number, supported, pullState, draft, permissions]
+    GitHubMergeability:
+      type: object
+      properties:
+        pullRequestNodeId: {type: string}
+        headSha: {type: string}
+        baseBranch: {type: string}
+        baseSha: {type: string}
+        mergeable: {type: [boolean, 'null']}
+        mergeableState: {type: string}
+        mode: {type: string, enum: [direct, queue]}
+        methods:
+          type: array
+          items: {type: string, enum: [merge, squash, rebase]}
+        requirements:
+          type: array
+          items:
+            type: object
+            properties:
+              key: {type: string}
+              kind: {type: string, enum: [open, ready-for-review, mergeable, check, review, rule, permission]}
+              label: {type: string}
+              met: {type: boolean}
+              detail: {type: string}
+            required: [key, kind, label, met]
+        ready: {type: boolean}
+        policyRevision: {type: string}
+        checkedAt: {type: string}
+        changed:
+          type: array
+          items: {type: string}
+      required: [pullRequestNodeId, headSha, baseBranch, baseSha, mergeable, mergeableState, mode, methods, requirements, ready, policyRevision, checkedAt]
+    GitHubMergeOperation:
+      type: object
+      properties:
+        key: {type: string}
+        kind: {type: string, enum: [merge, ready-for-review]}
+        state: {type: string, enum: [requested, queued, rejected, merged, done]}
+        headSha: {type: string}
+        method: {type: string}
+        mode: {type: string}
+        mergeCommitSha: {type: string}
+        queue: {type: object, additionalProperties: true}
+        actor: {type: string}
+        detail: {type: string}
+      required: [key, kind, state, headSha, actor]
+      additionalProperties: true
+    MergeAuthorizationRequest:
+      description: The facts the approver saw. Studio reads GitHub again and sends only if they still hold and every requirement is met.
+      type: object
+      properties:
+        deliveryId: {type: string}
+        headSha: {type: string}
+        baseBranch: {type: string}
+        baseSha: {type: string}
+        method: {type: string, enum: [merge, squash, rebase]}
+        mode: {type: string, enum: [direct, queue]}
+        policyRevision: {type: string}
+        pullRequestNodeId: {type: string}
+      required: [deliveryId, headSha, baseBranch, baseSha, method, mode, policyRevision]
+    MergeActionResponse:
+      type: object
+      properties:
+        operation: {$ref: '#/components/schemas/GitHubMergeOperation'}
+        entry: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [operation]
+    MergeRecheckResponse:
+      type: object
+      properties:
+        notes:
+          type: array
+          items:
+            type: object
+            properties:
+              deliveryId: {type: string}
+              note: {type: string}
+            required: [deliveryId, note]
+        pullRequests:
+          type: array
+          items: {$ref: '#/components/schemas/MergePanelEntry'}
+      required: [notes, pullRequests]
     CiTimelineEntry:
       type: object
       properties:
@@ -5446,6 +5920,7 @@ components:
           required: [prompt]
         promptVariant: {type: string}
         executionProfile: {$ref: '#/components/schemas/PlanExecutionProfile'}
+        plannerRoute: {$ref: '#/components/schemas/PlanPlannerRoute'}
       required: [id, initiativeId, revision, approved, createdAt, solutionDesign, packages, planner, conflicts]
     ExecutionPolicy:
       type: object
@@ -5609,7 +6084,9 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/EffectiveSetting'}
             skillProfile: {$ref: '#/components/schemas/EffectiveSetting'}
             executionProfile: {$ref: '#/components/schemas/EffectiveSetting'}
-          required: [planningVariant, briefVariant, modelTiers, rkp, decompose, harnessIntegrations, skillProfile, executionProfile]
+            plannerRoute: {$ref: '#/components/schemas/EffectiveSetting'}
+            approvalTimeoutMinutes: {$ref: '#/components/schemas/EffectiveSetting'}
+          required: [planningVariant, briefVariant, modelTiers, rkp, decompose, harnessIntegrations, skillProfile, executionProfile, plannerRoute, approvalTimeoutMinutes]
         revisions:
           type: object
           properties:
@@ -6260,6 +6737,7 @@ components:
         planId: {type: string}
         projectId: {type: string}
         executionProfile: {type: string}
+        plannerRoute: {$ref: '#/components/schemas/PlannerRoute'}
       required: [id, title, objective, repositoryIds, createdAt, status]
     InitiativeSummary:
       type: object
@@ -7596,6 +8074,7 @@ components:
           required: [prompt]
         promptVariant: {type: string}
         executionProfile: {$ref: '#/components/schemas/PlanExecutionProfile'}
+        plannerRoute: {$ref: '#/components/schemas/PlanPlannerRoute'}
       required:
         - layers
         - readiness
@@ -8730,6 +9209,106 @@ components:
       properties:
         revision: {type: integer, minimum: 0}
       required: [revision]
+    CreateToolConnectionRequest:
+      type: object
+      properties:
+        studioWorkspaceId: {type: string}
+        name: {type: string}
+        provider: {type: string, enum: [github-app]}
+        sourceId: {type: string, description: The connected GitHub App the connection reads through.}
+        resourceIds:
+          type: array
+          description: Repository binding IDs the connection may read.
+          items: {type: string}
+        tools:
+          type: array
+          items: {type: string, enum: [ci.get_results]}
+      required: [name, provider, sourceId, resourceIds, tools]
+    ToolConnectionView:
+      type: object
+      description: A tool connection, its credential state (never a credential), its resources and the projects that chose it.
+      properties:
+        id: {type: string}
+        studioWorkspaceId: {type: string}
+        name: {type: string}
+        provider: {type: string, enum: [github-app]}
+        sourceId: {type: string}
+        origin: {type: string}
+        resourceIds:
+          type: array
+          items: {type: string}
+        tools:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              schemaDigest: {type: string}
+            required: [id, schemaDigest]
+        state: {type: string, enum: [active, suspended, revoked]}
+        probe:
+          type: object
+          properties:
+            at: {type: string}
+            ok: {type: boolean}
+            detail: {type: string}
+          required: [at, ok, detail]
+        revision: {type: integer}
+        credential:
+          type: object
+          properties:
+            state: {type: string, enum: [ready, suspended, missing, revoked]}
+            detail: {type: string}
+          required: [state, detail]
+        resources:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              repository: {type: string}
+              state: {type: string}
+            required: [id, repository, state]
+        projects:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              name: {type: string}
+            required: [id, name]
+      required: [id, studioWorkspaceId, name, provider, sourceId, origin, resourceIds, tools, state, revision, credential, resources, projects]
+    ListToolConnectionsResponse:
+      type: object
+      properties:
+        connections:
+          type: array
+          items: {$ref: '#/components/schemas/ToolConnectionView'}
+        sources:
+          type: array
+          items:
+            type: object
+            properties:
+              sourceId: {type: string}
+              provider: {type: string}
+              origin: {type: string}
+              label: {type: string}
+              resources:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string}
+                    repository: {type: string}
+                    studioWorkspaceId: {type: string}
+        tools:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              description: {type: string}
+      required: [connections, sources, tools]
     RkpOptions:
       type: object
       properties:
@@ -9299,6 +9878,80 @@ components:
           enum: [resource, path, protected, manifest]
         detail: {type: string}
       required: [a, b, kind, detail]
+    PlannerRoute:
+      description: wave3-B3. Where a scope's plans come from.
+      oneOf:
+        - type: object
+          properties:
+            kind: {type: string, enum: [harness]}
+            harness: {type: string, enum: [pi, claude, codex]}
+          required: [kind]
+        - type: object
+          properties:
+            kind: {type: string, enum: [api]}
+            connectionId: {type: string}
+            model: {type: string}
+            allowHarnessFallback: {type: boolean}
+          required: [kind, connectionId, model]
+    PlanPlannerRoute:
+      description: wave3-B3. The planning route a plan came from. Never a key.
+      type: object
+      properties:
+        kind: {type: string, enum: [harness, api]}
+        source: {type: string, enum: [task, repository, project, workspace, installation, seed, operator]}
+        connectionId: {type: string}
+        provider: {type: string, enum: [anthropic, openai]}
+        origin: {type: string}
+        model: {type: string}
+        reportedModel: {type: string}
+        harness: {type: string}
+        fallbackReason: {type: string}
+      required: [kind, source]
+    PlannerRouteView:
+      type: object
+      properties:
+        kind: {type: string, enum: [harness, api]}
+        source: {type: string}
+        detail: {type: string}
+        harness: {type: string}
+        off: {type: boolean}
+        overridden: {$ref: '#/components/schemas/PlannerRoute'}
+        model: {type: string}
+        allowHarnessFallback: {type: boolean}
+        blocked: {type: string}
+        connection:
+          type: object
+          properties:
+            id: {type: string}
+            name: {type: string}
+            provider: {type: string}
+            providerLabel: {type: string}
+            origin: {type: string}
+            api: {type: string}
+          required: [id, name, provider, providerLabel, origin, api]
+        sends: {type: array, items: {type: string}}
+        withheld: {type: array, items: {type: string}}
+      required: [kind, source, detail]
+    TestPlanningRequest:
+      type: object
+      properties:
+        model: {type: string}
+      required: [model]
+    TestPlanningResult:
+      type: object
+      properties:
+        connectionId: {type: string}
+        model: {type: string}
+        origin: {type: string}
+        api: {type: string}
+        ok: {type: boolean}
+        sent: {type: boolean}
+        detail: {type: string}
+        reportedModel: {type: string}
+        packages: {type: number}
+        durationMs: {type: number}
+        at: {type: string}
+      required: [connectionId, model, origin, api, ok, sent, detail, durationMs, at]
     ScopedDefaults:
       type: object
       properties:
@@ -9367,6 +10020,8 @@ components:
           type: array
           items: {$ref: '#/components/schemas/SkillProfileEntry'}
         executionProfile: {type: string}
+        plannerRoute: {$ref: '#/components/schemas/PlannerRoute'}
+        approvalTimeoutMinutes: {type: number}
     ScopedSettingsRecord:
       type: object
       properties:
@@ -9382,6 +10037,8 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/SettingLock'}
             skillProfile: {$ref: '#/components/schemas/SettingLock'}
             executionProfile: {$ref: '#/components/schemas/SettingLock'}
+            plannerRoute: {$ref: '#/components/schemas/SettingLock'}
+            approvalTimeoutMinutes: {$ref: '#/components/schemas/SettingLock'}
         revision: {type: number}
         updatedAt: {type: string}
         updatedBy: {type: string}
@@ -9401,6 +10058,8 @@ components:
             harnessIntegrations: {$ref: '#/components/schemas/SettingLock'}
             skillProfile: {$ref: '#/components/schemas/SettingLock'}
             executionProfile: {$ref: '#/components/schemas/SettingLock'}
+            plannerRoute: {$ref: '#/components/schemas/SettingLock'}
+            approvalTimeoutMinutes: {$ref: '#/components/schemas/SettingLock'}
         revision: {type: number}
         updatedAt: {type: string}
         updatedBy: {type: string}
@@ -10098,6 +10757,10 @@ components:
                       properties:
                         prompt: {type: string}
                         task: {type: string}
+                    toolArguments:
+                      type: object
+                      description: The arguments the fixture agent sends to each Studio tool it calls, by tool name. A tool not listed gets an empty object.
+                      additionalProperties: {type: object}
               required: [preferredHarness, fallbackHarnesses, maxAttempts, timeoutMinutes]
             delivery:
               type: object
