@@ -195,7 +195,7 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
       if (!runnerId || !why) continue;
       flagged.add(runnerId);
       const title = packages.find((p) => p.id === ex.workPackageId)?.title ?? ex.workPackageId;
-      attention.push({ ...item("runner-unavailable", `${title} ${ex.state === "Requested" ? "is queued for" : "was running on"} runner ${runnerId}, which ${why}`, "run",
+      attention.push({ ...item("runner-unavailable", `${title} ${ex.state === "Requested" ? "is queued for" : ex.state === "Provisioning" ? "was starting on" : "was running on"} runner ${runnerId}, which ${why}`, "run",
         { packageId: ex.workPackageId, executionId: ex.executionId }), runnerId });
     }
     // steps not started yet, pinned to the runner the plan was approved for: the place to act is that runner

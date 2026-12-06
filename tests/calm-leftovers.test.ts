@@ -117,6 +117,8 @@ test("a runner going away under a queued or running attempt links to that exact 
       executions: [exec("E1", "WP-01", "Running", { placement: { runnerId: "b" } })] }).summary();
     assert.equal(t.attention.find(a => a.kind === "runner-unavailable")?.text, `Step WP-01 was running on runner b, which ${why}`);
   }
+  const starting = make({ states: { "WP-01": "Provisioning" }, runners: [], executions: [exec("E1", "WP-01", "Provisioning", { placement: { runnerId: "b" } })] }).summary();
+  assert.equal(starting.attention.find(a => a.kind === "runner-unavailable")?.text, "Step WP-01 was starting on runner b, which is no longer registered");
   const healthy = make({ states: { "WP-01": "Running" }, runners: [{ runnerId: "b", status: "busy" }], executions: [exec("E1", "WP-01", "Running", { placement: { runnerId: "b" } })] }).summary();
   assert.equal(healthy.attention.length, 0, "a busy runner still runs what it holds");
   assert.equal(make({ states: { "WP-01": "Failed" }, runners, executions: [exec("E1", "WP-01", "Failed", { placement: { runnerId: "builder-07" } })] }).summary()
