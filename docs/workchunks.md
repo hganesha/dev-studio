@@ -94,6 +94,8 @@ Both chunks touch `packages/contracts/index.ts` and `packages/workflow-runtime/e
 
 ## 5. Wave 2, after the merge
 
+Superseded by [wave2-workchunks.md](wave2-workchunks.md), planned after wave 1 merged. The table below is the first sketch.
+
 | Likely owner | Work |
 | --- | --- |
 | Codex | MCP Phases 1–2: the `devstudio-mcp` broker and stdio server, Claude `--mcp-config` with strict isolation, then the Docker and pull-runner relay. ACP Phase 2 on OpenCode after upgrading its seed past `1.0.190`. |
