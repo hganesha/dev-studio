@@ -100,8 +100,8 @@ Lessons from wave 1 are folded in.
 | Likely owner | Work |
 | --- | --- |
 | Either | **The subtask scheduler**: `parentExecutionId`, snapshot, budget and child evidence. Then skills Stage D (read-only subtask through a Studio API, then the MCP tool), ACP Phase 6b, MCP Phase 4 delegation and GitHub Phase 4 (diagnose and repair with another harness). |
-| Codex | MCP Phase 2 (Docker bridge, pull-runner relay, Codex and OpenCode attachment). ACP Phase 3 or the Claude Agent SDK host (decision in §6). ACP Phase 4 (Pi). |
-| Claude Code | GitHub Phase 5 (governed merge and queue) with Calm Slice 5. MCP Phase 3 connections in Settings → Connections. Runtime Phase 3 (direct API planning on B2's connections). Calm Slice 3 child tree. |
+| Codex | MCP Phase 2 (Docker bridge, pull-runner relay, Codex and OpenCode attachment). ACP Phase 3 or the Claude Agent SDK host (decision in §6). ACP Phase 4 (Pi). Brief: [workchunk-w3a-relay-and-acp.md](workchunk-w3a-relay-and-acp.md). |
+| Claude Code | GitHub Phase 5 (governed merge and queue) with Calm Slice 5. MCP Phase 3 connections in Settings → Connections. Runtime Phase 3 (direct API planning on B2's connections). Calm Slice 3 child tree. Brief: [workchunk-w3b-merge-requests-planning.md](workchunk-w3b-merge-requests-planning.md). |
 
 ## 6. Operator track
 
