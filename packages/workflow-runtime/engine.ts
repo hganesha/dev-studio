@@ -28,6 +28,7 @@ import { scanRepository } from "../repository-intelligence/scanner.ts";
 import { compileContext } from "../context-compiler/compile.ts";
 import { renderDispatchBrief, type PromptResolver, type RetryNoteInput } from "../prompts/index.ts";
 import type { ModelTierTable } from "../contracts/index.ts"; // wave1-B
+import type { HarnessSettings, SettingScope, SteeringMode } from "../contracts/index.ts"; // wave2-B3
 import { validateScope, verifyAcceptance } from "../verification-engine/verify.ts";
 import { capturePreview } from "../verification-engine/preview.ts";
 import type { VerifyContext } from "../verification-engine/workflows.ts";
@@ -52,6 +53,8 @@ export interface EngineDeps {
   // wave1-B: the tier table a task inherits from its repository, project and Studio workspace (apps/control-plane/src/scope.ts)
   scopedTiers?: (initiativeId: string) => { table: ModelTierTable; locked?: boolean;
     sourceOf(harness: HarnessId, level: ComplexityLevel): { source: "repository" | "project" | "workspace"; id: string } | undefined } | undefined;
+  // wave2-B3: a task's effective `harnessIntegrations` entry for one harness, over the YAML seed, and the scope that chose it
+  harnessIntegrations?: (initiativeId: string, harness: HarnessId) => { settings: HarnessSettings; source: SettingScope; sourceId?: string } | undefined;
 }
 
 /**
@@ -458,8 +461,15 @@ export class WorkflowEngine {
     // wave1-A: freeze the actual version and rendered context before the worker accepts the job.
     const probes = remote ? await remote.probeIntegrations(runtime, ex.harness) :
       await probeHarnessIntegrations(this.d.harnesses, ex.harness, runtime);
-    const settings = this.d.factory.registry.get("harness." + ex.harness)?.spec.harnessSettings;
-    const { descriptor, integration, available } = selectIntegration(ex.harness, settings, probes, digestOf(bundle));
+    // wave2-B3: the task's effective harnessIntegrations entry (its scopes over the YAML seed) stands in for the YAML settings,
+    // and the attempt records which scope chose it. A choice that cannot resolve fails here, before any model turn.
+    const scopedIntegration = this.d.harnessIntegrations?.(ex.initiativeId, ex.harness);
+    const settings = scopedIntegration?.settings ?? this.d.factory.registry.get("harness." + ex.harness)?.spec.harnessSettings;
+    if (scopedIntegration) this.d.store.mutate(() => { ex.integrationSetting = { source: scopedIntegration.source, ...(scopedIntegration.sourceId && { sourceId: scopedIntegration.sourceId }) }; });
+    let selected: ReturnType<typeof selectIntegration>;
+    try { selected = selectIntegration(ex.harness, settings, probes, digestOf(bundle)); }
+    catch (error) { throw new Error(`integration preflight failed for ${ex.harness}: ${error instanceof Error ? error.message : String(error)}`); }
+    const { descriptor, integration, available } = selected;
     this.d.store.mutate(() => { ex.integration = integration; });
     if (!available) throw new Error(`integration preflight failed for ${integration.id}: ${integration.reason}`);
     // wave1-B3: skills were resolved and staged for the predicted integration; re-check against the negotiated one
@@ -762,7 +772,7 @@ export class WorkflowEngine {
 
   // ───────── steering / cancel / resume / expansion ─────────
   // wave1-A: an ACP interruption waits for the open turn before sending the steering prompt.
-  async steer(executionId: string, instruction: string, by = "studio-user", interrupt = false) {
+  async steer(executionId: string, instruction: string, by = "studio-user", interrupt = false, mode?: SteeringMode /* wave2-B3 */) {
     const ex = this.d.store.state.executions[executionId];
     const live = this.live.get(executionId);
     if (!ex || !["Running", "Interrupted", "Failed"].includes(ex.state)) throw new Error("execution does not accept steering in its current state");
@@ -773,12 +783,15 @@ export class WorkflowEngine {
       else await live.harness.steer(live.session!, instruction, interrupt);
     }
     const delivery = canSteer ? "live" : "next-attempt";
+    // wave2-B3: the steering choice is recorded on the attempt with who made it (the route passes the chosen mode)
+    const chosen: SteeringMode = mode ?? (interrupt ? "interrupt" : canSteer ? "now" : "next-attempt");
     this.d.store.mutate(() => {
       ex.steering.push(instruction);
       if (!canSteer) (ex.queuedSteering ??= []).push(instruction);
+      (ex.steeringChoices ??= []).push({ mode: chosen, instruction, by, at: nowIso(), delivery }); // wave2-B3
     });
-    this.emit("agent.steering.submitted", ex, { instruction, delivery }, { actor: { type: "human", identity: by } });
-    return { ok: true, delivery };
+    this.emit("agent.steering.submitted", ex, { instruction, delivery, mode: chosen }, { actor: { type: "human", identity: by } });
+    return { ok: true, delivery, mode: chosen };
   }
   pendingInteractions(executionId: string): AgentInteraction[] {
     const live = this.live.get(executionId);

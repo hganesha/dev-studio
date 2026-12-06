@@ -437,6 +437,70 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await call("PUT", "/scopes/workspace/default/settings", { revision: locked.revision, clear: ["rkp"], unlock: ["rkp"] });
   });
 
+  // wave 2, B3: a project chooses ACP for the fixture on Settings → Agents, and its run offers only ACP's steering choices
+  await t.test("agents: a project's integration choice is checked before it runs, and the run view steers an ACP run", async () => {
+    await call("POST", "/projects", { id: "acp-run", name: "ACP project", repositoryIds: [ini.repositoryIds[0]] });
+    await page.goto(`${base}/#/settings/agents`);
+    const section = page.getByRole("region", { name: "How each agent connects" });
+    await see(section.getByRole("heading", { name: "How each agent connects" }));
+    await see(section.getByText("ACP verified", { exact: true }));
+    // each runner's probes, with when they ran
+    const probes = section.locator(".card", { hasText: "What each runner found" });
+    await see(probes.getByText("fixture.acp", { exact: true }));
+    await section.getByLabel("Set integrations for").selectOption("project:acp-run");
+    // an unverified protocol says why before anyone runs a task
+    await section.getByLabel("Claude Code integration").selectOption("auto");
+    await section.getByLabel("Claude Code protocol").selectOption("acp");
+    await see(section.getByRole("status", { name: "Preflight for Claude Code" }).getByText(/ACP is not verified for claude/).first());
+    await section.getByLabel("Claude Code integration").selectOption("__inherit");
+    await section.getByLabel("Test fixture integration").selectOption("auto");
+    await section.getByLabel("Test fixture protocol").selectOption("acp");
+    await see(section.getByRole("status", { name: "Preflight for Test fixture" }).getByText(/Uses fixture\.acp/).first());
+    await section.evaluate((el: HTMLElement) => el.scrollIntoView({ block: "start" }));
+    await shot("b3-agent-integrations");
+    await section.getByRole("button", { name: "Save" }).click();
+    await page.waitForFunction(async () => (await (await fetch("/api/scopes/project/acp-run/settings")).json()).revision === 1, undefined, { timeout: 15_000 });
+    const saved = await (await fetch(`${base}/api/scopes/project/acp-run/settings`)).json() as any;
+    assert.deepEqual(saved.defaults.harnessIntegrations, { fixture: { integration: "auto", protocol: "acp" } });
+
+    // a task in that project runs over ACP; the run view offers the next turn or an interruption, nothing else
+    const task = await studio.createInitiative("Steer an ACP run", "Write notes.txt", [ini.repositoryIds[0]], "feature", { test: "true" }, undefined, undefined, undefined, undefined, "acp-run");
+    const plan = await studio.planInitiative(task.id);
+    const wp = plan.packages[0];
+    wp.spec.scope = { writable: ["notes.txt"], protected: [] };
+    wp.spec.execution = { ...wp.spec.execution, preferredHarness: "fixture", fallbackHarnesses: [], maxAttempts: 1, fixture: { stepDelayMs: 5, hangSeconds: 20 } };
+    studio.approvePlan(plan.id);
+    const ex = await studio.engine.dispatch(plan.id, wp.metadata.id, { harness: "fixture" });
+    await page.goto(`${base}/#/work/${task.id}/run?ex=${ex.executionId}`);
+    const steering = page.getByRole("group", { name: "How to send it" });
+    await see(steering.getByRole("button", { name: "Interrupt and steer" }), 30_000);
+    assert.equal(ex.integration?.id, "fixture.acp");
+    await see(steering.getByRole("button", { name: "Queue for the next turn" }));
+    assert.equal(await steering.getByRole("button", { name: "Send now" }).count(), 0, "ACP cannot add to an open turn");
+    assert.equal(await steering.getByRole("button", { name: "Queue for the next attempt" }).count(), 0);
+    await page.getByLabel("Tell the agent something").fill("Stop waiting and wrap up");
+    await shot("b3-acp-steering");
+    await steering.getByRole("button", { name: "Interrupt and steer" }).click();
+    await see(page.getByRole("list", { name: "Instructions given" }).getByText(/Interrupt and steer · by studio-user/));
+    const deadline = Date.now() + 20_000;
+    while (!studio.ledger.query({ executionId: ex.executionId }).some(e => JSON.stringify(e.payload).includes("received steering: Stop waiting and wrap up"))) {
+      assert.ok(Date.now() < deadline, "the ACP agent received the instruction after its turn was interrupted");
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.deepEqual(studio.store.state.executions[ex.executionId].steeringChoices?.map(c => [c.mode, c.by, c.delivery]), [["interrupt", "studio-user", "live"]]);
+
+    // a headless CLI attempt only queues for the next attempt
+    studio.store.mutate(s => {
+      s.executions["EX-CLI"] = { executionId: "EX-CLI", attempt: 1, workPackageId: wp.metadata.id, planId: plan.id, initiativeId: task.id, harness: "claude", state: "Running",
+        integration: { id: "claude.cli", requested: "auto", reason: "Default CLI integration" }, idempotencyKey: "EX-CLI", startedAt: new Date().toISOString(), steering: [] };
+    });
+    await page.goto(`${base}/#/work/${task.id}/run?ex=EX-CLI`);
+    await see(steering.getByRole("button", { name: "Queue for the next attempt" }));
+    assert.equal(await steering.getByRole("button").count(), 1, "a CLI offers one choice");
+    await see(page.getByText(/claude\.cli cannot take instructions while it runs/));
+    studio.store.mutate(s => { s.executions["EX-CLI"].state = "Cancelled"; s.executions["EX-CLI"].endedAt = new Date().toISOString(); s.initiatives[task.id].status = "cancelled"; });
+  });
+
   // a second task left at the plan stage, so the primary button is on screen for the layout checks
   const second = await (await fetch(`${base}/api/initiatives`, { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ title: "Second task with a rather long title to make sure it wraps instead of overflowing", objective: "Another change", repositoryIds: ini.repositoryIds, workflow: "demo", checks: {} }) })).json() as any;

@@ -357,7 +357,9 @@ export const DEFAULT_STUDIO_WORKSPACE_ID = "default";
 export const DEFAULT_PROJECT_ID = "default";
 
 /** The settings that resolve through scopes, most specific first: task → repository → project → workspace → installation → seed. */
-export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose"] as const;
+export const SCOPED_SETTING_KEYS = ["planningVariant", "briefVariant", "modelTiers", "rkp", "decompose",
+  "harnessIntegrations", // wave2-B3
+] as const;
 export type ScopedSettingKey = typeof SCOPED_SETTING_KEYS[number];
 /** Defaults a scope sets. A key left out inherits from the next broader scope; `rkp: null` means "do not study the code". */
 export interface ScopedDefaults {
@@ -368,7 +370,12 @@ export interface ScopedDefaults {
   modelTiers?: ModelTierTable;
   rkp?: RkpOptions | null;
   decompose?: boolean;
+  // wave2-B3: each harness's integration and protocol (docs/wave2-workchunks.md §3). The YAML `harnessSettings` is the seed;
+  // a scope that names a harness replaces the broader scope's choice for that harness.
+  harnessIntegrations?: HarnessIntegrationSettings;
 }
+// wave2-B3
+export type HarnessIntegrationSettings = Partial<Record<HarnessId, { integration?: "auto" | HarnessIntegrationId; protocol?: "cli" | "acp" | "auto" }>>;
 export type SettingScope = "task" | "repository" | "project" | "workspace" | "installation" | "seed";
 /** A broader scope's policy: the key takes that scope's value and narrower scopes (and tasks) cannot change it. */
 export interface SettingLock { reason: string; by: string; at: string }
@@ -514,6 +521,11 @@ export interface HarnessSettings {
   integration: "auto" | HarnessIntegrationId;
   protocol: "cli" | "acp" | "auto";
 }
+// wave2-B3: how an instruction reaches a running agent. `now` joins the open turn (Codex App Server `turn/steer`),
+// `next-turn` is the next prompt of the same session (ACP), `interrupt` stops the open turn and prompts with it (ACP), and
+// `next-attempt` waits for a new attempt's brief (headless CLIs, or an attempt that is not running).
+export type SteeringMode = "now" | "next-turn" | "interrupt" | "next-attempt";
+export interface SteeringChoice { mode: SteeringMode; instruction: string; by: string; at: string; delivery: "live" | "next-attempt" }
 
 export interface LaunchDescriptor {
   readonly v: 1;
@@ -1059,6 +1071,9 @@ export interface ExecutionAttempt {
     upstream?: { repository: string; title: string; changedFiles: string[]; package?: { name: string; version: string; registry: string } } }[];
   steering: string[];
   queuedSteering?: string[];
+  // wave2-B3: the scope that chose this attempt's integration setting, and each steering choice with who made it
+  integrationSetting?: { source: SettingScope; sourceId?: string };
+  steeringChoices?: SteeringChoice[];
   dispatchOptions?: { runnerId?: string; approvals?: string[]; network?: string; tier?: ComplexityLevel;
     /** the task-brief variant chosen in the Dispatch options (docs/prompt-plan.md §4.5), and the revision it named then */
     briefVariant?: string; briefRevision?: number };

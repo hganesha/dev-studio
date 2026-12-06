@@ -10,6 +10,8 @@ import { effectiveTierTable, validateTierLayer } from "../../../packages/plannin
 import { validateRkpOptions } from "../../../packages/repository-intelligence/rkp.ts";
 import { newId, nowIso } from "../../../packages/common/canonical.ts";
 import { canSee, GLOBAL_SCOPE, type Identity, type ScopePair } from "./access.ts";
+import { harnessSettingsOf, resolveHarnessIntegrations, validateHarnessIntegrations, type HarnessIntegrationsSetting } from "./harness-integrations.ts"; // wave2-B3
+import type { HarnessIntegrationSettings } from "../../../packages/contracts/index.ts"; // wave2-B3
 
 /**
  * Studio workspaces, projects and scoped settings (wave 1, track B2; docs/calm-ui-alignment-plan.md "Scope, persistence,
@@ -52,7 +54,9 @@ function mergeTiers(layers: (ModelTierTable | undefined)[]): ModelTierTable {
   return out;
 }
 
-export function createScopeService(d: { store: OperationalStore; ledger: EventLedger; prompts: PromptStore }) {
+export function createScopeService(d: { store: OperationalStore; ledger: EventLedger; prompts: PromptStore;
+    /** wave2-B3: the YAML `harnessSettings` of each harness, the seed of `harnessIntegrations` */
+    harnessSeed?: () => HarnessIntegrationSettings }) {
   const S = () => d.store.state;
 
   // ───────── records ─────────
@@ -203,6 +207,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       if (found) { from = i; lock = { ...found, scope: all[i].scope, scopeId: all[i].id }; break; }
     }
     const usable = all.slice(from);
+    if (key === "harnessIntegrations") return resolveHarnessIntegrations(usable, lock, d.harnessSeed?.() ?? {}); // wave2-B3
     if (key === "modelTiers") {
       const contributing = usable.filter(l => l.scope !== "seed" && l.defaults.modelTiers && Object.keys(l.defaults.modelTiers).length);
       const top = contributing[0] ?? usable.at(-1)!;
@@ -269,6 +274,16 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
     };
   }
 
+  // wave2-B3: what `selectIntegration` receives for one harness of a task (or, with "installation", for the installation
+  // alone): the most specific scope's entry over the YAML seed, and the scope that chose it.
+  function harnessSettingsFor(target: ScopeTarget | "installation", harness: HarnessId) {
+    if (target !== "installation" && "initiativeId" in target && !S().initiatives[target.initiativeId]) return undefined;
+    const all = target === "installation" ? layers({ studioWorkspaceId: DEFAULT_STUDIO_WORKSPACE_ID }).layers.filter(l => l.scope === "installation" || l.scope === "seed")
+      : layers(target).layers;
+    const seed = d.harnessSeed?.() ?? {};
+    return harnessSettingsOf(resolveKey("harnessIntegrations", all) as HarnessIntegrationsSetting, harness, seed);
+  }
+
   // ───────── writes ─────────
   function record(scope: SettableScope, id: string): ScopedSettingsRecord {
     if (scope === "installation") return { ...installation(), defaults: installationDefaults() };
@@ -296,6 +311,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
       case "modelTiers": try { return validateTierLayer(raw); } catch (e: any) { throw new ScopeError(e.message, 400); }
       case "rkp": try { return raw === null ? null : validateRkpOptions(raw) ?? null; } catch (e: any) { throw new ScopeError(e.message, 400); }
       case "decompose": if (typeof raw !== "boolean") throw new ScopeError("decompose is true or false", 400); return raw;
+      case "harnessIntegrations": try { return validateHarnessIntegrations(raw); } catch (e: any) { throw new ScopeError(e.message, 400); } // wave2-B3
     }
   }
   /** The locks of every scope broader than `scope` for this record, by key. */
@@ -419,6 +435,7 @@ export function createScopeService(d: { store: OperationalStore; ledger: EventLe
   return {
     projectIdOf, workspaceOfTask, listProjects, project, workspace, createWorkspace, createProject, updateProject, deleteProject, adoptRepository, projectForTask,
     effective, value, assertTaskChoice, tierTableFor, readScope, writeScope, touchInstallation,
+    harnessSettingsFor, // wave2-B3
     scopesOf: { initiative: ofInitiative, repository: ofRepository, plan: ofPlan, execution: ofExecution, environment: ofEnvironment, batch: ofBatch,
       delivery: ofDelivery, project: pairOfProject, workspace: ofWorkspace, event: ofEvent, artifact: ofArtifact },
     eventVisible,

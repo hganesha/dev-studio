@@ -48,6 +48,7 @@ import { tokenVariable } from "../../../packages/integration-engine/registry.ts"
 import { createEnvironmentService } from "./environments.ts";
 import { environmentFor } from "../../../packages/environment-factory/run-environments.ts";
 import { createScopeService } from "./scope.ts";
+import { HARNESS_IDS } from "./harness-integrations.ts"; // wave2-B3
 import { canSee, type Identity } from "./access.ts";
 
 export type Platform = Awaited<ReturnType<typeof createPlatform>>;
@@ -76,7 +77,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   // environment and runner secrets (item 7.4): encrypted in their own file, under a key kept outside the data directory
   const secrets = new SecretStore(dataDir, opts.secretsKeyFile ?? defaultSecretsKeyFile(), opts.secretKinds, opts.secretsKey);
   // Studio workspaces, projects and scoped settings (wave 1, B2)
-  const scope = createScopeService({ store, ledger, prompts });
+  const scope = createScopeService({ store, ledger, prompts,
+    harnessSeed: () => Object.fromEntries(HARNESS_IDS.flatMap(id => { const seed = registry.get("harness." + id)?.spec.harnessSettings; return seed ? [[id, seed]] : []; })) }); // wave2-B3
   const policy = loadPolicy("default");
   const harnesses = createHarnessRegistry();
   const docker = new DockerRuntimeAdapter(artifacts);
@@ -151,7 +153,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const decomposer = new ModelSupervisor(supervisor, opts.planProposer ?? new HarnessPlanProposer(), { prompts, artifacts });
   const verifyTree = createTreeVerifier(runtimes, id => localIds.has(id), registry);
   const engine = new WorkflowEngine({ verifyTree, store, ledger, artifacts, factory, leases, workspaces, harnesses, runtimes, supervisor, runnerInventory, localRunnerId: () => local.runnerId, isLocalRunner: id => localIds.has(id), prompts,
-    scopedTiers: id => scope.tierTableFor(id) });
+    scopedTiers: id => scope.tierTableFor(id),
+    harnessIntegrations: (id, harness) => scope.harnessSettingsFor({ initiativeId: id }, harness) }); // wave2-B3
   const personal = new PersonalGitHub();
   const githubSelection = () => {
     const account = store.state.settings?.personalGitHubAccount;
@@ -195,7 +198,8 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
       const base = harnesses[id];
       const caps = await base.discover(force);
       try {
-        const { available, integration } = integrationChoice(id, registry.get("harness." + id)?.spec.harnessSettings, probes);
+        // wave2-B3: the installation's harnessIntegrations choice over the YAML seed
+        const { available, integration } = integrationChoice(id, scope.harnessSettingsFor("installation", id)?.settings ?? registry.get("harness." + id)?.spec.harnessSettings, probes);
         const active = available && caps.integration.active !== integration.id ? resolveHarnessAdapter(harnesses, id, integration.id) : base;
         const selected = active === base ? caps : await active.discover(force);
         out[id] = available ? { ...selected, auth: active.authStatus() } : {
