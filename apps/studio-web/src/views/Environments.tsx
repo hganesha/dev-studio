@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
 import { ago, Badge, Btn, Card, Disclosure, Empty, ErrorBox, Field, Loading, Page, plural } from "../ui";
+import { environmentEligibility, runnerEligibility, smallestWorkload, type EligibilityVerdict, type RunnerDetail } from "../runnerReadiness";
+import { EligibilityBadge } from "../Eligibility";
 
 type Level = "low" | "medium" | "high";
 type Choice = { model?: string; effort?: string };
@@ -24,6 +26,8 @@ const RUNTIME_WORDS: Record<string, string> = { native: "this machine's processe
  */
 export function Environments() {
   const [view, error, load] = useApi<View>("/settings/environments");
+  // wave2-B5: the scheduler's inventory (capacity, leases, job channel, declared members) decides each place's eligibility word
+  const [inventory] = useApi<{ runners: RunnerDetail[]; profiles?: Record<string, { cpu: number; memoryGB: number }> }>("/runners", { poll: 8000 });
   if (error) return <ErrorBox error={error} />;
   if (!view) return <Loading />;
   return (
@@ -35,14 +39,17 @@ export function Environments() {
           <p style={{ margin: "8px 0 0" }}><b>Model and effort:</b> a value pinned on the step, else the runner's defaults, else the environment's defaults,
             else the table under Model tiers. The step's tier (low, medium, high) always comes from the plan.</p>
         </Card>
-        <EnvironmentList view={view} reload={load} />
-        <RunnerList view={view} reload={load} />
+        <EnvironmentList view={view} reload={load} inventory={inventory} />
+        <RunnerList view={view} reload={load} inventory={inventory} />
       </div>
     </Page>
   );
 }
 
-function EnvironmentList({ view, reload }: { view: View; reload: () => void }) {
+type Inventory = { runners: RunnerDetail[]; profiles?: Record<string, { cpu: number; memoryGB: number }> } | null | undefined;
+const LOCAL = (view: View) => new Set(view.runners.filter(r => r.local).map(r => r.runnerId));
+
+function EnvironmentList({ view, reload, inventory }: { view: View; reload: () => void; inventory: Inventory }) {
   const [draft, setDraft] = useState({ id: "", name: "", runtime: "remote", pool: "" });
   const { busy, run } = useAction();
   const add = () => run("Add environment", () => api(`/settings/environments/${encodeURIComponent(draft.id.trim())}`,
@@ -52,6 +59,7 @@ function EnvironmentList({ view, reload }: { view: View; reload: () => void }) {
       {!view.environments.length && <Empty>No environments yet. Without one, steps use the runner's settings and the server's own credentials.</Empty>}
       <div className="stack">{view.environments.map(env => <Owner key={env.id} kind="environments" id={env.id} view={view} reload={reload}
         title={<><b>{env.name}</b> <span className="dim mono">{env.id}</span></>}
+        verdict={inventory ? environmentEligibility(env, inventory.runners.map(r => ({ ...r, local: LOCAL(view).has(r.runnerId) })), smallestWorkload(inventory.profiles)) : undefined}
         detail={`Steps on ${RUNTIME_WORDS[env.runtime] ?? env.runtime}${env.pool ? ` in the runner pool ${env.pool}` : ""}`}
         secrets={env.secrets} tiers={env.modelTiers}
         saveTiers={table => api(`/settings/environments/${env.id}`, { name: env.name, runtime: env.runtime, pool: env.pool, modelTiers: table }, "PUT")}
@@ -70,12 +78,13 @@ function EnvironmentList({ view, reload }: { view: View; reload: () => void }) {
   );
 }
 
-function RunnerList({ view, reload }: { view: View; reload: () => void }) {
+function RunnerList({ view, reload, inventory }: { view: View; reload: () => void; inventory: Inventory }) {
   return (
     <Card title="Runners" extra={<span className="dim">{plural(view.runners.length, "connected runner")}</span>}>
       {!view.runners.length && <Empty>No runners are connected.</Empty>}
       <div className="stack">{view.runners.map(r => <Owner key={r.runnerId} kind="runners" id={r.runnerId} view={view} reload={reload}
-        title={<><b className="mono">{r.runnerId}</b> <Badge>{r.status}</Badge></>}
+        title={<b className="mono">{r.runnerId}</b>}
+        verdict={(() => { const live = inventory?.runners.find(x => x.runnerId === r.runnerId); return live && runnerEligibility(live, smallestWorkload(inventory?.profiles)); })()}
         detail={`${r.local ? "This machine" : `Pool ${r.poolId}`} · runs ${r.runtimes.join(", ")}${r.lastHeartbeat ? ` · seen ${ago(r.lastHeartbeat)}` : ""}`}
         secrets={r.secrets} tiers={r.modelTiers}
         saveTiers={table => api(`/settings/runners/${encodeURIComponent(r.runnerId)}/model-tiers`, { table }, "PUT")}
@@ -85,8 +94,8 @@ function RunnerList({ view, reload }: { view: View; reload: () => void }) {
   );
 }
 
-function Owner({ kind, id, title, detail, secrets, tiers, view, reload, saveTiers, remove }: {
-  kind: "environments" | "runners"; id: string; title: React.ReactNode; detail: string; secrets: SecretState[]; tiers: TierTable; view: View; reload: () => void;
+function Owner({ kind, id, title, verdict, detail, secrets, tiers, view, reload, saveTiers, remove }: {
+  kind: "environments" | "runners"; id: string; title: React.ReactNode; verdict?: EligibilityVerdict; detail: string; secrets: SecretState[]; tiers: TierTable; view: View; reload: () => void;
   saveTiers: (table: TierTable) => Promise<unknown>; remove?: { label: string; confirm: string; call: () => Promise<unknown> };
 }) {
   const { busy, run } = useAction();
@@ -95,7 +104,8 @@ function Owner({ kind, id, title, detail, secrets, tiers, view, reload, saveTier
   return (
     <div className="owner-block" style={{ borderTop: "1px solid var(--line, #e5e5e5)", paddingTop: 12 }}>
       <div className="row gap wrap" style={{ justifyContent: "space-between" }}>
-        <div>{title}<div className="dim">{detail}</div></div>
+        <div>{title}{verdict && <> <EligibilityBadge verdict={verdict} /></>}<div className="dim">{detail}</div>
+          {verdict && <div className="dim">{verdict.reason}</div>}</div>
         <span className="dim">{plural(setCount, "secret")} set · {tierCount ? plural(tierCount, "tier default") : "no tier defaults"}</span>
       </div>
       <div className="stack" style={{ gap: 6, marginTop: 10 }}>

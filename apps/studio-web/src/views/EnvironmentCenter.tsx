@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useAction, useApi } from "../hooks";
-import { previewReadiness, type RunnerLike } from "../runnerReadiness";
+import { previewEligibility, type RunnerDetail } from "../runnerReadiness";
 import { approxDuration, Badge, Btn, Card, Copy, Disclosure, Empty, Field, KV, Page, plural, Segmented, short, Table, Tabs, Verdict } from "../ui";
 
 type Preset = { id: string; label: string; hint: string; capabilities: string[]; skills: string[]; scope: string[]; wpType?: string };
@@ -32,7 +32,7 @@ const LAYERS: { id: string; label: string; match: (n: any) => boolean }[] = [
 export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (to: string) => void }) {
   const [repos] = useApi<any[]>("/repositories");
   const [envs, , reloadEnvs] = useApi<any[]>("/environments", { poll: 5000 });
-  const [inventory] = useApi<{ runners: RunnerLike[] }>("/runners", { poll: 8000 });
+  const [inventory] = useApi<{ runners: RunnerDetail[] }>("/runners", { poll: 8000 });
   const [repoId, setRepoId] = useState<string>(q.repo ?? "");
   const [preset, setPreset] = useState<string>(q.wp ? "wp" : "react-java");
   const [harness, setHarness] = useState("codex");
@@ -54,7 +54,9 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
   }), [repoId, harness, isolation, network, approvals, preset, extraCaps, q.plan, q.wp, p]);
 
   const compile = () => run("Compile environment", () => api("/environments/compile", body), setResult);
-  useEffect(() => { if (repoId) void api("/environments/compile", body).then(setResult).catch(() => setResult(null)); }, [body, repoId]);
+  // wave2-B5: the planner's capacity and status reasons go stale when a runner changes, so a change in the inventory recompiles too
+  const runnerState = (inventory?.runners ?? []).map(r => `${r.runnerId}:${r.status}:${r.executionUnavailable ?? ""}:${r.reserved?.cpu ?? 0}:${r.reserved?.memoryGB ?? 0}`).join("|");
+  useEffect(() => { if (repoId) void api("/environments/compile", body).then(setResult).catch(() => setResult(null)); }, [body, repoId, runnerState]);
 
   const nodes = result?.graph?.nodes ?? [];
   const pp = result?.physicalPlan, lp = result?.logicalPlan;
@@ -64,8 +66,12 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
   const harnessName = HARNESSES.find((h) => h.id === harness)?.label ?? harness;
   const pending: any[] = result?.graph?.pendingApprovals ?? [];
   const ready = result?.status === "compiled" && !!pp;
-  // the preview may pick a declared pool member: that compiles, but only a live registration can run it now
-  const runnable = previewReadiness(pp?.runnerId, inventory?.runners);
+  // wave2-B5: the preview may pick a declared pool member: that compiles, but only a live registration can run it now. Judge every
+  // candidate the way dispatch would and say which of the four it is.
+  const eligible = previewEligibility(result, inventory?.runners ?? []);
+  const where = eligible.runnerId && eligible.state !== "needs-setup" ? pp?.candidates.find((c: any) => c.runnerId === eligible.runnerId) : undefined;
+  const runsOn = where ? `${RUNTIME_NAME[where.runtime] ?? where.runtime}${where.runnerId !== pp?.runnerId ? ` (${where.runnerId})` : ""}` : pp && (RUNTIME_NAME[pp.runtime] ?? pp.runtime);
+  const runnerLink = eligible.runnerId && <a href={`#/runners?runner=${encodeURIComponent(eligible.runnerId)}`}>Open {eligible.runnerId} in Runner Center</a>;
   const profileLabel = preset === "wp" ? `${q.wp} from the plan` : p?.label ?? preset;
 
   return (
@@ -100,11 +106,13 @@ export function EnvironmentCenter({ q, go }: { q: Record<string, string>; go: (t
               {pending.map((a: any) => <label key={a.capability} className="chk"><input type="checkbox" checked={approvals.includes(a.capability)} onChange={(e) => setApprovals(e.target.checked ? [...approvals, a.capability] : approvals.filter((x) => x !== a.capability))} /><span className="mono">{a.capability}</span> <span className="dim">{a.reason ?? a.classification}</span></label>)}
             </div>}
             {ready && !inventory ? <Verdict tone="neutral"><b>Compiled.</b> Checking whether a connected runner can take it now…</Verdict>
-              : ready && !runnable.ready ? <Verdict tone="neutral"><b>Preview only.</b> It compiles, and {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {RUNTIME_NAME[pp.runtime] ?? pp.runtime}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory. Nothing can run there now. {runnable.reason} <a href="#/runners">Connect a runner</a></Verdict>
-              : ready ? <Verdict tone="done"><b>Ready.</b> {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {RUNTIME_NAME[pp.runtime] ?? pp.runtime}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory, {pp.resources.diskGB} GB disk. Setting it up takes {approxDuration(pp.estimatedProvisioningSeconds)}.</Verdict>
-              : <Verdict tone="attention"><b>Blocked.</b> {result.status === "compiled" ? "No runner can run this environment." : "This environment can't be built as configured."}
-                {result.blockedReasons?.length > 0 && <ul className="limits" style={{ fontSize: 14, color: "var(--text)" }}>{result.blockedReasons.map((r: string) => <li key={r}>{r}</li>)}</ul>}</Verdict>}
-            <div className="muted" style={{ fontSize: 14 }}>{nodes.length} components from {plural(result.requirements.length, "requirement")}. {pp ? <>It would run on <span className="mono">{pp.runnerId}</span>. </> : null}Nothing has been provisioned.</div>
+              : eligible.state === "can-run" ? <Verdict tone="done"><b>Can run now.</b> {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {runsOn}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory, {pp.resources.diskGB} GB disk.{where?.runnerId === pp.runnerId ? ` Setting it up takes ${approxDuration(pp.estimatedProvisioningSeconds)}.` : ""}</Verdict>
+              : eligible.state === "waiting-capacity" ? <Verdict tone="neutral"><b>Waiting for capacity.</b> It compiles, and {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {runsOn}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory. {eligible.reason} {runnerLink}</Verdict>
+              : eligible.state === "runner-offline" ? <Verdict tone="neutral"><b>Configured, runner offline.</b> It compiles, and {harnessName} working on {repo?.name ?? "this repository"} ({profileLabel}) would run on {runsOn}: {pp.resources.cpu} vCPU, {pp.resources.memoryGB} GB memory. Nothing can run there now. {eligible.reason} <a href="#/runners">Connect a runner</a></Verdict>
+              : <Verdict tone="attention"><b>Needs setup.</b> {result.status === "compiled" ? "No runner can run this environment as it stands." : "This environment can't be built as configured."}
+                {result.blockedReasons?.length > 0 ? <ul className="limits" style={{ fontSize: 14, color: "var(--text)" }}>{result.blockedReasons.map((r: string) => <li key={r}>{r}</li>)}</ul>
+                  : <> Closest: {eligible.reason} {runnerLink}</>}</Verdict>}
+            <div className="muted" style={{ fontSize: 14 }}>{nodes.length} components from {plural(result.requirements.length, "requirement")}. {pp && pp.runnerId !== "unbound" ? <>The planner's first choice is <span className="mono">{pp.runnerId}</span>. </> : null}Nothing has been provisioned.</div>
 
             <Card>
               <Disclosure summary={<>How it is built <span className="dim">· layers, requirements, runtime options, artifacts, lock and specification</span></>}>
