@@ -35,13 +35,13 @@ export async function provisionModelProxy(runtimeId: string, privateNetwork: str
     `\nconst routes = ${brokers.length ? `JSON.parse((await import("node:fs")).readFileSync(${JSON.stringify(BROKER_FILE)}, "utf8"))` : "[]"};` +
     "\ncreateModelProxy(JSON.parse(process.env.MODEL_HOSTS), { brokers: Object.fromEntries(routes.map(r => [r.id, { origin: r.origin, header: r.header, key: r.key }])) })" +
     `.listen(8080, "0.0.0.0", () => console.log(${JSON.stringify(READY)}));`;
-  // a Linux bind mount keeps the host owner, so the proxy runs as this user there to read its 0600 file (Docker Desktop maps it)
-  const user = process.platform === "linux" && process.getuid?.() ? `${process.getuid()}:${process.getgid?.()}` : "1000:1000";
+  // the routes file sits in a fresh 0700 directory, so no other host user can reach it; the file itself is readable by any uid,
+  // so the proxy's unprivileged user reads it whoever owns it on the host (a root controller on Linux included)
   const secrets = brokers.length ? mkdtempSync(join(tmpdir(), "devstudio-model-broker-")) : undefined;
   try {
-    if (secrets) writeFileSync(join(secrets, "routes.json"), JSON.stringify(brokers.map(({ id, origin, header, key }) => ({ id, origin, header, key }))), { mode: 0o600, flag: "wx" });
+    if (secrets) writeFileSync(join(secrets, "routes.json"), JSON.stringify(brokers.map(({ id, origin, header, key }) => ({ id, origin, header, key }))), { mode: 0o644, flag: "wx" });
     const created = await run("docker", ["run", "-d", "--name", proxy, "--network", bridge, "--label", `org.devstudio.runtime=${runtimeId}`,
-      "--user", user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+      "--user", "1000:1000", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
       "--memory", "96m", "--cpus", "0.25", "--pids-limit", "64", "--env", `MODEL_HOSTS=${JSON.stringify(hosts)}`,
       ...(secrets ? ["--mount", `type=bind,source=${join(secrets, "routes.json")},target=${BROKER_FILE},readonly`] : []),
       IMAGE, "node", "--input-type=module", "-e", script], { timeoutMs: 15_000 });
