@@ -1,6 +1,7 @@
 import type { AgentInteraction, DeliveryGroup, DeliveryRecord, ExecutionAttempt, Initiative, IntegrationBatch, WorkPackageState } from "../contracts/index.ts";
 import { packageKey, type OperationalState } from "../persistence/store.ts";
 import { EXEC_TERMINAL } from "./state-machines.ts";
+import { ciAttention } from "../github-app/ci-model.ts"; // wave2-B1
 
 /**
  * Server-derived view of one initiative: where it is, the single next action, and what needs a person.
@@ -9,7 +10,8 @@ import { EXEC_TERMINAL } from "./state-machines.ts";
 export type Stage = "plan" | "run" | "review" | "deliver" | "done";
 
 export interface NextAction { label: string; method: "POST"; endpoint: string; body: Record<string, unknown> }
-export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed";
+export type AttentionKind = "start" | "plan-approval" | "blocked" | "failed" | "question" | "approval" | "review" | "conflict" | "integration-failed"
+  | "ci-failed"; // wave2-B1: failing CI on the current head of a delivered draft
 /**
  * One thing waiting on a person. `link` opens exactly what it is about: the plan revision, the step and attempt, the agent's
  * request, or the delivery. The ids in the link are repeated as fields so a view can act on them without parsing it.
@@ -113,11 +115,13 @@ export function summarizeInitiative(ini: Initiative, deps: SummaryDeps): Initiat
 
   // A group that has delivered every batch but is still opening pull requests or publishing packages is not finished: it can
   // still be undone. So the task is only "Delivered" once no delivery is in motion (see deliveryView for the Deliver tab).
+  // wave2-B1: a delivered draft whose current head fails CI needs a person, even when the task itself is finished
+  const ciItems = ciAttention(state, ini.id).map((c) => item("ci-failed", c.text, "deliver", { batchId: c.batchId }));
   if (!deliveryInMotion(batches, groups) && (ini.status === "delivered" || packages.every((p) => p.state === "Delivered"))) {
-    return out("done", "Delivered.", null, []);
+    return out("done", "Delivered.", null, ciItems);
   }
 
-  const attention: AttentionItem[] = [];
+  const attention: AttentionItem[] = [...ciItems];
 
   // live questions and approvals from running agents come first: the agent is waiting on a person
   for (const ex of executions.filter((e) => !EXEC_TERMINAL.includes(e.state))) {
@@ -246,7 +250,8 @@ export function summarizeAll(deps: SummaryDeps): InitiativeSummary[] {
 
 /** Cross-initiative inbox: everything that is waiting on a person, newest initiatives first. */
 export function attentionList(deps: SummaryDeps): AttentionItem[] {
-  const order: AttentionKind[] = ["question", "approval", "blocked", "failed", "conflict", "integration-failed", "plan-approval", "review", "start"];
-  return summarizeAll(deps).filter((s) => s.stage !== "done").flatMap((s) => s.attention)
+  const order: AttentionKind[] = ["question", "approval", "blocked", "failed", "conflict", "integration-failed", "ci-failed", "plan-approval", "review", "start"];
+  // a finished task appears only for what still needs a person after delivery (wave2-B1: failing CI on its draft)
+  return summarizeAll(deps).filter((s) => s.stage !== "done" || s.attention.length).flatMap((s) => s.attention)
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
 }

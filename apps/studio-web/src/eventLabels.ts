@@ -27,6 +27,7 @@ const LABELS: Record<string, string> = {
   "github.repository.unbound": "GitHub repository unbound",
   "github.source.fetched": "Source fetched from GitHub",
   "github.operation.blocked": "GitHub delivery stopped",
+  "github.webhook.rejected": "GitHub event refused (bad signature)", // wave2-B1
   "contract.approved": "Contract approved",
   "environment.requirements.extracted": "Workspace needs worked out",
   "environment.compiled": "Workspace recipe prepared",

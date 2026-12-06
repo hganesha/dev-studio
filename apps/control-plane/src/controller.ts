@@ -11,6 +11,7 @@ import { createPlatform } from "./platform.ts";
 import { registerRoutes } from "./routes.ts";
 import { installAccess, installLoopbackAccess, loadAccessConfig } from "./access.ts";
 import { claimProfile } from "./profile-lock.ts";
+import { webhookIngress } from "./github-webhook-ingress.ts";
 
 interface StartupOptions { host: string; port: number; dataDir: string; desktop?: boolean; secretsKey?: Buffer }
 
@@ -27,12 +28,15 @@ export async function startController({ host, port, dataDir, desktop = false, se
   if (desktop && host !== "127.0.0.1") throw new Error("Desktop startup requires IPv4 loopback.");
   const access = loadAccessConfig(host);
   let accepting = false;
+  let platform: Awaited<ReturnType<typeof createPlatform>> | undefined;
+  // wave2-B1: GitHub's signed webhooks arrive on their own narrow ingress, in front of the Studio API and its access checks
+  const githubWebhooks = webhookIngress(() => platform?.githubCi);
   // Reserve the actual listening socket before opening any state or reconciling attempts.
   // During initialization, even a guessed URL cannot dispatch work.
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? "warn" },
     serverFactory: handler => createServer((req, res) => {
-      if (accepting) handler(req, res);
+      if (accepting) { if (!githubWebhooks(req, res)) handler(req, res); }
       else res.writeHead(503, { "retry-after": "1" }).end("Studio is starting or stopping.");
     }),
   });
@@ -46,7 +50,6 @@ export async function startController({ host, port, dataDir, desktop = false, se
   }
 
   const owner = claim;
-  let platform: Awaited<ReturnType<typeof createPlatform>> | undefined;
   try {
     const web = resolve(ROOT, "apps/studio-web/dist");
     const hasWeb = existsSync(resolve(web, "index.html"));
@@ -59,6 +62,8 @@ export async function startController({ host, port, dataDir, desktop = false, se
     const origin = `http://${address.family === "IPv6" ? "[" + address.address + "]" : address.address}:${address.port}`;
     const studio = platform = await createPlatform({
       dataDir, secretsKey, desktopTargets: desktop, desktopGitHub: !access,
+      // wave2-B1: without a public address no webhook arrives, so open drafts' CI is polled through the App (0 turns it off)
+      github: { ciPollMs: Math.max(0, Number(process.env.DEVSTUDIO_GITHUB_CI_POLL_SECONDS ?? 60)) * 1000 },
     });
     if (access) installAccess(app, access, ({ identity, ...operation }) =>
       studio.ledger.emitEvent({ eventType: "control-plane.operation", initiativeId: "-",

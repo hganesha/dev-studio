@@ -92,6 +92,9 @@ function scopeChecks(p: Platform): ScopeChecks {
         // wave1-B5: an import lands in a workspace and, from Work, in a project
         if (body.projectId) out.push(of.project(String(body.projectId)));
         if (body.studioWorkspaceId) out.push(of.workspace(String(body.studioWorkspaceId)));
+      } else if (prefix(url, "/api/github/bindings/:id")) {
+        // wave2-B1: a binding's detail (permissions, required checks) follows its Studio repository
+        out.push(of.repository(S().repositoryBindings[params.id]?.repositoryId ?? ""));
       } else if (url === "/api/projects" && request.method === "POST") {
         out.push(of.workspace(body.studioWorkspaceId ?? DEFAULT_STUDIO_WORKSPACE_ID));
         for (const id of list(body.repositoryIds)) out.push(of.repository(id));
@@ -148,6 +151,11 @@ function scopeChecks(p: Platform): ScopeChecks {
           return { ...view, ...(bindings && { bindings }), ...(connections && { connections }) };
         }
         case "/api/github/operations": return keep<{ branch: string }>(payload, op => of.initiative(initiativeIdOf(op.branch.replace(/^devstudio\/delivery\//, ""))));
+        // wave2-B1: an inbox entry follows the repository it names; one about an installation only, the unrestricted
+        case "/api/github/webhook-deliveries": return keep<{ connectionId: string; installationId?: number; githubRepositoryId?: number }>(payload, e => {
+          const binding = Object.values(S().repositoryBindings).find(b => b.connectionId === e.connectionId && b.installationId === e.installationId && b.githubRepositoryId === e.githubRepositoryId);
+          return binding ? of.repository(binding.repositoryId) : [];
+        });
         case "/api/projects": return Array.isArray(payload) ? (payload as { id: string }[]).filter(item => visible(of.project(item.id))) : payload;
         default: return payload;
       }

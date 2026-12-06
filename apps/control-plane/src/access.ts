@@ -83,6 +83,7 @@ const operatorPosts = new Set([
   "/api/demo/preview",
   "/api/repositories/:id/rkp",
   "/api/prompts/:id/trial",
+  "/api/initiatives/:id/github-ci/refresh", // wave2-B1: read a delivered draft's CI from GitHub now
 ]);
 const approverPosts = new Set([
   "/api/plans/:id/approve", "/api/plans/:id/packages/:pkg/complexity", "/api/plans/:id/packages/:pkg/skills/:skill/binding-policy", "/api/plans/:id/contracts/approve", "/api/environments/:id/expand",

@@ -25,6 +25,7 @@ import { createTreeVerifier } from "../../../packages/verification-engine/runtim
 import { GitHubPublisher } from "../../../packages/integration-engine/github.ts";
 import { DesktopGitHubPublisher, PersonalGitHub } from "../../../packages/integration-engine/personal-github.ts";
 import { createGitHubService, GitHubAppPublisher, RoutingPublisher, type GitRunner } from "../../../packages/github-app/index.ts";
+import { createGitHubCi } from "../../../packages/github-app/ci.ts"; // wave2-B1
 import { IntegrationEngine } from "../../../packages/integration-engine/integration.ts";
 import { HeuristicSupervisor, finalizePlan, approvedPlanDigest } from "../../../packages/planning-engine/supervisor.ts";
 import { ModelSupervisor } from "../../../packages/planning-engine/model-supervisor.ts";
@@ -63,7 +64,9 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   /** the named secrets this server knows (SECRET_NAMES by default; tests add a kind that opts in to runner checks) */
   secretKinds?: Record<string, SecretKind>;
   /** wave1-B5: GitHub's REST API and git by default; tests pass fixture HTTP and Git transports (no live GitHub) */
-  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number } } = {}) {
+  github?: { fetcher?: typeof fetch; git?: GitRunner; now?: () => number;
+    /** wave2-B1: poll tracked drafts' CI this often (0 or unset: only on demand; the controller sets it) and whether the server token may poll */
+    ciPollMs?: number; legacyPolling?: boolean } } = {}) {
   const dataDir = opts.dataDir ?? DATA_DIR;
   ensureDir(dataDir);
   const store = new OperationalStore(dataDir);
@@ -175,6 +178,11 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
   const tokenPublisher = new GitHubPublisher(() => process.env.DEVSTUDIO_GITHUB_TOKEN, opts.github?.fetcher, opts.github?.git);
   const pullRequests = new RoutingPublisher(new GitHubAppPublisher(github, store, ledger, dataDir),
     new DesktopGitHubPublisher(githubSelection, personal, tokenPublisher), github, () => store.state.repositories);
+  // wave2-B1: CI and review visibility for delivered drafts: the signed webhook inbox and polling through the App
+  const githubCi = createGitHubCi({ store, ledger, secrets, svc: github, fetcher: opts.github?.fetcher, now: opts.github?.now,
+    legacyToken: () => process.env.DEVSTUDIO_GITHUB_TOKEN, legacyPolling: opts.github?.legacyPolling ?? process.env.DEVSTUDIO_GITHUB_TOKEN_CI_POLLING === "1" });
+  void githubCi.drain(); // deliveries stored before a restart and not yet processed
+  githubCi.start(opts.github?.ciPollMs ?? 0);
   const integration = new IntegrationEngine(store, ledger, artifacts, verifyTree, pullRequests, undefined,
     // resolution order: the environment's secret, then the runner's, then the server variable the plan names (as before)
     (target, scope) => secrets.resolve("registry-token", scope, { variable: tokenVariable(target) }));
@@ -713,7 +721,7 @@ export async function createPlatform(opts: { desktopTargets?: boolean; desktopGi
 
   const hb = setInterval(() => store.mutate(s => { for (const id of localIds) if (id && s.runners[id]) s.runners[id].lastHeartbeat = nowIso(); }), 15_000); hb.unref();
   return { dataDir, store, ledger, artifacts, registry, prompts, secrets, environments, scope, github, policy, harnesses, runtimes, remoteJobs, refreshDocker, dockerCaps, local, runnerInventory, factory, leases, workspaces, supervisor, engine, integration, reconciled, groupsResumed,
-    stopHeartbeat: () => clearInterval(hb), githubSettings, selectGitHub,
+    stopHeartbeat: () => { clearInterval(hb); githubCi.stop(); }, githubSettings, selectGitHub, githubCi,
     harnessAvailability, registerRepository, inspectRepository, snapshotRepository, analyzeRepository,
     rkpModels: () => rkpCompiler.models(), rkpScanners: () => rkpCompiler.scanners(),
     folders: (path?: unknown) => browseLocalFolders(process.env.DEVSTUDIO_FOLDER_ROOT ?? resolve(ROOT, ".."), path),
