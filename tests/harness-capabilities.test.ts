@@ -91,7 +91,7 @@ test("upstream MCP declarations and installed tools are reported independently",
   const registry = createHarnessRegistry();
   for (const [id, adapter] of Object.entries(registry)) {
     const caps = await adapter.discover();
-    assert.equal(caps.surfaces.mcp.declared, ["claude", "codex", "opencode"].includes(id), id);
+    assert.equal(caps.surfaces.mcp.declared, ["claude", "codex", "opencode", "fixture"].includes(id), id);
     assert.equal(caps.surfaces.mcp.attached, false, id);
     assert.equal(caps.supports.mcp, false, id);
     assert.equal(caps.surfaces.mcp.probe, undefined);

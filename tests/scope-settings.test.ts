@@ -298,7 +298,7 @@ test("a project's harness integration applies to its next attempt, another proje
 
     // Settings → Agents: runner probes with their time, the verified list, and a preflight for a choice before any task runs
     const inventory = (await call("GET", "/api/harness-integrations")).body;
-    assert.deepEqual(inventory.acpVerified, ["fixture"]);
+    assert.deepEqual(inventory.acpVerified, ["fixture", "opencode"]);
     const local = inventory.runners.find((r: any) => r.runnerId === studio.local.runnerId);
     assert.equal(local.probes["fixture.acp"].ok, true);
     assert.ok(Date.parse(local.probes["fixture.acp"].at), "each probe carries its time");

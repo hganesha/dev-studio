@@ -84,7 +84,7 @@ test("the tier table: defaults leave medium on the CLI default, Settings overrid
   assert.deepEqual(table.codex, DEFAULT_MODEL_TIERS.codex, "untouched harnesses keep the defaults");
   assert.throws(() => validateTierTable({ claude: { high: { effort: "turbo" } } }), /effort must be one of low, medium, high, xhigh, max/);
   assert.throws(() => validateTierTable({ claude: { high: { model: "opus; rm -rf /" } } }), /is not a model name/);
-  assert.throws(() => validateTierTable({ opencode: { high: { model: "x" } } }), /opencode takes no model setting/);
+  assert.deepEqual(validateTierTable({ opencode: { high: { model: "provider/model" } } }).opencode, { high: { model: "provider/model" } });
   assert.throws(() => validateTierTable({ gemini: {} }), /Unknown harness/);
   assert.throws(() => validateTierTable({ claude: { extreme: {} } }), /unknown tier extreme/);
   assert.throws(() => validateTierTable({ claude: { low: { model: "haiku", temperature: 1 } } }), /only model and effort/);
@@ -95,7 +95,7 @@ test("resolving a tier: values pinned on the plan win, and a harness without the
   assert.deepEqual(resolveTier(table, "claude", "high"), { model: "opus", effort: "high" });
   assert.deepEqual(resolveTier(table, "claude", "high", { model: "sonnet" }), { model: "sonnet", effort: "high" });
   assert.deepEqual(resolveTier(table, "claude", "medium"), {});
-  assert.match(resolveTier(table, "opencode", "high").ignored!, /opencode takes no model or effort setting/);
+  assert.deepEqual(resolveTier(table, "opencode", "high", { model: "provider/model" }), { model: "provider/model" });
   const odd = resolveTier(table, "pi", "high", { effort: "max" });
   assert.deepEqual(odd, { effort: "max" });
   assert.match(resolveTier(table, "codex", "high", { effort: "max" }).ignored!, /codex cannot take effort max/);
@@ -190,7 +190,7 @@ test("a forced failure with the fixture harness escalates one tier before switch
   assert.equal(third.harness, "opencode", "only then does it switch harness");
   assert.equal(third.modelTier?.tier, "medium");
   assert.ok(!third.modelTier?.escalated, "it escalates once, not again");
-  assert.match(third.modelTier?.ignored ?? "", /opencode takes no model or effort setting/, "the run records that the harness ignored the tier");
+  assert.equal(third.modelTier?.ignored, undefined, "OpenCode accepts the resolved tier model");
   const started = p.ledger.query({ executionId: second.executionId }).filter(e => e.eventType === "agent.execution.started");
   assert.deepEqual((started[0]?.payload as any)?.model, "fixture-medium");
   const sessionLine = p.ledger.query({ executionId: second.executionId }).find(e => e.eventType === "agent.message" && /fixture session/.test((e.payload as any).text));

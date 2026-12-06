@@ -19,9 +19,30 @@ const checkSteer = () => {
 process.on("SIGTERM", () => { emit({ type: "message", text: "cancellation acknowledged" }); process.exit(143); });
 
 // argv: [node, agent.mjs, <launch prompt>, ...flags]; the model tier flags come after the prompt
-const flag = (name) => { const i = process.argv.indexOf(name, 3); return i > 0 ? process.argv[i + 1] : undefined; };
+const flag = (name) => {
+  for (let i = 3; i < process.argv.length; i += 2) if (process.argv[i] === name) return process.argv[i + 1];
+};
 const model = flag("--model"), effort = flag("--effort");
 emit({ type: "message", text: `fixture session (model ${model ?? "default"}${effort ? `, effort ${effort}` : ""})` });
+// Only the controller supplies this flag, after probing the native attempt's private channel.
+const mcpConfig = flag("--studio-mcp-config");
+if (mcpConfig) {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const config = JSON.parse(readFileSync(mcpConfig, "utf8"));
+  const client = new Client({ name: "devstudio-fixture", version: "1.0.0" });
+  try {
+    await client.connect(new StdioClientTransport({ ...config.mcpServers.studio, stderr: "ignore" }));
+    const { tools } = await client.listTools();
+    for (const tool of tools) {
+      const result = await client.callTool({ name: tool.name, arguments: {} });
+      if (result.isError) throw new Error("Studio tool call refused");
+    }
+    emit({ type: "message", text: "Discovered and called Studio tools: " + tools.map(t => t.name).join(", ") });
+  } finally {
+    await client.close();
+  }
+}
 emit({ type: "message", text: `fixture agent starting ${wp.metadata.id}: ${wp.spec.title}` });
 await sleep(delay);
 emit({ type: "tool.started", tool: "read", text: "AGENTS.md / repository layout" });

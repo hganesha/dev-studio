@@ -448,7 +448,7 @@ test("create a task, approve, run, review and deliver it in the browser", { time
     await page.goto(`${base}/#/settings/agents`);
     const section = page.getByRole("region", { name: "How each agent connects" });
     await see(section.getByRole("heading", { name: "How each agent connects" }));
-    await see(section.getByText("ACP verified", { exact: true }));
+    await see(section.getByRole("row").filter({ hasText: "Fixture" }).getByText("ACP verified", { exact: true }));
     // each runner's probes, with when they ran
     const probes = section.locator(".card", { hasText: "What each runner found" });
     await see(probes.getByText("fixture.acp", { exact: true }));

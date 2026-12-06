@@ -1,6 +1,11 @@
 import type { HarnessId, HarnessIntegrationId } from "../contracts/index.ts";
 import { satisfies } from "../common/semver.ts"; // wave2-B4
 
+/** App Server skills/list, typed input and review/start certified together on Studio's registry pin. */
+export const CODEX_BINDING_VERSION = "0.173.0";
+export const supportsCodexBindings = (version?: string) =>
+  !!version && satisfies(version.match(/^\d+\.\d+\.\d+/)?.[0] ?? "", ">=" + CODEX_BINDING_VERSION);
+
 /**
  * Where each harness integration discovers a staged skill inside the checkout, and what Studio can observe of it loading
  * (docs/workchunk-b-scope-and-skills.md B3.4 and B3.5). An integration missing here has no certified discovery path, so
@@ -15,12 +20,16 @@ export const SKILL_DISCOVERY: Partial<Record<HarnessIntegrationId, {
 }>> = {
   "claude.cli": { root: ".claude/skills", observation: "tool-event",
     note: "Claude Code project skills; a normalized Read tool event on the staged SKILL.md shows the load" },
-  "codex.app-server": { root: ".agents/skills", observation: "none", note: "Codex repository skills; skills/list is wave 2" },
+  "codex.app-server": { root: ".agents/skills", observation: "none", note: "Repository skills appear in skills/list. A completed, successful read of the approved SKILL.md can prove loading.",
+    sources: ["https://developers.openai.com/codex/app-server", "https://developers.openai.com/codex/skills"] },
   "codex.exec": { root: ".agents/skills", observation: "none", note: "Codex repository skills; the exec stream does not report skill loads" },
   "fixture.cli": { root: ".claude/skills", observation: "none",
     note: "the conformance fixture uses the Claude layout (a certified workspace-local layout); it does not load skills" },
   "fixture.acp": { root: ".claude/skills", observation: "none",
-    note: "the scripted ACP fixture uses the same workspace-local layout as fixture.cli; it does not load skills" },
+    note: "the scripted ACP fixture certifies matching command metadata and completed reads of staged files" },
+  "opencode.acp": { root: ".opencode/skills", observation: "none", minVersion: "1.0.219",
+    note: "OpenCode discovers project skills here. ACP v1 command names alone cannot establish their locked identity.",
+    sources: ["https://opencode.ai/docs/skills/#discovery", "https://github.com/anomalyco/opencode/blob/v1.0.219/packages/opencode/src/skill/skill.ts"] },
   // wave2-B4: OpenCode and Pi on their CLI paths. Both seeds in registries/components predate these paths, so on today's
   // seeds a skill runs from the brief; the rows take effect once the upgraded seeds are confirmed (wave2-workchunks.md §6).
   "opencode.cli": { root: ".opencode/skills", observation: "none", minVersion: "1.0.219",
@@ -65,8 +74,8 @@ export const sameDiscoveryRoot = (a: HarnessIntegrationId, b: HarnessIntegration
 
 /**
  * The integration skills are resolved against before the runner is probed: the adapter's active integration when it reports
- * one for this harness, else the harness's CLI path. The engine re-checks it against the negotiated launch descriptor
- * (`SkillAttempt.retarget`) before the harness starts.
+ * one for this harness, else the harness's CLI path. The engine resolves again with the negotiated integration and worker version
+ * before it stages any files.
  */
 export function integrationFor(harness: HarnessId, active?: HarnessIntegrationId | null): HarnessIntegrationId {
   if (active && active.startsWith(`${harness}.`)) return active;

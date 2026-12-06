@@ -203,6 +203,8 @@ export interface WorkPackage {
      * (scope globs are then prefixed with each repository's directory); `verifyCommand` here is that repository's own check.
      */
     repositories: { id: string; baseline: string; snapshotId?: string; branch?: string; folder?: string; verifyCommand?: string; /** directory in the shared workspace; set when the step spans repositories */ dir?: string }[];
+    /** Explicit, approval-locked Studio tools. An absent list grants no tool access. */
+    toolGrants?: { id: string; version: number; schemaDigest?: string; required?: boolean }[];
     target?: PinnedTaskTarget;
     objective: string;
     dependencies: { package: string; condition: string; kind?: DependencyKind; contract?: string }[];
@@ -247,7 +249,8 @@ export interface WorkPackage {
       /** explicit reservation override (calibrated sizing, §21.1) */
       resources?: { cpu?: number; memoryGB?: number; diskGB?: number };
       /** conformance-fixture script (only honoured by the fixture harness) */
-      fixture?: { acp?: { permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean;
+      fixture?: { acp?: { skillInventory?: "valid" | "plain" | "collision" | "rotate" | "revoke" | "wrong-digest" | "wrong-path" | "tamper" | "no-load";
+        permissions?: boolean; children?: boolean; stopReason?: "refusal" | "max_tokens" | "max_turn_requests" | "cancelled"; stalledChild?: boolean;
         /** keep working after session/cancel, so an interrupt is never acknowledged */ ignoreCancel?: boolean };
         edits?: { path: string; content: string; append?: boolean }[]; requestExpansion?: string; expansionReason?: string; hangSeconds?: number; violateScope?: string; crashAfterFirstEdit?: boolean; exitCode?: number; stepDelayMs?: number; report?: unknown;
         /** write the launch prompt and TASK.md, as the agent received them, to these files */
@@ -530,7 +533,7 @@ export const integrationLabels = {
   "codex.app-server": "App Server (JSON-RPC)",
   "codex.exec": "Headless CLI (codex exec --json)",
   "opencode.cli": "Headless CLI (opencode run --format json) · OpenCode server planned",
-  "opencode.acp": "OpenCode ACP (planned)",
+  "opencode.acp": "OpenCode ACP (stdio JSON-RPC)",
   "pi.cli": "CLI (pi --mode json -p) · Pi RPC planned",
   "fixture.cli": "Fixture RPC (stdio JSONL)",
   "fixture.acp": "Scripted ACP fixture (stdio JSON-RPC)",
@@ -1055,7 +1058,53 @@ export interface ExecutionRequest {
 export type ExecutionState =
   | "Requested" | "Provisioning" | "Running" | "Checkpointing" | "Verifying" | "Succeeded" | "Failed" | "Interrupted" | "Cancelled";
 
+/** The native MCP host currently provides only curated, read-only tools. */
+export interface ToolDefinition {
+  readonly id: "package.get_spec" | "contract.get_schema";
+  readonly mcpName: string;
+  readonly description: string;
+  readonly version: 1;
+  readonly effect: "read";
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+  readonly outputSchema: Readonly<Record<string, unknown>>;
+  readonly schemaDigest: string;
+}
+
+export interface ToolManifest {
+  readonly v: 1;
+  readonly digest: string;
+  readonly executionId: string;
+  readonly planId: string;
+  readonly approvedDigest?: string;
+  readonly workPackageId: string;
+  readonly integrationId: HarnessIntegrationId | null;
+  readonly runtime: RuntimeKind | null;
+  readonly tools: readonly ToolDefinition[];
+  readonly packageIds: readonly string[];
+  readonly contracts: readonly { id: string; digest: string; artifactRef: string }[];
+  readonly blockedReasons: readonly string[];
+}
+
+/** Broker-issued facts only. Input arguments, tool output and channel credentials are excluded. */
+export interface ToolInvocation {
+  id: string;
+  executionId: string;
+  leaseId: string;
+  tool: ToolDefinition["id"] | "unregistered";
+  version?: number;
+  schemaDigest?: string;
+  manifestDigest: string;
+  at: string;
+  durationMs: number;
+  outcome: "succeeded" | "denied" | "failed";
+  reason?: string;
+  inputBytes: number;
+  outputBytes: number;
+}
+
 export interface ExecutionAttempt {
+  tools?: { manifestDigest: string; attached: { server: string; transport: "stdio"; probe: { ok: boolean; at: string; detail: string } }[];
+    invocations: ToolInvocation[] };
   executionId: string;
   attempt: number;
   workPackageId: string;

@@ -48,8 +48,10 @@ export class LeaseManager {
     if (!l) throw new LeaseError("unknown lease");
     const key = (l as any).resourceKey ?? l.workspaceId;
     if (fencingToken < (this.store.state.fencing[key] ?? 0)) throw new LeaseError(`fencing token ${fencingToken} superseded by ${this.store.state.fencing[key]}`);
+    if (l.fencingToken !== fencingToken) throw new LeaseError("lease fencing token mismatch");
     if (l.status !== "active") throw new LeaseError(`lease ${l.status}`);
     if (Date.parse(l.expiresAt) < Date.now()) { this.store.mutate(() => { l.status = "expired"; }); throw new LeaseError("lease expired"); }
+    return l;
   }
 
   release(leaseId: string) { this.store.mutate((s) => { const l = s.leases[leaseId]; if (l && l.status === "active") l.status = "released"; }); }

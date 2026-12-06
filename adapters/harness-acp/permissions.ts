@@ -53,7 +53,7 @@ export function permissionDecision(tool: JsonObject, rules: PermissionRules, int
   const raw = object(tool.rawInput);
   const command = string(raw.command);
   const locationValues = Array.isArray(tool.locations) ? tool.locations.map(item => object(item).path) : [];
-  const paths = [...new Set([...locationValues, raw.path, raw.file_path, raw.source, raw.destination]
+  const paths = [...new Set([...locationValues, raw.path, raw.file_path, raw.filepath, raw.filePath, raw.source, raw.destination]
     .filter((item): item is string => typeof item === "string"))];
   type Outcome = "allow_once" | "reject_once" | "ask";
   const decision = (outcome: Outcome, rule: string) => ({ outcome, rule, command, paths, kind });

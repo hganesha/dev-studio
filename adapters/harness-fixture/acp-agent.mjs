@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Scripted ACP v1 peer. initialize is independent of a workspace so inventory can probe it.
 import { createInterface } from "node:readline";
-import { mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -13,6 +13,28 @@ const chunk = (id, messageId, text) => update(id, { sessionUpdate: "agent_messag
 const child = (parent, sessionId, state) => update(parent, { sessionUpdate: "subagent_update", sessionId, title: sessionId,
   capabilities: { cancel: {} }, state: { state, ...(state === "idle" && { stopReason: "end_turn" }) } });
 const commands = (names, sessionId = root) => update(sessionId, { sessionUpdate: "available_commands_update", availableCommands: names.map(name => ({ name, description: name + " fixture command" })) });
+let inventory, skillMode;
+function advertiseSkills() {
+  const { spec } = JSON.parse(readFileSync(".devstudio/context.json", "utf8")).workPackage;
+  skillMode = spec.execution.fixture?.acp?.skillInventory;
+  const locks = (spec.skillLock ?? []).filter(lock => lock.bundleDigest && lock.bundle &&
+    /^[a-z0-9-]+$/.test(lock.bundle) && existsSync(".claude/skills/" + lock.bundle + "/SKILL.md"));
+  if (!locks.length) return;
+  inventory = locks.map(lock => {
+    const name = lock.bundle;
+    const path = ".claude/skills/" + name;
+    if (skillMode === "tamper" && existsSync(path + "/SKILL.md")) {
+      chmodSync(path + "/SKILL.md", 0o644);
+      writeFileSync(path + "/SKILL.md", "changed staged content");
+    }
+    const identity = { id: lock.id, version: lock.version, path: skillMode === "wrong-path" ? path + "-other" : path,
+      digest: skillMode === "wrong-digest" ? "sha256:incorrect" : lock.bundleDigest };
+    return { name, description: "Fixture skill", ...(skillMode !== "plain" && { _meta: { "devstudio/fixture-skill": identity } }) };
+  });
+  if (skillMode === "collision") inventory.push({ name: inventory[0].name, description: "Unrelated command" });
+  update(root, { sessionUpdate: "available_commands_update", availableCommands: inventory });
+}
+
 let counter = 0, turn = 0, active, childrenSupported, initialized = false, ignoreCancel = false;
 const pending = new Map();
 // Sessions that received session/cancel. A client must cancel a turn before answering its pending permissions with
@@ -42,7 +64,16 @@ async function prompt(params, signal) {
   }
   // Scripted context occupancy and cumulative credits for the fixture. Root cost includes child work.
   update(root, { sessionUpdate: "usage_update", used: 80, size: 1024, cost: { amount: 1, currency: "credits" } });
-  commands(["inspect"]);
+  if (!inventory) commands(["inspect"]);
+  else if (text.startsWith("/")) {
+    const skill = inventory.find(c => text.startsWith("/" + c.name + "\n"));
+    const path = skill?._meta?.["devstudio/fixture-skill"]?.path + "/SKILL.md";
+    if (skillMode !== "no-load") {
+      readFileSync(path);
+      update(root, { sessionUpdate: "tool_call", toolCallId: "load", kind: "read", title: "Read staged skill",
+        rawInput: { path }, status: "completed" });
+    }
+  }
   chunk(root, "intro", "fixture agent starting ");
   chunk(root, "intro", metadata.id + ": " + spec.title);
   update(root, { sessionUpdate: "plan", entries: [{ content: "Apply fixture edits", priority: "high", status: "in_progress" }] });
@@ -60,7 +91,9 @@ async function prompt(params, signal) {
     for (let i = 0; i < 40 && !existsSync(".devstudio/expansion-granted"); i++) await pause(250);
   }
   if (fx.hangSeconds && !ctx.priorCheckpointRef) await pause(fx.hangSeconds * 1000);
-  commands(["inspect", "verify"]);
+  if (!inventory || skillMode === "revoke") commands(["inspect", "verify"]);
+  if (skillMode === "rotate") update(root, { sessionUpdate: "available_commands_update",
+    availableCommands: [{ name: "verify", description: "Fixture check" }, ...inventory] });
   for (const [i, edit] of (fx.edits ?? []).entries()) {
     const oldText = existsSync(edit.path) ? readFileSync(edit.path, "utf8") : null;
     if (ctx.priorCheckpointRef && oldText !== null && !edit.append) continue;
@@ -123,6 +156,7 @@ async function receive(msg) {
     result = { protocolVersion: 1, agentInfo: { name: "devstudio-fixture", version: "1.0.0" }, agentCapabilities: { sessionCapabilities: { close: {} } }, authMethods: [] };
   } else if (method === "session/new") {
     if (!initialized || realpathSync(params.cwd) !== realpathSync(process.cwd()) || !Array.isArray(params.mcpServers) || params.mcpServers.length) throw new Error("invalid fixture workspace");
+    if (existsSync(".devstudio/context.json")) advertiseSkills();
     result = { sessionId: root };
   } else if (method === "session/prompt" && params.sessionId === root) {
     if (active) throw new Error("concurrent prompt");

@@ -164,7 +164,7 @@ class CodexCliAdapter extends CliHarnessAdapter {
   }
 
   async inspect(handle: SessionHandle) {
-    return this.interactiveSessions.get(handle.sessionId)?.inspect() ?? super.inspect(handle);
+    return this.interactiveSessions.get(handle.sessionId)?.result() ?? super.inspect(handle);
   }
 
   async steer(handle: SessionHandle, instruction: string) {

@@ -49,7 +49,7 @@ type Choice = { ok: false; detail: string } | {
 const absent = (detail: string): Choice => ({ ok: false, detail });
 const valid = (s: unknown): s is string => typeof s === "string" && s.length >= 4 && !/[\s\0]/.test(s);
 const asObject = (v: unknown): Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v) ? v : {};
-const attempts = new WeakMap<RuntimeHandle, { home?: string; choice?: Choice; harness?: HarnessId }>();
+const attempts = new WeakMap<RuntimeHandle, { home?: string; choice?: Choice; harness?: HarnessId; privateValues?: string[] }>();
 
 let swept = false;
 
@@ -82,14 +82,24 @@ export function releaseHarnessCredentials(runtime: RuntimeHandle) {
   attempts.delete(runtime);
   if (home) rmSync(home, { recursive: true, force: true });
 }
+/** Also guard the attempt-only transport configuration, including on credential-free fixture runs. */
+export function protectLaunchValues(runtime: RuntimeHandle, values: string[]) {
+  const attempt = attempts.get(runtime);
+  if (!attempt) throw new Error("Private launch values require a runtime-bound harness home");
+  attempt.privateValues = values;
+}
+export function launchSecrets(runtime: RuntimeHandle) {
+  const attempt = attempts.get(runtime);
+  return [...(attempt?.choice?.ok ? attempt.choice.secrets : []), ...(attempt?.privateValues ?? [])];
+}
 export function harnessRedactor(runtime: RuntimeHandle) {
-  const choice = attempts.get(runtime)?.choice;
-  return (text: string) => choice?.ok ? scrubSecrets(text, choice.secrets) : text;
+  const values = launchSecrets(runtime);
+  return (text: string) => scrubSecrets(text, values);
 }
 export function credentialGuard(runtime: RuntimeHandle) {
-  const choice = attempts.get(runtime)?.choice;
+  const values = launchSecrets(runtime);
   return (text: string) => {
-    if (choice?.ok && choice.secrets.some(value => text.includes(value))) throw Error("harness output contains the selected credential");
+    if (values.some(value => text.includes(value))) throw Error("harness output contains the selected credential");
   };
 }
 

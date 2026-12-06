@@ -1,3 +1,4 @@
+import type { AcpSkillCommands } from "../../packages/skills/acp-commands.ts";
 import { pathToFileURL } from "node:url";
 import type { AgentEvent, AgentInteraction, AgentInteractionResponse, HarnessExecutionRequest, RuntimeAdapter, SessionHandle, SessionStatus } from "../../packages/contracts/index.ts";
 import { newId, nowIso } from "../../packages/common/canonical.ts";
@@ -51,7 +52,7 @@ export class AcpSession {
   private readonly drain: number;
 
   /** `approver`: whether a person can answer an approval card for this run (see canAnswer). */
-  constructor(private req: HarnessExecutionRequest, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {},
+  constructor(private req: HarnessExecutionRequest & { acpSkills?: AcpSkillCommands }, private runtime: RuntimeAdapter, private rules: PermissionRules, timing: AcpTiming = {},
     private readonly approver = true) {
     this.handle = { sessionId: newId("SES"), harness: req.execution.agent.harness, interactive: true };
     this.grace = timing.graceMs ?? 3000;
@@ -96,8 +97,8 @@ export class AcpSession {
       const initialized = await this.peer.call("initialize", initializeParams(this.handle.harness === "fixture"));
       const info = handshakeInfo(initialized);
       const expected = this.req.execution.launchDescriptor?.expectedVersion;
-      if (expected && this.handle.harness === "fixture" && info.agentInfo?.version !== expected) {
-        throw new Error(`ACP fixture version changed after preflight: expected ${expected}, observed ${info.agentInfo?.version ?? "unknown"}`);
+      if (expected && info.agentInfo?.version !== expected) {
+        throw new Error(`ACP ${this.handle.harness} version changed after preflight: expected ${expected}, observed ${info.agentInfo?.version ?? "unknown"}`);
       }
       const close = object(object(initialized.agentCapabilities).sessionCapabilities).close;
       this.canClose = !!close && typeof close === "object";
@@ -108,7 +109,13 @@ export class AcpSession {
       this.updates.event(root, "session.started", `ACP v1 · ${info.agentInfo?.name ?? this.handle.harness}`, { integration: `${this.handle.harness}.acp`, ...info });
       for (const params of this.early.splice(0)) this.onUpdate(params);
       const brief = this.req.context.renderedBrief?.text ?? renderTaskBrief(this.req.context);
-      void this.turns(brief).catch(error => this.fail(error));
+      const gate = this.req.acpSkills;
+      if (gate?.needsInventory && !gate.received) {
+        const deadline = Date.now() + 1500;
+        while (!gate.received && !this.stopping && Date.now() < deadline) await this.changed(deadline - Date.now());
+      }
+      if (this.stopping) throw new Error("ACP closed before the initial prompt");
+      void this.turns(gate?.firstPrompt(brief) ?? brief).catch(error => this.fail(error));
       return this.handle;
     } catch (error) {
       await this.fail(error);
@@ -119,7 +126,13 @@ export class AcpSession {
   private onUpdate(params: JsonObject) {
     if (this.updates.knows(params.sessionId)) {
       this.lastActivity = Date.now();
-      this.updates.update(params.sessionId, object(params.update));
+      const update = object(params.update);
+      this.updates.update(params.sessionId, update);
+      if (params.sessionId === this.updates.root && this.req.acpSkills) {
+        if (update.sessionUpdate === "available_commands_update") this.req.acpSkills.update(update.availableCommands);
+        if (update.sessionUpdate === "tool_call" && update.kind === "read" && update.status === "completed")
+          this.req.acpSkills.read(object(update.rawInput).path);
+      }
       this.signal();
     }
   }
@@ -146,6 +159,7 @@ export class AcpSession {
       // An agent that cancels its own turn has failed: the engine verifies its work and may retry.
       if (response.stopReason === "cancelled" && !this.interrupting) throw new Error(AGENT_CANCELLED_TURN);
       if (response.stopReason !== "end_turn" && response.stopReason !== "cancelled") throw new Error(`ACP prompt stopped: ${String(response.stopReason)}`);
+      if (response.stopReason === "end_turn") this.req.acpSkills?.finished();
       this.interrupting = false;
       const deadline = Date.now() + this.drain;
       while (!this.stopping && !this.cancelling && !this.instructions.length) {

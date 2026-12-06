@@ -1,7 +1,7 @@
 import { credentialVariables } from "../harness-common/credentials.ts";
 import { CliHarnessAdapter, HEADLESS_NOTE, tryJson } from "../harness-common/base.ts";
 import { nowIso } from "../../packages/common/canonical.ts";
-import type { AgentContextBundle, AgentEvent, RuntimeHandle } from "../../packages/contracts/index.ts";
+import type { AgentContextBundle, AgentEvent, RuntimeHandle, LaunchSpec, ToolDefinition } from "../../packages/contracts/index.ts";
 
 const FILE_TOOLS = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"];
 const WEB_TOOLS = ["WebFetch", "WebSearch"];
@@ -51,6 +51,17 @@ export function claudeTierArgs(context?: AgentContextBundle): string[] {
   return [...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
 }
 
+/** Claude exposes MCP punctuation as underscores in its tool permission identifiers. */
+export function attachClaudeTools(launch: LaunchSpec, configPath: string, tools: readonly ToolDefinition[]) {
+  const config = launch.args.indexOf("--mcp-config", 2);
+  if (config < 0 || !launch.args.includes("--strict-mcp-config")) throw new Error("Claude requires strict MCP configuration");
+  launch.args[config + 1] = configPath;
+  const index = launch.args.indexOf("--allowedTools", 2);
+  const names = tools.map(tool => "mcp__studio__" + tool.mcpName.replaceAll(".", "_"));
+  if (index >= 0) launch.args.splice(index + 1, 0, ...names);
+  else launch.args.push("--allowedTools", ...names);
+}
+
 /** Claude Code adapter (HAR-03). Runs the streaming CLI (stream-json). */
 export const claudeAdapter = () => new CliHarnessAdapter({
   id: "claude", binary: "claude", versionArgs: ["--version"],
@@ -63,13 +74,13 @@ export const claudeAdapter = () => new CliHarnessAdapter({
     supports: { steer: false, resume: false, approvals: false, cancel: true, structuredEvents: true, mcp: false },
   },
   credentialEnv: credentialVariables.claude, credentialFiles: [".claude/.credentials.json"],
-  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
+  buildArgs: (prompt, _cwd, runtime, context) => ["-p", prompt, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: {} }), ...claudeTierArgs(context), ...claudeToolPolicy(runtime, context)],
   sessionRef: (e) => (e.data as any)?.session_id,
   normalize(line): AgentEvent[] {
     const j = tryJson(line); const at = nowIso();
     if (!j) return [{ type: "raw", at, text: line }];
     if (j.type === "system" && j.subtype === "init") return [{ type: "message", at, text: `session ${j.session_id} (${j.model ?? "model"})`, data: { session_id: j.session_id } }];
-    if (j.type === "assistant") return (j.message?.content ?? []).map((c: any): AgentEvent => c.type === "tool_use" ? { type: "tool.started", at, tool: c.name, text: JSON.stringify(c.input).slice(0, 200) } : { type: "message", at, text: c.text ?? "" });
+    if (j.type === "assistant") return (j.message?.content ?? []).map((c: any): AgentEvent => c.type === "tool_use" ? { type: "tool.started", at, tool: c.name, text: String(c.name).startsWith("mcp__studio__") ? "Studio tool request" : JSON.stringify(c.input).slice(0, 200) } : { type: "message", at, text: c.text ?? "" });
     if (j.type === "user") return (j.message?.content ?? []).filter((c: any) => c.type === "tool_result").map((): AgentEvent => ({ type: "tool.completed", at, tool: "tool_result" }));
     if (j.type === "result") return [{ type: j.is_error ? "error" : "message", at, text: `result: ${j.subtype} (${j.num_turns ?? "?"} turns)`, data: { cost: j.total_cost_usd } }];
     return [{ type: "raw", at, text: j.type, data: j }];

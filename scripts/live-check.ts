@@ -2,6 +2,7 @@
  * Live check of the multi-repository planner and runner with a REAL coding agent (nothing is faked).
  *
  *   npm run live-check -- --harness claude            # plan only (fast, read-only)
+ *   npm run live-check -- --harness opencode --protocol acp --run  # native execution-only qualification
  *   npm run live-check -- --harness pi --run          # also let that agent execute the shared step
  *   npm run live-check -- --harness codex --run --keep
  *   npm run live-check -- --harness claude --prompt-variant terse   # plan (and --run) with a named prompt variant
@@ -22,13 +23,34 @@
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 
-const { values } = parseArgs({ options: { harness: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" },
+const { values } = parseArgs({ options: { harness: { type: "string" }, protocol: { type: "string" }, run: { type: "boolean", default: false }, keep: { type: "boolean", default: false }, "timeout-min": { type: "string", default: "10" },
   "prompt-variant": { type: "string" }, "prompts-from": { type: "string" } } });
-const harness = values.harness as "claude" | "pi" | "codex" | undefined;
-if (!harness || !["claude", "pi", "codex"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex> [--run] [--keep] [--timeout-min N] [--prompt-variant name [--prompts-from dataDir]]"); process.exit(2); }
+const harness = values.harness as "claude" | "pi" | "codex" | "opencode" | undefined;
+if (!harness || !["claude", "pi", "codex", "opencode"].includes(harness)) { console.error("usage: npm run live-check -- --harness <claude|pi|codex|opencode> [--protocol cli|acp|auto] [--run] [--keep] [--timeout-min N] [--prompt-variant name [--prompts-from dataDir]]"); process.exit(2); }
+
+const protocol = values.protocol;
+if (protocol) {
+  if (!["cli", "acp", "auto"].includes(protocol)) throw Error("protocol must be cli, acp or auto");
+  process.env.DEVSTUDIO_HARNESS_PROTOCOL = harness + ":" + protocol;
+}
+if (harness === "opencode") {
+  // OpenCode runs coding packages. The model planner deliberately has no OpenCode adapter.
+  const { createHarnessRegistry, selectIntegration } = await import("../adapters/harness-common/registry.ts");
+  const { probeHarnessIntegrations } = await import("../packages/runner-transport/integration-probes.ts");
+  const probes = await probeHarnessIntegrations(createHarnessRegistry(), harness);
+  const selected = selectIntegration(harness, undefined, probes, "live-check");
+  if (!selected.available) throw Error(selected.integration.reason);
+  console.log(`PASS  ${selected.integration.id} preflight · ${selected.integration.binaryVersion}`);
+  if (values.run) {
+    const check = spawnSync(process.execPath, ["--import", "tsx", join(import.meta.dirname, "harness-execution-check.ts"),
+      "--harness", harness, "--timeout-min", values["timeout-min"]!], { stdio: "inherit" });
+    process.exit(check.status ?? 1);
+  }
+  process.exit(0);
+}
 
 // the prompt overlay with the named variant comes from the Studio's own data directory, read before it is replaced below
 const variant = values["prompt-variant"]?.trim() || undefined;

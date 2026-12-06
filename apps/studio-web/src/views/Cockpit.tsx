@@ -199,6 +199,7 @@ export function Cockpit({ planId, packages, attention, q, go, onChanged }: {
             <div className="stack" style={{ gap: 8 }}>{checks.map((c: any) => <div key={c.name}><CheckMark check={c} /> <b>{checkLabel(c.name)}</b><div className="dim">{c.detail}</div></div>)}</div>
             <p className="dim" style={{ marginTop: 10 }}>The agent's own claims never decide anything. Only these platform checks do.</p>
           </Card>}
+          {!!ex.tools?.attached?.length && <p className="dim">Studio tools attached · {ex.tools.invocations.length} calls · {ex.tools.invocations.filter((call: { outcome: string }) => call.outcome === "succeeded").length} succeeded</p>}
           <SkillEvidence evidence={ex.skillEvidence} />
           {ex.state === "Succeeded" && detail.evidence?.preview && <BuildPreview key={ex.executionId} executionId={ex.executionId} preview={detail.evidence.preview} />}
 

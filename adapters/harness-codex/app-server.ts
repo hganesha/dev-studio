@@ -7,6 +7,8 @@ import { newId, nowIso } from "../../packages/common/canonical.ts";
 import { AGENT_CANCELLED_TURN, renderTaskBrief } from "../harness-common/base.ts";
 import { JsonRpcPeer, type JsonObject, type RpcId } from "../harness-common/jsonrpc.ts";
 
+import { CodexReview, type CodexSkillBindings } from "./bindings.ts";
+
 const object = (value: unknown): JsonObject => value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
 const string = (value: unknown) => typeof value === "string" ? value : undefined;
 const textInput = (text: string) => [{ type: "text", text, text_elements: [] }];
@@ -47,6 +49,10 @@ export class CodexAppSession {
   private closing = false;
   private readonly peer: JsonRpcPeer;
   private turnId?: string;
+  private nativeReview?: CodexReview;
+  private reviewInstructions = "";
+  private replacingReview?: string;
+  private reviewDelegate?: string;
   private reportOutput?: string;
   private interactions = new Map<string, PendingInteraction>();
   private fileChanges = new Map<string, string[]>();
@@ -56,7 +62,7 @@ export class CodexAppSession {
   private readonly docker: boolean;
   private readonly review: boolean;
 
-  constructor(private req: HarnessExecutionRequest, private adapter: RuntimeAdapter) {
+  constructor(private req: HarnessExecutionRequest & { codexSkills?: CodexSkillBindings }, private adapter: RuntimeAdapter) {
     this.peer = new JsonRpcPeer({
       name: "Codex App Server",
       write: line => this.adapter.writeInput!(this.req.runtime, line),
@@ -66,6 +72,10 @@ export class CodexAppSession {
     this.docker = (req.runtime.executionRuntime ?? req.runtime.runtime) === "docker";
     this.review = req.runtime.readOnlySource === true;
     this.cwd = req.runtime.workdir ?? (this.docker ? "/workspace" : req.runtime.workspacePath);
+    if (this.review && req.codexSkills?.review) {
+      if (req.runtime.runtime === "native" && !req.runtime.enforcedReadOnlySource) throw new Error("Codex review requires the native runtime’s read-only sandbox");
+      this.nativeReview = new CodexReview(this.cwd, req.runtime.workspacePath, req.execution.source.baselineCommit);
+    }
   }
 
   private event(type: AgentEvent["type"], text?: string, data?: unknown, tool?: string) {
@@ -91,8 +101,11 @@ export class CodexAppSession {
         sandbox_approval: false, rules: true, skill_approval: false, request_permissions: false, mcp_elicitations: false,
       } };
       const { thread } = await this.peer.call("thread/start", {
-        cwd: this.cwd, sandbox: this.review ? "read-only" : "workspace-write",
+        // review/start has no externalSandbox override. As with codex exec, the outer runtime enforces
+        // a read-only checkout for the whole process tree. A nested Seatbelt/bwrap cannot run inside it.
+        cwd: this.cwd, sandbox: this.nativeReview ? "danger-full-access" : this.review ? "read-only" : "workspace-write",
         approvalPolicy: policy, approvalsReviewer: "user", ephemeral: true,
+        ...(this.nativeReview && { experimentalRawEvents: true }),
       });
       this.handle.providerSessionRef = string(object(thread).id);
       if (!this.handle.providerSessionRef) throw new Error("Codex App Server returned no thread ID");
@@ -100,11 +113,14 @@ export class CodexAppSession {
       // rendered once on the control plane (renderDispatchBrief); a review asks for the report in the final reply
       const rendered = this.req.context.renderedBrief;
       const prompt = rendered ? (this.review ? rendered.replyText ?? rendered.text : rendered.text) : renderTaskBrief(this.req.context, this.review ? "reply" : "file");
-      const { turn } = await this.peer.call("turn/start", {
-        threadId: this.handle.providerSessionRef, input: textInput(prompt),
+      const skills = await this.req.codexSkills?.inputs(this.peer, this.cwd) ?? [];
+      if (this.nativeReview) this.reviewInstructions = `Review the approved snapshot ${this.req.execution.source.baselineCommit}. Read the selected source files before reporting.\n\n${prompt}`;
+      const { turn } = this.nativeReview ? await this.startReview() : await this.peer.call("turn/start", {
+        threadId: this.handle.providerSessionRef, input: [...textInput(prompt), ...skills],
         // The outer runtime enforces read-only source access and avoids a nested sandbox.
         ...(this.docker || this.review ? { sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" } } : {}),
       });
+      if (this.nativeReview) this.req.codexSkills?.recordReview(false);
       if (!this.closing && !this.done) this.turnId ??= string(object(turn).id);
       if (!this.turnId && !this.closing && !this.done) throw new Error("Codex App Server returned no turn ID");
       return this.handle;
@@ -116,15 +132,27 @@ export class CodexAppSession {
     }
   }
 
+  private startReview() {
+    return this.peer.call("review/start", {
+      threadId: this.handle.providerSessionRef, delivery: "inline",
+      target: { type: "custom", instructions: this.reviewInstructions },
+    });
+  }
+
   private handleNotification(method: string, params: JsonObject) {
     if (params.threadId !== this.handle.providerSessionRef || !this.handle.providerSessionRef) return;
-    if (method === "turn/started") this.turnId ??= string(object(params.turn).id);
+    if (method === "turn/started") {
+      // The review delegate announces its own interruptible ID; notifications and the final result use the parent ID.
+      if (this.nativeReview) this.reviewDelegate = string(object(params.turn).id);
+      else this.turnId ??= string(object(params.turn).id);
+    }
     if (method === "serverRequest/resolved") {
       const pending = [...this.interactions.values()].find(entry => entry.rpcId === params.requestId);
       if (pending) this.resolveInteraction(pending.request.id);
     }
     if (method === "turn/completed" && object(params.turn).id === this.turnId) {
       const turn = object(params.turn);
+      if (this.replacingReview && this.replacingReview === this.turnId && this.status === "running") return;
       // Only a Studio-requested cancel (cancel() sets the status first) is a cancellation. A turn that Codex
       // interrupted on its own is a failure, which the engine verifies and may retry.
       if (this.status !== "cancelled") this.status = turn.status === "completed" ? "completed" : "failed";
@@ -136,6 +164,7 @@ export class CodexAppSession {
       void this.adapter.writeInput!(this.req.runtime, null).catch(() => this.adapter.terminate(this.req.runtime).catch(() => {}));
     }
     if (params.turnId !== this.turnId || !this.turnId) return;
+    if (method === "rawResponseItem/completed" && this.nativeReview) this.nativeReview.capture(object(params.item));
     if (method === "item/started" || method === "item/completed") {
       const item = object(params.item);
       const phase = method === "item/started" ? "tool.started" : "tool.completed";
@@ -144,9 +173,19 @@ export class CodexAppSession {
         if (typeof item.id === "string") this.fileChanges.set(item.id, paths);
         this.event(phase, paths.join(", "), undefined, "file change");
       } else if (item.type === "commandExecution") {
+        if (phase === "tool.completed" && item.exitCode === 0 && Array.isArray(item.commandActions)) {
+          for (const action of item.commandActions.map(object)) if (action.type === "read") {
+            this.req.codexSkills?.recordRead(action.path, this.cwd, nowIso());
+            this.nativeReview?.read(action.path);
+          }
+        }
         this.event(phase, string(item.command), undefined, "command");
+      } else if (item.type === "exitedReviewMode" && phase === "tool.completed" && this.nativeReview) {
+        this.nativeReview.finish();
+        this.req.codexSkills?.recordReview(true);
       } else if (item.type === "agentMessage" && phase === "tool.completed") {
         const text = string(item.text);
+        if (this.nativeReview) return;
         if (this.review && (item.phase == null || item.phase === "final_answer")) this.reportOutput = text;
         else this.event("message", text);
       }
@@ -157,7 +196,7 @@ export class CodexAppSession {
     const answer = (result: object) => { void this.peer.respond(rpcId, result).catch(() => {}); };
     const reject = () => { void this.peer.reject(rpcId, -32601, "Request is unavailable in this execution").catch(() => {}); };
     if (!this.turnId || this.closing || params.threadId !== this.handle.providerSessionRef ||
-        params.turnId !== this.turnId || this.interactions.size >= 32) { reject(); return; }
+        (params.turnId !== this.turnId && (!this.reviewDelegate || params.turnId !== this.reviewDelegate)) || this.interactions.size >= 32) { reject(); return; }
     if ([...this.interactions.values()].some(entry => entry.rpcId === rpcId)) return;
     const id = newId("INPUT");
     let request: AgentInteraction;
@@ -232,6 +271,33 @@ export class CodexAppSession {
 
   async steer(instruction: string) {
     if (!this.turnId || this.status !== "running" || this.closing) throw new Error("Codex has no active turn");
+    if (this.nativeReview) {
+      if (this.replacingReview) throw new Error("Codex review is already restarting");
+      this.replacingReview = this.turnId;
+      try {
+        // Codex rejects turn/steer during review. Restart on the same thread with the approved target and instruction.
+        await this.peer.call("turn/interrupt", { threadId: this.handle.providerSessionRef, turnId: this.reviewDelegate ?? this.turnId });
+        if (this.done || this.status !== "running") throw new Error("Codex review ended during steering");
+        this.clearInteractions();
+        this.reviewDelegate = undefined;
+        this.reviewInstructions += "\n\nAdditional instruction: " + instruction;
+        // review/start runs a delegate that cannot request user input. Continue on the interactive parent when
+        // the locked binding permits the brief. A native-required review must restart as another native review.
+        this.turnId = undefined;
+        if (this.req.codexSkills!.steerReviewFromBrief()) this.nativeReview = undefined;
+        else this.nativeReview = new CodexReview(this.cwd, this.req.runtime.workspacePath, this.req.execution.source.baselineCommit);
+        const result = this.nativeReview ? await this.startReview() : await this.peer.call("turn/start", {
+          threadId: this.handle.providerSessionRef, input: textInput(this.reviewInstructions),
+          sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" },
+        });
+        this.turnId = string(object(result.turn).id);
+        if (!this.turnId) throw new Error("Codex App Server returned no review turn ID");
+        return;
+      } catch (error) {
+        await this.adapter.terminate(this.req.runtime).catch(() => {});
+        throw error;
+      } finally { this.replacingReview = undefined; }
+    }
     const result = await this.peer.call("turn/steer", {
       threadId: this.handle.providerSessionRef, expectedTurnId: this.turnId, input: textInput(instruction),
     });
@@ -242,9 +308,14 @@ export class CodexAppSession {
     this.status = "cancelled";
     this.clearInteractions();
     if (!this.done && !this.closing && this.turnId) {
-      await this.peer.call("turn/interrupt", { threadId: this.handle.providerSessionRef, turnId: this.turnId }).catch(() => {});
+      await this.peer.call("turn/interrupt", { threadId: this.handle.providerSessionRef, turnId: this.reviewDelegate ?? this.turnId }).catch(() => {});
     }
     if (!this.done) await this.adapter.terminate(this.req.runtime);
+  }
+
+  async result(): Promise<SessionStatus> {
+    if (this.nativeReview && this.status === "completed") this.reportOutput = await this.nativeReview.report();
+    return this.inspect();
   }
 
   inspect(): SessionStatus {
