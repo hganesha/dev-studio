@@ -8,6 +8,7 @@ import type {
   ModelConnection, ExecutionProfile, // wave2-B2
   GitHubWebhookDelivery, GitHubCiRecord, GitHubPullRequestRecord, // wave2-B1
   ToolRequestRecord, ToolConnection, // wave3-B2
+  GitHubMergeAuthorization, GitHubMergeOperation, // wave3-B1
 } from "../contracts/index.ts";
 import { DEFAULT_PROJECT_ID, DEFAULT_STUDIO_WORKSPACE_ID } from "../contracts/index.ts";
 
@@ -45,6 +46,9 @@ export interface OperationalState {
   githubWebhookInbox: Record<string, GitHubWebhookDelivery>;
   githubCi: Record<string, GitHubCiRecord>;
   githubPullRequests: Record<string, GitHubPullRequestRecord>;
+  // wave3-B1: approvers' merge authorizations (by ID) and the merge write journal (by idempotency key)
+  githubMergeAuthorizations: Record<string, GitHubMergeAuthorization>;
+  githubMerges: Record<string, GitHubMergeOperation>;
   /**
    * Server-side settings a person changes in Settings. `modelTiers` holds only what differs from the default table.
    * `environments` are the named places work runs (with their model-tier defaults); `runnerModelTiers` are a runner's own
@@ -80,6 +84,7 @@ const empty = (): OperationalState => ({
   modelConnections: {}, executionProfiles: {}, // wave2-B2
   githubWebhookInbox: {}, githubCi: {}, githubPullRequests: {}, // wave2-B1
   toolRequests: {}, toolConnections: {}, // wave3-B2
+  githubMergeAuthorizations: {}, githubMerges: {}, // wave3-B1
   meta: { createdAt: new Date().toISOString(), restarts: 0 },
 });
 

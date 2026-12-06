@@ -24,6 +24,11 @@ export const OPERATION_PERMISSIONS = {
   statuses: { metadata: "read", statuses: "read" },
   /** read workflow runs for a commit, and a failed job's log (for a bounded, redacted excerpt) */
   actions: { metadata: "read", actions: "read" },
+  // wave3-B1: governed merge (Phase 5). Each is its own mint, so a grant missing for one leaves the other, and everything else, working.
+  /** merge one pull request through the REST merge endpoint, or add it to the merge queue (GraphQL `enqueuePullRequest`) */
+  merge: { metadata: "read", contents: "write" },
+  /** mark one Studio draft ready for review (GraphQL `markPullRequestReadyForReview`) */
+  "ready-for-review": { metadata: "read", pull_requests: "write" },
 } as const satisfies Record<string, GitHubPermissions>;
 export type GitHubOperationKind = keyof typeof OPERATION_PERMISSIONS;
 
@@ -35,6 +40,9 @@ export const DELIVERY_PERMISSIONS: GitHubPermissions = { metadata: "read", conte
  * and CI says which grant would make it visible.
  */
 export const OBSERVATION_PERMISSIONS: GitHubPermissions = { actions: "read", checks: "read", statuses: "read" };
+
+/** wave3-B1: what merging needs. Delivery asks for the same grant, so this names it for the merge panel when it is missing. */
+export const MERGE_PERMISSIONS: GitHubPermissions = OPERATION_PERMISSIONS.merge;
 
 /** Everything Studio asks an installation for. Nothing else is needed or asked for. */
 export const REQUIRED_PERMISSIONS: GitHubPermissions = { ...DELIVERY_PERMISSIONS, ...OBSERVATION_PERMISSIONS };

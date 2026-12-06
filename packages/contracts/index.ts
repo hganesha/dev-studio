@@ -1572,6 +1572,105 @@ export interface GitHubPullRequestRecord {
   heads: { sha: string; at: string }[];
   /** What the base branch's rules require, when GitHub reports it (Metadata read on the rules endpoint). */
   requiredChecks?: string[];
+  /** wave3-B1: GitHub's own view of whether it can merge, as Studio last read it (refreshed at each merge request). */
+  mergeability?: GitHubMergeability;
+}
+
+// wave3-B1 ───────── Governed merge and queue (docs/github-integration-plan.md §5 "Merge policy", Phase 5) ─────────
+
+export type GitHubMergeMethod = "merge" | "squash" | "rebase";
+/** `queue` when the base branch's rules require a merge queue; `direct` otherwise. */
+export type GitHubMergeMode = "direct" | "queue";
+
+/** One thing GitHub requires before a merge, met or outstanding, in plain words. Studio verification and harness output never count. */
+export interface GitHubMergeRequirement {
+  key: string;
+  kind: "open" | "ready-for-review" | "mergeable" | "check" | "review" | "rule" | "permission";
+  label: string;
+  met: boolean;
+  detail?: string;
+}
+
+/**
+ * Whether a pull request can merge, read from GitHub (the pull request, the base branch, its rules, the checks and reviews on the
+ * exact head) at the moment Studio was asked. `policyRevision` digests the rules, mode and methods, so a rule change is a change.
+ */
+export interface GitHubMergeability {
+  pullRequestNodeId: string;
+  headSha: string;
+  baseBranch: string;
+  /** the base branch's tip when Studio read it */
+  baseSha: string;
+  /** GitHub's `mergeable` (null while GitHub is still working it out) and `mergeable_state` */
+  mergeable: boolean | null;
+  mergeableState: string;
+  mode: GitHubMergeMode;
+  /** the methods the rules and the repository allow; in queue mode, the queue's one method */
+  methods: GitHubMergeMethod[];
+  requirements: GitHubMergeRequirement[];
+  /** every requirement is met */
+  ready: boolean;
+  policyRevision: string;
+  checkedAt: string;
+  /** what changed since the read before this one (the head, the base, the rules), in plain words */
+  changed?: string[];
+}
+
+/**
+ * An approver's authorization of one merge, bound to what they saw. At submission Studio reads GitHub again; any difference
+ * makes it `stale` and a fresh authorization is needed. It is used at most once.
+ */
+export interface GitHubMergeAuthorization {
+  id: string;
+  actor: string;
+  role?: string;
+  initiativeId: string;
+  deliveryId: string;
+  githubRepositoryId: number;
+  pullRequestNodeId: string;
+  pullRequestNumber: number;
+  headSha: string;
+  baseBranch: string;
+  baseSha: string;
+  method: GitHubMergeMethod;
+  mode: GitHubMergeMode;
+  policyRevision: string;
+  authorizedAt: string;
+  state: "authorized" | "used" | "stale" | "refused";
+  /** why it was not used: what changed on GitHub, or what is still outstanding */
+  reasons?: string[];
+}
+
+/**
+ * The merge write journal: recorded under its key before GitHub is asked, settled from GitHub's answer, and, when the answer was
+ * lost, reconciled by reading GitHub (never by asking again). `requested` is sent with no confirmed outcome; `queued`, `rejected`
+ * and `merged` are GitHub's. A ready-for-review operation ends `done` or `rejected`.
+ */
+export interface GitHubMergeOperation {
+  key: string;
+  kind: "merge" | "ready-for-review";
+  initiativeId: string;
+  deliveryId: string;
+  bindingId: string;
+  githubRepositoryId: number;
+  pullRequestNumber: number;
+  pullRequestNodeId: string;
+  headSha: string;
+  baseBranch: string;
+  baseSha?: string;
+  method?: GitHubMergeMethod;
+  mode?: GitHubMergeMode;
+  authorizationId?: string;
+  actor: string;
+  state: "requested" | "queued" | "rejected" | "merged" | "done";
+  /** GitHub's merge commit, once GitHub confirms the merge */
+  mergeCommitSha?: string;
+  /** the merge queue entry and its merge-group commit, as GitHub last reported them */
+  queue?: { entryId?: string; state?: string; position?: number; mergeGroupSha?: string };
+  detail?: string;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /**
