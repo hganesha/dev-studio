@@ -59,3 +59,9 @@ Restore verifies the digest and decrypts the secret entries before publishing th
 ## Local qualification
 
 `node --import tsx --test tests/hosted-sign-in.test.ts tests/hosted-pilot.test.ts tests/control-plane-access.test.ts tests/github-app.test.ts tests/github-webhooks.test.ts` covers the signed OIDC flow, role and workspace boundaries, hosted placement, App lifecycle and an offline backup drill. Set DEVSTUDIO_TEST_DOCKER=1 to include a separate authenticated runner process and real Docker execution against fixture GitHub. Live IdP, public TLS, private GitHub and cross-machine recovery still require a pilot.
+
+## Health and alerts
+
+Install the devstudio-health service and timer alongside the controller. Configure /etc/devstudio/monitor.env with DEVSTUDIO_PUBLIC_ORIGIN, DEVSTUDIO_DATA (the canonical profile path), STUDIO_PROBE_TOKEN_FILE (a private file containing a dedicated viewer token) and STUDIO_BACKUP_MANIFEST (the latest completed snapshot's manifest.json). Give the monitor read access to the manifest. Defaults alert below 5 GiB free or above 26 hours since the last snapshot. Override with STUDIO_MIN_FREE_BYTES and STUDIO_MAX_BACKUP_HOURS.
+
+Run the service once, then enable and start devstudio-health.timer. Forward critical journal events or failed units to the deployment's alert receiver. A check exits 2 if the authenticated UI is unavailable, anonymous access behaves unexpectedly, the controller offers local execution, or the disk or backup check fails. Alert independently on absent samples, database ownership failures and pool reconciliation errors. Rehearse a restore even when the backup age is healthy.
